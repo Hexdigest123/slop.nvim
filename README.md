@@ -2,6 +2,24 @@
 
 My fun plugin where I just add slop features instead of relying on unmaintained third-party plugins.
 
+> [!WARNING]
+> **The default FIM settings stop working after December 31, 2026.** Mistral deprecated `codestral-latest`, the model behind the shipped `fim` provider that `complete` uses. Before then, either self-host a Qwen model or choose another FIM provider (DeepSeek, a llama.cpp server, ...; recipes in `:h slop-complete-providers`). Example with Qwen2.5-Coder on a local Ollama (`ollama pull qwen2.5-coder:7b`):
+>
+> ```lua
+> opts = {
+>   ai = {
+>     providers = {
+>       fim = {
+>         service = "ollama",
+>         url = "http://localhost:11434/v1/completions",
+>         model = "qwen2.5-coder:7b",
+>         api_key = false,
+>       },
+>     },
+>   },
+> }
+> ```
+
 ## Modules
 
 | Module     | What it does                                                     | Help                 |
