@@ -213,7 +213,7 @@ return {
   services = { "ai" },
   defaults = {
     enabled = true,
-    provider = "codestral",
+    provider = "fim",
     frontend = "virtualtext", -- "virtualtext" | "cmp" | "both"
     debounce = 250,
     timeout = 10000,

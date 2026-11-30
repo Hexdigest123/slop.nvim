@@ -107,7 +107,7 @@ of name = spec (the spec is used as it is, see |slop-module|).
 AI providers (service `ai`) read their API key from `<SERVICE>_API_KEY`
 (e.g. `MISTRAL_API_KEY`). Override per provider with `api_key`, either the
 NAME of another environment variable or a function returning the key: >lua
-    ai = { providers = { codestral = { api_key = "MISTRAL_API_KEY_NVIM" } } }
+    ai = { providers = { fim = { api_key = "SLOP_API_KEY" } } }
 <
 A string `api_key` is always a variable name: a key pasted there is
 rejected as an invalid option (and never echoed). The result of an

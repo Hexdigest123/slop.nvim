@@ -443,10 +443,10 @@ describe("complete module", function()
     vim.cmd("Slop complete toggle buffer")
     assert.is_false(c.complete.is_enabled())
     assert.is_true(engine.auto)
-    vim.cmd("Slop complete provider codestral")
-    assert.equal("codestral", c.complete.status().provider)
+    vim.cmd("Slop complete provider fim")
+    assert.equal("fim", c.complete.status().provider)
     assert.are.same(
-      { "codestral", "mistral_chat", "mock" },
+      { "chat", "fim", "mock" },
       require("slop.core.commands").complete("", "Slop complete provider ", 23)
     )
     local spec = require("slop.modules.complete")

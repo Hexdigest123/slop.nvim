@@ -40,9 +40,9 @@ inline, further lines below it. It replaces minuet-ai.nvim.
   through core.secrets before it is sent.
 - <Tab> is never mapped.
 
-Quick start (Codestral, key in $MISTRAL_API_KEY by default): >lua
+Quick start (default `fim` provider, key in $MISTRAL_API_KEY by default): >lua
   require("slop").setup({
-    ai = { providers = { codestral = { api_key = "MISTRAL_API_KEY_NVIM" } } },
+    ai = { providers = { fim = { api_key = "SLOP_API_KEY" } } },
   })
 <
 ==============================================================================
@@ -111,7 +111,7 @@ priority inside your cmp mappings, use |slop-complete-cmp_map()|.
 Defaults (`opts.complete`): >lua
   complete = {
     enabled = true,
-    provider = "codestral",       -- name in ai.providers (FIM or chat)
+    provider = "fim",             -- name in ai.providers (FIM or chat)
     frontend = "virtualtext",     -- "virtualtext" | "cmp" | "both"
     debounce = 250,               -- ms
     timeout = 10000,              -- ms per request
@@ -214,8 +214,8 @@ reasoning models that inline their thinking) is dropped, never suggested.
 
 Recipes: >lua
   ai = { providers = {
-    -- Codestral FIM (shipped default), user key variable
-    codestral = { api_key = "MISTRAL_API_KEY_NVIM" },
+    -- the shipped `fim` provider, with your own key variable
+    fim = { api_key = "SLOP_API_KEY" },
     -- DeepSeek FIM (beta)
     deepseek = { kind = "fim", service = "deepseek", model = "deepseek-chat",
       url = "https://api.deepseek.com/beta/completions" },

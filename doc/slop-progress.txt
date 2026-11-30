@@ -21,7 +21,7 @@ running tasks grouped by source:
                                 lua_ls
        Loading workspace (42%)  Indexing ⠹
                                   slop
-           mistral · codestral  commit ✓
+       chat · codestral-latest  commit ✓
 <
 - running tasks show a spinner (|slop| `ui.spinner` style), finished ones a
   mark: `✓` success, `✗` failed, `⊘` cancelled,

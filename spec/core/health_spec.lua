@@ -28,7 +28,7 @@ io.stdout:write(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"))
   it("prints neither option values (a pasted key) nor logged messages", function()
     local out = h.nvim([[
 vim.notify = function() end
-require("slop").setup({ ai = { providers = { codestral = { api_key = "sk-FAKE-pasted-0000" } } } })
+require("slop").setup({ ai = { providers = { fim = { api_key = "sk-FAKE-pasted-0000" } } } })
 require("slop.core.log").error("request failed, token sk-FAKE-logged-0000")
 vim.cmd("checkhealth slop")
 io.stdout:write(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"))

@@ -42,13 +42,13 @@ local M = {
 
 M.defaults = {
   providers = {
-    codestral = {
+    fim = {
       kind = "fim",
       service = "mistral",
       url = "https://api.mistral.ai/v1/fim/completions",
       model = "codestral-latest",
     },
-    mistral_chat = {
+    chat = {
       kind = "chat",
       service = "mistral",
       url = "https://api.mistral.ai/v1/chat/completions",
@@ -151,7 +151,7 @@ end
 function M.providers(kind)
   local out = {}
   for name, p in pairs(cfg().providers) do
-    -- (an entry that is no table, e.g. `codestral = false`, is a config error and no provider)
+    -- (an entry that is no table, e.g. `fim = false`, is a config error and no provider)
     if type(p) == "table" and (not kind or p.kind == kind) then
       out[#out + 1] = name
     end

@@ -156,9 +156,9 @@ describe("config", function()
 
   it("never echoes option values in validation errors, notifications or the log", function()
     local key = "sk-FAKE0000-0000-NOTAREALKEY"
-    config.setup({ ai = { providers = { codestral = { api_key = key } } } })
+    config.setup({ ai = { providers = { fim = { api_key = key } } } })
     local errs = config.errors("ai")
-    assert.are.same({ "ai.providers.codestral.api_key: expected env var name|function|false, got string" }, errs)
+    assert.are.same({ "ai.providers.fim.api_key: expected env var name|function|false, got string" }, errs)
     for _, n in ipairs(notes) do
       assert.falsy(n.msg:find(key, 1, true), n.msg)
     end

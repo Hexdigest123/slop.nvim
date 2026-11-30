@@ -112,7 +112,7 @@ end
 
 local MAX_READ = 4 * 1024 * 1024
 
---- Normalize a path from an agent. Never with environment variables expanded: "$MISTRAL_API_KEY" would become the
+--- Normalize a path from an agent. Never with environment variables expanded: "$SLOP_API_KEY" would become the
 --- key, and the path is quoted back to the agent in error messages.
 ---@param path string
 ---@return string

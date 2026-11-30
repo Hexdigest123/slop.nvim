@@ -72,7 +72,7 @@ return {
   services = { "ai" },
   defaults = {
     enabled = true,
-    provider = "mistral_chat", -- a `chat` provider from ai.providers
+    provider = "chat", -- a `chat` provider from ai.providers
     max_tokens = 1024,
     timeout = 30000,
     temperature = 0.2,

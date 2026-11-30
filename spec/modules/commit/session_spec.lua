@@ -99,7 +99,7 @@ describe("commit module", function()
       return #calls == 1
     end, "ai.chat was not called")
     local req = calls[1].req
-    assert.equal("mistral_chat", req.provider)
+    assert.equal("chat", req.provider)
     assert.is_true(req.stream)
     assert.equal(0.3, req.temperature)
     local user = req.messages[2].content

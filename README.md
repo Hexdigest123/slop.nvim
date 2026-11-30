@@ -22,7 +22,7 @@ My fun plugin where I just add slop features instead of relying on unmaintained 
 
 - Neovim 0.12+
 - `curl` and `git`
-- For AI features: an API key (default `MISTRAL_API_KEY`)
+- For AI features: an API key (the default `fim` and `chat` providers use Mistral and read `MISTRAL_API_KEY`)
 - For `edit`: an ACP agent on `$PATH` (`vibe-acp`, `opencode`, or `claude-agent-acp`)
 
 ## Install (lazy.nvim / LazyVim)
@@ -42,8 +42,8 @@ return {
     -- API keys default to <SERVICE>_API_KEY; point a provider at another variable:
     ai = {
       providers = {
-        codestral = { api_key = "MISTRAL_API_KEY_NVIM" },
-        mistral_chat = { api_key = "MISTRAL_API_KEY_NVIM" },
+        fim = { api_key = "SLOP_API_KEY" },
+        chat = { api_key = "SLOP_API_KEY" },
       },
     },
     edit = { agent = "vibe" }, -- or "opencode" / "claude"

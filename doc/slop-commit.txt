@@ -19,7 +19,7 @@ CONTENTS                                                *slop-commit-contents*
 1. INTRODUCTION                                            *slop-commit-intro*
 
 When a commit message buffer (`COMMIT_EDITMSG`) opens with an empty message,
-the `commit` module asks an AI chat provider (default `mistral_chat`) for a
+the `commit` module asks an AI chat provider (default `chat`) for a
 commit message and shows it as ghost text on line 1. Press `<C-y>` (the
 completion accept key) to insert it, `<C-e>` to dismiss it, `<C-n>`/`<C-p>` to
 cycle variants and `<leader>ac` to regenerate.
@@ -152,7 +152,7 @@ Defaults: >lua
     require("slop").setup({
       commit = {
         enabled = true,
-        provider = "mistral_chat",  -- a `chat` provider from ai.providers
+        provider = "chat",          -- a `chat` provider from ai.providers
         style = "auto",             -- "auto" | "conventional" | "plain"
         auto = true,                -- generate when COMMIT_EDITMSG is empty
         stream = true,
@@ -188,7 +188,7 @@ Defaults: >lua
 The API key comes from the provider (see |slop-config|), by default
 `$MISTRAL_API_KEY`. Example using a dedicated variable: >lua
     ai = { providers = {
-      mistral_chat = { api_key = "MISTRAL_API_KEY_NVIM" },
+      chat = { api_key = "SLOP_API_KEY" },
     } }
 <
 Disable the module with `commit = false`. Turn off only the automatic

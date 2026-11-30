@@ -1,6 +1,6 @@
 --- AI for rest: `gen` (requests from a description, the route handler under the cursor or an OpenAPI file) and
 --- `fix` (repair a failed request from its block, status, headers and body). Backend: services.ai.chat
---- (cfg.ai.provider, default mistral_chat) or an ACP agent (cfg.ai.backend = "acp"). Every text passes
+--- (cfg.ai.provider, default chat) or an ACP agent (cfg.ai.backend = "acp"). Every text passes
 --- core.secrets plus header/JSON masking; env and .env VALUES are never sent (names only).
 --- Output is previewed with core.ui.diff in the target .http buffer.
 ---@class slop.rest.ai

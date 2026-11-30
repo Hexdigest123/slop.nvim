@@ -150,7 +150,7 @@ return {
   description = "HTTP client for .http files across the project",
   defaults = {
     enabled = true,
-    ai = { backend = "chat", provider = "mistral_chat", agent = "vibe", target = "requests.http" }, -- backend "chat" | "acp"
+    ai = { backend = "chat", provider = "chat", agent = "vibe", target = "requests.http" }, -- backend "chat" | "acp"
     env_file = ".env", -- nearest file of this name feeds {{VAR}} (false disables)
     process_env = true, -- plain {{VAR}} falls back to the process environment
     cookies = true,

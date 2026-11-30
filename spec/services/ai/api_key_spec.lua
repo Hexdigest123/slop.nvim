@@ -11,12 +11,12 @@ describe("ai api key resolution", function()
   end)
 
   it("defaults to <SERVICE>_API_KEY", function()
-    assert.are.same({ "env", "MISTRAL_API_KEY" }, { ai.api_key_source(ai.provider("codestral")) })
-    local key, err = ai.api_key("codestral")
+    assert.are.same({ "env", "MISTRAL_API_KEY" }, { ai.api_key_source(ai.provider("fim")) })
+    local key, err = ai.api_key("fim")
     assert.is_nil(key)
     assert.matches("MISTRAL_API_KEY is not set", err)
     vim.uv.os_setenv("MISTRAL_API_KEY", "k1")
-    assert.equal("k1", ai.api_key("codestral"))
+    assert.equal("k1", ai.api_key("fim"))
   end)
 
   it("api_key string names another env var; function returns the key; false = none", function()
@@ -32,8 +32,8 @@ describe("ai api key resolution", function()
       })
     )
     assert.is_nil((ai.api_key({ service = "ollama", api_key = false })))
-    require("slop.config").setup({ ai = { providers = { codestral = { api_key = "MY_KEY" } } } })
-    assert.equal("k2", ai.api_key("codestral"))
+    require("slop.config").setup({ ai = { providers = { fim = { api_key = "MY_KEY" } } } })
+    assert.equal("k2", ai.api_key("fim"))
   end)
 
   it("an api_key function is called once and cached (password managers are slow), not on every request", function()
@@ -57,14 +57,14 @@ describe("ai api key resolution", function()
   it(
     "a provider or agent set to false (an invalid entry, reported as such) breaks neither providers() nor health()",
     function()
-      require("slop.config").setup({ ai = { providers = { codestral = false }, agents = { vibe = false } } })
+      require("slop.config").setup({ ai = { providers = { fim = false }, agents = { vibe = false } } })
       local errs = table.concat(require("slop.config").errors("ai"), "\n")
-      assert.matches("ai%.providers%.codestral", errs)
+      assert.matches("ai%.providers%.fim", errs)
       assert.matches("ai%.agents%.vibe", errs)
       for _, kind in ipairs({ false, "chat" }) do
         local ok, list = pcall(ai.providers, kind or nil)
         assert(ok, list)
-        assert.are.same({ "mistral_chat" }, list)
+        assert.are.same({ "chat" }, list)
       end
       local out, orig = {}, vim.health
       vim.health = setmetatable({}, {
@@ -77,7 +77,7 @@ describe("ai api key resolution", function()
       local hok, herr = pcall(ai.health)
       vim.health = orig
       assert(hok, herr)
-      assert.matches("mistral_chat", table.concat(out, "\n"))
+      assert.matches("provider `chat`", table.concat(out, "\n"))
     end
   )
 

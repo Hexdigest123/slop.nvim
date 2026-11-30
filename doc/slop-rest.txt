@@ -269,7 +269,7 @@ hunk, `gA`/`gR` all) in the current `.http` buffer, else in
 `<root>/requests.http` (option `ai.target`).
 
 Backend: `ai.backend = "chat"` (default) uses the chat provider
-`ai.provider` (default `mistral_chat`); `"acp"` uses the ACP agent `ai.agent`
+`ai.provider` (default `chat`); `"acp"` uses the ACP agent `ai.agent`
 (read-only permissions).
 
 Privacy: every text goes through |slop-secrets| (blocked files such as `.env*`
@@ -297,7 +297,7 @@ Defaults: >lua
 
   rest = {
     enabled = true,
-    ai = { backend = "chat", provider = "mistral_chat", agent = "vibe",
+    ai = { backend = "chat", provider = "chat", agent = "vibe",
            target = "requests.http" },
     env_file = ".env",          -- nearest file feeds {{VAR}}; false disables
     process_env = true,         -- plain {{VAR}} falls back to the environment

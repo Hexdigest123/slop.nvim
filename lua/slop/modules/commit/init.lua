@@ -92,7 +92,7 @@ return {
   services = { "ai" },
   defaults = {
     enabled = true,
-    provider = "mistral_chat",
+    provider = "chat",
     style = "auto", -- "auto" (follow recent commits) | "conventional" | "plain"
     auto = true, -- generate when COMMIT_EDITMSG opens with an empty message
     stream = true,

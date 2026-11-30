@@ -50,7 +50,7 @@ local function choice_text(c)
   if type(m.content) == "string" then
     return m.content
   end
-  -- Reasoning models (e.g. Mistral's zai-glm, magistral) send content as chunks:
+  -- Some reasoning models send content as chunks:
   -- { {type="thinking", thinking={...}}, {type="text", text="..."} }. Keep only the text.
   if type(m.content) == "table" then
     local parts = {}

@@ -459,8 +459,8 @@ describe("services.ai providers", function()
 
   it("providers() lists names, optionally by kind", function()
     setup({})
-    assert.are.same({ "codestral", "mistral_chat" }, ai.providers())
-    assert.are.same({ "codestral" }, ai.providers("fim"))
+    assert.are.same({ "chat", "fim" }, ai.providers())
+    assert.are.same({ "fim" }, ai.providers("fim"))
   end)
 
   it("chat_fim.parse handles fences and separators", function()

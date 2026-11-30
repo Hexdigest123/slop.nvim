@@ -17,7 +17,7 @@ CONTENTS                                                   *slop-doc-contents*
 1. INTRODUCTION                                               *slop-doc-intro*
 
 The `doc` module writes doc comments with an AI chat provider (default
-`mistral_chat`). It replaces neogen: neogen fills in a template, while `doc`
+`chat`). It replaces neogen: neogen fills in a template, while `doc`
 writes the text as well. Put the cursor anywhere in a function, class or
 type and press `<leader>nd`. The comment is shown as an inline diff, and you
 keep it with `ga`/`gA` or drop it with `gr`/`gR`.
@@ -127,7 +127,7 @@ Defaults: >lua
     require("slop").setup({
       doc = {
         enabled = true,
-        provider = "mistral_chat",  -- a `chat` provider from ai.providers
+        provider = "chat",          -- a `chat` provider from ai.providers
         max_tokens = 1024,
         timeout = 30000,            -- ms
         temperature = 0.2,
