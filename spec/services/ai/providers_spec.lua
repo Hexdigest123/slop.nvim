@@ -265,7 +265,7 @@ describe("services.ai providers", function()
     assert.are.same({ "Hel", "lo" }, chunks)
     local body = vim.json.decode(srv.requests[1].body)
     assert.are.same({ { role = "system", content = "be brief" }, { role = "user", content = "hi" } }, body.messages)
-    assert.equal(0.2, body.temperature)
+    assert.is_nil(body.temperature) -- api.openai.com reasoning models reject it
     assert.is_true(body.stream)
   end)
 
@@ -303,6 +303,8 @@ describe("services.ai providers", function()
       ai.chat({
         provider = "cl",
         stream = true,
+        temperature = 0.2,
+        stop = { "END" },
         messages = { { role = "system", content = "sys" }, { role = "user", content = "q" } },
         on_done = done,
       })
@@ -315,6 +317,8 @@ describe("services.ai providers", function()
     assert.equal("sys", body.system)
     assert.are.same({ { role = "user", content = "q" } }, body.messages)
     assert.equal(1024, body.max_tokens)
+    assert.is_nil(body.temperature) -- HTTP 400 on current models
+    assert.are.same({ "END" }, body.stop_sequences)
   end)
 
   it("anthropic non-streamed content blocks", function()
@@ -497,7 +501,7 @@ describe("services.ai providers", function()
   end)
 
   it(
-    "openai: max_completion_tokens (reasoning models reject max_tokens); compatible services keep max_tokens",
+    "openai: max_completion_tokens, no temperature/stop (reasoning models reject them); compatible services keep all",
     function()
       srv = mock.start(function(_, res)
         res.json(200, { choices = { { message = { content = "ok" } } } })
@@ -511,6 +515,8 @@ describe("services.ai providers", function()
           ai.chat({
             provider = name,
             max_tokens = 100,
+            temperature = 0.3,
+            stop = { "END" },
             messages = { { role = "user", content = "hi" } },
             on_done = done,
           })
@@ -519,8 +525,12 @@ describe("services.ai providers", function()
       local oa, orr = vim.json.decode(srv.requests[1].body), vim.json.decode(srv.requests[2].body)
       assert.equal(100, oa.max_completion_tokens)
       assert.is_nil(oa.max_tokens)
+      assert.is_nil(oa.temperature)
+      assert.is_nil(oa.stop)
       assert.equal(100, orr.max_tokens)
       assert.is_nil(orr.max_completion_tokens)
+      assert.equal(0.3, orr.temperature)
+      assert.are.same({ "END" }, orr.stop)
     end
   )
 

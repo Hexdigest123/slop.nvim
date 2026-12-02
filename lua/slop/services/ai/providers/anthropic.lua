@@ -26,7 +26,7 @@ function M.chat(p, req, key)
       system = system,
       messages = rest,
       max_tokens = req.max_tokens or 1024,
-      temperature = req.temperature,
+      -- no temperature: current models answer it with HTTP 400 (opt in with params = { temperature = ... })
       stop_sequences = req.stop and #req.stop > 0 and req.stop or nil,
       stream = req.stream ~= false,
     },

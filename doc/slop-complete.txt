@@ -190,7 +190,12 @@ reasoning models that inline their thinking) is dropped, never suggested.
                  settings, ollama `options`, ...). A `vim.NIL` value removes
                  that field, also nested, e.g. `{ temperature = vim.NIL }`
                  for a model that rejects it; a table left empty by such
-                 removals is dropped too
+                 removals is dropped too. The "anthropic" dialect never
+                 sends a module's `temperature` (current Claude models
+                 answer it with HTTP 400) and `service = "openai"` sends
+                 neither `temperature` nor `stop` (its reasoning models
+                 reject both): set them here to opt in, e.g.
+                 `{ temperature = 0.2 }`
   headers        extra request headers
   transform      fun(http_request, info) -> http_request (rewrite url/body,
                  or set `proxy` / `extra_args` for curl)
