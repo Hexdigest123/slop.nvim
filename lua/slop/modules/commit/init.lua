@@ -261,26 +261,7 @@ return {
       h.error("`git` not found in $PATH")
     end
     local c = require("slop.config").get("commit")
-    local ok, ai = pcall(require, "slop.services.ai")
-    local p = ok and ai.provider(c.provider) or nil
-    if not p then
-      h.error(("provider `%s` is not configured in ai.providers"):format(c.provider))
-    elseif p.kind ~= "chat" then
-      h.error(("provider `%s` has kind `%s`; commit needs a chat provider"):format(c.provider, tostring(p.kind)))
-    else
-      local src, var = ai.api_key_source(p)
-      local name = tostring(var)
-      local valid = src ~= "env" or ai.valid_var(var)
-      local unset = src == "env" and valid and (os.getenv(name) or "") == ""
-      if not valid then
-        -- never echo the value: it is most likely the key itself
-        h.error(("provider `%s`: %s"):format(c.provider, ai.NOT_A_NAME))
-      elseif unset then
-        h.warn(("provider `%s`: %s is NOT set"):format(c.provider, ai.var_label(name)))
-      else
-        h.ok(("provider `%s` (%s)"):format(c.provider, p.model))
-      end
-    end
+    require("slop.services.ai").health_provider(c.provider, { module = "commit", kind = "chat" })
     h.info(
       ("auto = %s, style = %s, keys: accept %s, regenerate %s"):format(
         tostring(c.auto),

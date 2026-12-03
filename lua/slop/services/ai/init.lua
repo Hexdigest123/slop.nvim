@@ -19,7 +19,7 @@ local M = {
 
 ---@class slop.ai.ProviderConfig
 ---@field kind "fim"|"chat"
----@field service string                  "mistral"|"openai"|"anthropic"|"gemini"|"deepseek"|"openrouter"|"ollama"|...
+---@field service string                  "mistral"|"openai"|"anthropic"|"gemini"|"vertex"|"deepseek"|"ollama"|...
 ---@field url string
 ---@field model string
 ---@field api_key? string|false|fun(): string?  see resolution rules above
@@ -546,37 +546,77 @@ function M.chat(req)
   end, req.on_chunk)
 end
 
+--- Health report of one provider: its key (env var set / NOT set, never the value) and settings a request would
+--- fail on (a Vertex url without a project id).
+---@param name string
+---@param p slop.ai.ProviderConfig
+local function provider_health(name, p)
+  local h = vim.health
+  local source, var = M.api_key_source(p)
+  local label = ("provider `%s` (%s, %s, %s)"):format(name, tostring(p.kind), tostring(p.service), tostring(p.model))
+  if source == "env" and not M.valid_var(var) then
+    -- never echo the value: it is most likely the key itself
+    h.error(("provider `%s`: %s"):format(name, M.NOT_A_NAME), {
+      ('set ai.providers.%s.api_key = "SOME_ENV_VAR" (and export SOME_ENV_VAR=...) or a function'):format(name),
+    })
+  elseif source == "env" then
+    local set = os.getenv(var --[[@as string]])
+    local shown = M.var_label(var --[[@as string]])
+    if set and set ~= "" then
+      h.ok(("%s: %s is set"):format(label, shown))
+    else
+      h.warn(("provider `%s`: %s is NOT set"):format(name, shown), {
+        ('export %s=... or set ai.providers.%s.api_key = "OTHER_ENV_VAR" | function'):format(
+          shown:match("^%$(.+)$") or "<the variable>",
+          name
+        ),
+      })
+    end
+  elseif source == "function" then
+    h.ok(label .. ": key from api_key function")
+  else
+    h.info(label .. ": no API key configured")
+  end
+  local providers = require("slop.services.ai.providers")
+  if providers.format(p) == "vertex" and type(p.url) == "string" and p.url:find("/projects//", 1, true) then
+    h.error(("provider `%s`: the url has no Google Cloud project id (.../projects//...)"):format(name), {
+      "set the project id in ai.providers." .. name .. ".url (e.g. from an environment variable that is set)",
+    })
+  end
+end
+
+--- Health report of the provider a module uses (`opts.kind`: the kind the module needs).
+---@param name string
+---@param opts? {module?: string, kind?: "chat"|"fim"}
+---@return slop.ai.ProviderConfig?
+function M.health_provider(name, opts)
+  opts = opts or {}
+  local p = M.provider(name)
+  if type(p) ~= "table" then
+    vim.health.error(("provider `%s` is not configured in ai.providers"):format(tostring(name)))
+    return nil
+  end
+  if opts.kind and p.kind ~= opts.kind then
+    vim.health.error(
+      ("provider `%s` has kind `%s`; %s needs a %s provider"):format(
+        name,
+        tostring(p.kind),
+        opts.module or "this module",
+        opts.kind
+      )
+    )
+    return p
+  end
+  provider_health(name, p)
+  return p
+end
+
 function M.health()
   local h = vim.health
   local c = cfg()
   -- entries that are no table were reported with the config errors above
   for _, name in ipairs(M.providers()) do
-    local p = c.providers[name]
-    local source, var = M.api_key_source(p)
-    local label = ("provider `%s` (%s, %s)"):format(name, tostring(p.kind), tostring(p.service))
-    if source == "env" and not M.valid_var(var) then
-      -- never echo the value: it is most likely the key itself
-      h.error(("%s: %s"):format(label, M.NOT_A_NAME), {
-        ('set ai.providers.%s.api_key = "SOME_ENV_VAR" (and export SOME_ENV_VAR=...) or a function'):format(name),
-      })
-    elseif source == "env" then
-      local set = os.getenv(var --[[@as string]])
-      local shown = M.var_label(var --[[@as string]])
-      if set and set ~= "" then
-        h.ok(("%s: key from %s (set)"):format(label, shown))
-      else
-        h.warn(("%s: key from %s (NOT set)"):format(label, shown), {
-          ('export %s=... or set ai.providers.%s.api_key = "OTHER_ENV_VAR" | function'):format(
-            shown:match("^%$(.+)$") or "<the variable>",
-            name
-          ),
-        })
-      end
-    elseif source == "function" then
-      h.ok(label .. ": key from api_key function")
-    else
-      h.info(label .. ": no API key configured")
-    end
+    provider_health(name, c.providers[name])
   end
   local agents = vim.tbl_keys(c.agents)
   table.sort(agents)

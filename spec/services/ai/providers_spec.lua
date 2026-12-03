@@ -378,6 +378,100 @@ describe("services.ai providers", function()
     assert.equal(50, body.generationConfig.maxOutputTokens)
   end)
 
+  it("vertex: x-goog-api-key, mistral FIM body, the method follows the request's stream mode", function()
+    -- like the real API: :streamRawPredict answers SSE, :rawPredict one JSON object
+    srv = mock.start(function(req, res)
+      if req.path:find(":streamRawPredict$") then
+        res.stream(200, {
+          mock.sse({ choices = { { index = 0, delta = { content = "x + " } } } }),
+          mock.sse({ choices = { { index = 0, delta = { content = "1" }, finish_reason = "stop" } } }),
+          mock.sse("[DONE]"),
+        })
+      elseif req.path:find(":rawPredict$") then
+        res.json(200, { choices = { { index = 0, message = { content = "x + 1" } } } })
+      else
+        res.json(404, { error = { code = 404, message = "unexpected " .. req.target, status = "NOT_FOUND" } })
+      end
+    end)
+    local models = srv.url .. "/v1/projects/p1/locations/europe-west4/publishers/mistralai/models"
+    setup({
+      full = {
+        kind = "fim",
+        service = "vertex",
+        url = models .. "/codestral-2@001:rawPredict",
+        model = "codestral-2@001",
+        api_key = api_key,
+      },
+      base = { kind = "fim", service = "vertex", url = models .. "/", model = "codestral-2", api_key = api_key },
+    })
+    for _, name in ipairs({ "full", "base" }) do
+      for _, stream in ipairs({ true, false }) do
+        local out = wait_done(function(done)
+          ai.complete_fim({ provider = name, prompt = "a = ", suffix = "\n", stream = stream, on_done = done })
+        end)
+        local label = ("%s, stream = %s"):format(name, tostring(stream))
+        assert.is_nil(out.err and out.err.message, label)
+        assert.are.same({ "x + 1" }, out.value, label)
+      end
+    end
+    local req = srv.requests[1]
+    assert.equal(
+      "/v1/projects/p1/locations/europe-west4/publishers/mistralai/models/codestral-2@001:streamRawPredict",
+      req.path
+    )
+    assert.equal("sekret", req.headers["x-goog-api-key"])
+    assert.is_nil(req.headers.authorization)
+    local body = vim.json.decode(req.body)
+    assert.equal("codestral-2", body.model) -- never the @version
+    assert.equal("a = ", body.prompt)
+    assert.equal("\n", body.suffix)
+    assert.is_true(body.stream)
+    assert.is_false(vim.json.decode(srv.requests[2].body).stream)
+    assert.equal(
+      "/v1/projects/p1/locations/europe-west4/publishers/mistralai/models/codestral-2:rawPredict",
+      srv.requests[4].path
+    )
+  end)
+
+  it("vertex: OAuth token as Bearer, Google error messages, an url without a project is a config error", function()
+    srv = mock.start(function(_, res)
+      res.json(403, { { error = { code = 403, message = "Permission denied", status = "PERMISSION_DENIED" } } })
+    end)
+    vim.uv.os_setenv("TEST_VERTEX_TOKEN", "ya29.token")
+    setup({
+      chat = {
+        kind = "chat",
+        service = "vertex",
+        url = srv.url,
+        model = "mistral-small",
+        api_key = "TEST_VERTEX_TOKEN",
+      },
+      noproj = {
+        kind = "fim",
+        service = "vertex",
+        url = srv.url .. "/v1/projects//locations/europe-west4/publishers/mistralai/models/codestral-2:rawPredict",
+        model = "codestral-2",
+        api_key = api_key,
+      },
+    })
+    local out = wait_done(function(done)
+      ai.chat({ provider = "chat", messages = { { role = "user", content = "q" } }, on_done = done })
+    end)
+    assert.equal("http", out.err.kind)
+    assert.matches("HTTP 403: Permission denied", out.err.message)
+    local req = srv.requests[1]
+    assert.equal("/mistral-small:rawPredict", req.path)
+    assert.equal("Bearer ya29.token", req.headers.authorization)
+    assert.is_nil(req.headers["x-goog-api-key"])
+    assert.equal("q", vim.json.decode(req.body).messages[1].content)
+    out = wait_done(function(done)
+      ai.complete_fim({ provider = "noproj", prompt = "p", suffix = "s", on_done = done })
+    end)
+    assert.equal("config", out.err.kind)
+    assert.matches("no project id", out.err.message)
+    assert.equal(1, #srv.requests)
+  end)
+
   it("chat-FIM: a chat provider serves complete_fim with <END>-separated alternatives", function()
     srv = mock.start(function(_, res)
       res.stream(200, {

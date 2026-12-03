@@ -464,29 +464,9 @@ return {
   health = function()
     local h = vim.health
     local c = require("slop.config").get("complete")
-    local ok_ai, ai = pcall(require, "slop.services.ai")
-    local p = ok_ai and ai.provider(c.provider) or nil
-    if not p then
-      h.error(("provider `%s` is not defined in ai.providers"):format(c.provider))
-    else
-      local source, var = ai.api_key_source(p)
-      local msg = ("provider `%s` (%s, %s, %s)"):format(c.provider, p.kind, p.service or "?", p.model)
-      if source == "env" and not ai.valid_var(var) then
-        h.error(msg .. ": " .. ai.NOT_A_NAME) -- never echo the value: it is most likely the key itself
-      elseif source == "env" then
-        local shown = ai.var_label(var --[[@as string]])
-        local set = os.getenv(var --[[@as string]])
-        if not set or set == "" then
-          h.warn(msg .. (": %s is NOT set"):format(shown))
-        else
-          h.ok(msg .. (": key from %s (set)"):format(shown))
-        end
-      else
-        h.ok(msg .. ": key " .. source)
-      end
-      if p.kind == "chat" then
-        h.info("chat provider: completions use chat-FIM prompting (slower than a FIM endpoint)")
-      end
+    local p = require("slop.services.ai").health_provider(c.provider, { module = "complete" })
+    if p and p.kind == "chat" then
+      h.info("chat provider: completions use chat-FIM prompting (slower than a FIM endpoint)")
     end
     if vim.fn.executable("curl") == 1 then
       h.ok("curl found")

@@ -141,6 +141,7 @@ local function health()
     h.info("AI backend: ACP agent " .. tostring(cfg.ai.agent))
   else
     h.info("AI backend: chat provider " .. tostring(cfg.ai.provider))
+    require("slop.services.ai").health_provider(cfg.ai.provider, { module = "rest", kind = "chat" })
   end
 end
 

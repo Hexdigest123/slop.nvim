@@ -116,4 +116,52 @@ describe("ai api key resolution", function()
     end
     assert.matches("environment variable NAME", all)
   end)
+
+  it("health of every module reports the key of the provider the user configured for it", function()
+    vim.uv.os_unsetenv("TEST_FIM_KEY")
+    vim.uv.os_setenv("TEST_CHAT_KEY", "chat-secret")
+    require("slop").setup({
+      ai = {
+        providers = {
+          fim = {
+            kind = "fim",
+            service = "vertex",
+            model = "codestral-2",
+            api_key = "TEST_FIM_KEY",
+            url = "https://europe-west4-aiplatform.googleapis.com/v1/projects/"
+              .. "/locations/europe-west4/publishers/mistralai/models",
+          },
+          chat = { kind = "chat", service = "anthropic", url = "u", model = "claude", api_key = "TEST_CHAT_KEY" },
+        },
+      },
+      commit = { provider = "chat" },
+      doc = { provider = "fim" },
+    })
+    local reg = require("slop.core.registry")
+    local function report(fn)
+      local out, orig = {}, vim.health
+      vim.health = setmetatable({}, {
+        __index = function(_, kind)
+          return function(msg)
+            out[#out + 1] = kind .. ": " .. tostring(msg)
+          end
+        end,
+      })
+      local ok, herr = pcall(fn)
+      vim.health = orig
+      assert(ok, herr)
+      return table.concat(out, "\n")
+    end
+    local complete = report(reg.spec("complete").health)
+    assert.matches("warn: provider `fim`: %$TEST_FIM_KEY is NOT set", complete)
+    assert.matches("error: provider `fim`: the url has no Google Cloud project id", complete)
+    local commit = report(reg.spec("commit").health)
+    assert.matches("ok: provider `chat` %(chat, anthropic, claude%): %$TEST_CHAT_KEY is set", commit)
+    assert.is_nil(commit:find("chat-secret", 1, true))
+    assert.matches("error: provider `fim` has kind `fim`; doc needs a chat provider", report(reg.spec("doc").health))
+    assert.matches("ok: provider `chat` .*TEST_CHAT_KEY is set", report(reg.spec("rest").health))
+    local service = report(ai.health)
+    assert.matches("warn: provider `fim`: %$TEST_FIM_KEY is NOT set", service)
+    assert.matches("ok: provider `chat` .*TEST_CHAT_KEY is set", service)
+  end)
 end)

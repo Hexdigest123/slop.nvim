@@ -1,7 +1,7 @@
 --- Provider adapters: turn slop.ai requests into core.http requests and parse responses. OWNER: complete.
 ---
---- One file per dialect (providers/<format>.lua): mistral, openai, anthropic, gemini, llamacpp. `format` defaults to
---- a dialect derived from the provider's `service` (see `M.format`). Users can register their own adapter.
+--- One file per dialect (providers/<format>.lua): mistral, openai, anthropic, gemini, vertex, llamacpp. `format`
+--- defaults to a dialect derived from the provider's `service` (see `M.format`). Users can register their own adapter.
 ---@class slop.ai.providers
 local M = {}
 
@@ -36,10 +36,11 @@ M.service_format = {
   claude = "anthropic",
   gemini = "gemini",
   google = "gemini",
+  vertex = "vertex",
   llamacpp = "llamacpp",
 }
 
-local builtin = { mistral = true, openai = true, anthropic = true, gemini = true, llamacpp = true }
+local builtin = { mistral = true, openai = true, anthropic = true, gemini = true, vertex = true, llamacpp = true }
 
 --- Dialect name of a provider config.
 ---@param p slop.ai.ProviderConfig
