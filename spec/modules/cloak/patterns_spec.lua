@@ -142,6 +142,24 @@ describe("cloak patterns", function()
     assert.equal(0, #P.rules_for(rules, "/a/other/db.yaml"))
     assert.equal(0, #P.rules_for(rules, "/a/.env.example", { ".env.example" }))
     assert.equal(0, #P.rules_for(rules, ""))
+    -- letter case is ignored, in the rules' globs and in `exclude`
+    assert.equal(1, #P.rules_for(rules, "/a/.ENV.Local"))
+    assert.equal(1, #P.rules_for(rules, "/a/Config/DB.YAML"))
+    assert.equal(0, #P.rules_for(rules, "/a/.ENV.EXAMPLE", { ".env.example" }))
+    local upper = P.normalize({ { file_pattern = "*.YAML", cloak_pattern = ":.+" } })
+    assert.equal(1, #P.rules_for(upper, "/a/db.yaml"))
+  end)
+
+  it("validate reports file patterns that are no valid globs (they would match no file)", function()
+    local errs = P.validate({
+      { file_pattern = ".env*", cloak_pattern = "=.+" },
+      { file_pattern = "*.{yaml,yml", cloak_pattern = ":.+" },
+      { file_pattern = { "*.ini", "", "secret[0-9.txt" }, cloak_pattern = "=.+" },
+    }, "patterns")
+    assert.equal(3, #errs, vim.inspect(errs))
+    assert.matches("^patterns%[2%]%.file_pattern: invalid glob", errs[1])
+    assert.matches("^patterns%[3%]%.file_pattern%[2%]: invalid glob", errs[2])
+    assert.matches("^patterns%[3%]%.file_pattern%[3%]: invalid glob", errs[3])
   end)
 
   it("validate reports bad patterns with paths", function()
@@ -260,6 +278,29 @@ describe("cloak patterns", function()
       end
       for _, line in ipairs({ "Host: example.com", "Accept: */*", "@baseUrl = https://example.com", "GET /users" }) do
         assert.are.same({}, apply("/p/api.http", line), line)
+      end
+    end)
+
+    it(".http JSON bodies: a value is masked up to ITS closing quote, the fields after it stay", function()
+      local cases = {
+        ['{"apiKey":"abc","n":1}'] = { 'abc"' },
+        ['{"password": "hunter2", "user": "bob", "note": "x"}'] = { 'hunter2"' },
+        ['{"user": "bob", "token": "t1", "page": "2", "secret": "s2"}'] = { 't1"', 's2"' },
+        -- escapes: \" and \\ belong to the value, also right before its closing quote
+        ['{"password": "a\\"b", "user": "bob"}'] = { 'a\\"b"' },
+        ['{"password": "a\\"b\\"c", "user": "bob"}'] = { 'a\\"b\\"c"' },
+        ['{"password": "ends\\\\", "user": "bob"}'] = { 'ends\\\\"' },
+        ['{"password": "q\\"", "user": "bob"}'] = { 'q\\""' },
+        ['{"token": "l1\\nl2\\nl3\\nl4\\n", "user": "bob"}'] = { 'l1\\nl2\\nl3\\nl4\\n"' },
+        ['{"token": "a\\"b\\"c\\"d\\"", "user": "bob"}'] = { 'a\\"b\\"c\\"d\\""' },
+        -- one character, and nothing to hide
+        ['{"key": "k", "user": "bob"}'] = { 'k"' },
+        ['{"password": "", "user": "bob"}'] = {},
+        ['{"token": 12345, "user": "bob"}'] = {},
+        ['{"note": "token", "user": "bob"}'] = {},
+      }
+      for line, want in pairs(cases) do
+        assert.are.same(want, apply("/p/api.http", line), line)
       end
     end)
   end)

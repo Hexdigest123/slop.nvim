@@ -194,7 +194,21 @@ function M.completion(buf, enabled)
     return
   end
   if not enabled then
-    if saved[buf] then
+    local was = saved[buf]
+    if was then
+      -- `:bdelete` drops the buffer's variables and local options (the buffer keeps its number, and `was` what
+      -- the user had): disabled once more
+      if vim.b[buf].completion ~= false then
+        vim.b[buf].completion = false
+        if was.has_ac then
+          pcall(function()
+            vim.bo[buf].autocomplete = false
+          end)
+        end
+        if was.cmp then
+          cmp_set(buf, false, was.cmp_prev)
+        end
+      end
       return
     end
     local s = { completion = vim.b[buf].completion }

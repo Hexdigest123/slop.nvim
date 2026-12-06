@@ -146,6 +146,53 @@ describe("secrets", function()
     assert.are.same({ "/a/b.lua" }, secrets.filter_paths({ "/a/.env", "/a/b.lua", "/a/k.pem" }))
   end)
 
+  it("block globs ignore letter case", function()
+    require("slop.config").setup({ cloak = false })
+    for _, p in ipairs({
+      "/p/.ENV",
+      "/p/.Env.local",
+      "/p/server.PEM",
+      "/p/Server.Key",
+      "/p/Secrets.toml",
+      "/p/client_Secret.json",
+      "/p/Credentials.json",
+      "/p/ID_RSA",
+      "/p/.NETRC",
+      "/p/.Kube/Config",
+      "/p/Service-Account.JSON",
+    }) do
+      assert.is_true(secrets.is_blocked(p), p)
+    end
+    assert.is_false(secrets.is_blocked("/p/README.md"))
+    assert.is_false(secrets.is_blocked("/p/Keyboard.c"))
+    assert.are.same({ "/a/Main.lua" }, secrets.filter_paths({ "/a/.ENV", "/a/Main.lua", "/a/K.PEM" }))
+    -- the user's globs too, whatever case they are written in
+    require("slop.config").setup({ cloak = false, secrets = { block = { "*.Vault", "Private/**" } } })
+    assert.is_true(secrets.is_blocked("/p/x.VAULT"))
+    assert.is_true(secrets.is_blocked("/p/private/notes.txt"))
+    assert.is_true(secrets.match_glob("*.HTTP", "/p/api.http"))
+    assert.is_true(secrets.match_glob("config/*.yaml", "/p/Config/DB.YAML"))
+  end)
+
+  it("a glob in secrets.block that is not valid is a config error (it would block nothing)", function()
+    local config = require("slop.config")
+    for _, g in ipairs(config.core_defaults.secrets.block) do
+      assert.is_true(secrets.valid_glob(g), g) -- (the schema does not compile the default list)
+    end
+    config.setup({ cloak = false, secrets = { block = { "*.pem", "*.{pem,key" } } })
+    local errs = table.concat(config.errors("secrets"), "\n")
+    assert.matches("secrets%.block: expected list of file globs", errs)
+    assert.matches("item 2 is not a valid glob", errs)
+    assert.falsy(errs:find("{pem", 1, true), "option values are not echoed")
+    config.setup({ cloak = false, secrets = { block = { "" } } })
+    assert.matches("item 1 is not a valid glob", table.concat(config.errors("secrets"), "\n"))
+    config.setup({ cloak = false, secrets = { block = { "*.pem", "~/vault/**", "*.{key,p12}", "[Ss]ecret?" } } })
+    assert.are.same({}, config.errors("secrets"))
+    assert.is_false(secrets.valid_glob("secret[0-9.txt"))
+    assert.is_false(secrets.valid_glob(""))
+    assert.is_false(secrets.valid_glob(3))
+  end)
+
   it("filter_paths normalizes each path once (bulk filtering of a project's file list)", function()
     local paths = {}
     for i = 1, 500 do
@@ -219,6 +266,188 @@ describe("secrets", function()
     local got = vim.json.decode(res.stdout)
     assert.equal("diff --git a/main.lua b/main.lua\n--- a/main.lua\n+++ b/main.lua\n@@ -1 +1 @@\n-x\n+aws = ", got.out)
     assert.equal(1, got.n)
+  end)
+
+  describe("redact_diff headers", function()
+    local function finder()
+      secrets.register({
+        name = "http-only",
+        match_path = function(p)
+          return p:match("%.http$") ~= nil
+        end,
+        spans = function(_, lines)
+          local out = {}
+          for i, l in ipairs(lines) do
+            local s = l:find("Bearer ", 1, true)
+            if s then
+              out[#out + 1] = { row = i - 1, col = s + 6, end_col = #l }
+            end
+          end
+          return out
+        end,
+      })
+    end
+    before_each(function()
+      require("slop.config").setup({ cloak = false })
+      finder()
+    end)
+    after_each(function()
+      secrets.unregister("http-only")
+    end)
+
+    it("drops the line of the file git repeats after a hunk header's closing @@", function()
+      -- (git's "function context": the nearest line above the hunk that starts with a letter, here a header that
+      -- no hunk line shows; found by redacting real `git diff` output)
+      local out, n = secrets.redact_diff(table.concat({
+        "diff --git a/api.http b/api.http",
+        "index 7c7a166..0d5579f 100644",
+        "--- a/api.http",
+        "+++ b/api.http",
+        "@@ -8,5 +8,5 @@ Authorization: Bearer hdrTOKENabc.def.ghi",
+        '   "c": 3,',
+        '-  "d": 4',
+        '+  "d": 5',
+        "@@ -40 +40,2 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj",
+        " x",
+        "+y",
+        "diff --git a/settings.py b/settings.py",
+        "--- a/settings.py",
+        "+++ b/settings.py",
+        '@@ -6,2 +6,2 @@ STRIPE_KEY = "sk_live_0123456789abcdefABCDEF"',
+        "-    6,",
+        "+    7,",
+        "@@@ -1,2 -1,2 +1,3 @@@ combined = AKIAIOSFODNN7EXAMPLE",
+        "@@ garbage that is no range AKIAIOSFODNN7EXAMPLE",
+      }, "\n"))
+      for _, leak in ipairs({ "hdrTOKEN", "MIIEvQ", "sk_live_", "AKIAIOSFODNN7EXAMPLE", "Authorization" }) do
+        assert.falsy(out:find(leak, 1, true), leak)
+      end
+      assert.truthy(out:find("\n@@ -8,5 +8,5 @@\n", 1, true))
+      assert.truthy(out:find("\n@@ -40 +40,2 @@\n", 1, true))
+      assert.truthy(out:find("\n@@ -6,2 +6,2 @@\n", 1, true))
+      assert.truthy(out:find("\n@@@ -1,2 -1,2 +1,3 @@@\n", 1, true))
+      assert.matches("\n@@$", out)
+      assert.truthy(out:find('+  "d": 5', 1, true))
+      assert.equal(0, n)
+    end)
+
+    it("names with a space: the TAB git puts after them in ---/+++ is not part of the name", function()
+      local function diff(old, new, tab)
+        return table.concat({
+          ("diff --git a/%s b/%s"):format(old, new),
+          "similarity index 79%",
+          "rename from " .. old,
+          "rename to " .. new,
+          ("--- a/%s%s"):format(old, tab),
+          ("+++ b/%s%s"):format(new, tab),
+          "@@ -1,3 +1,3 @@",
+          " GET https://example.invalid/x",
+          "-Authorization: Bearer oldtoken123",
+          "+Authorization: see the vault",
+          " X-Other: Bearer unchangedtoken",
+        }, "\n")
+      end
+      -- a rename to a name without rules: the old side still has the old name's rules
+      local out = secrets.redact_diff(diff("api tests.http", "api notes.txt", "\t"))
+      assert.falsy(out:find("oldtoken123", 1, true), out)
+      assert.truthy(out:find("-Authorization: Bearer <redacted>", 1, true))
+      assert.truthy(out:find("+Authorization: see the vault", 1, true))
+      assert.truthy(out:find("--- a/api tests.http\t\n", 1, true), "header lines are kept as they are")
+      -- an unchanged line is in both files: secret when either name's rules say so
+      assert.falsy(out:find("unchangedtoken", 1, true), out)
+      assert.equal(out, (secrets.redact_diff(diff("api tests.http", "api notes.txt", "\t"))))
+      -- in place: both sides
+      out = secrets.redact_diff(table.concat({
+        "diff --git a/my api.http b/my api.http",
+        "--- a/my api.http\t",
+        "+++ b/my api.http\t",
+        "@@ -1 +1 @@",
+        "-Authorization: Bearer old",
+        "+Authorization: Bearer new",
+      }, "\n"))
+      assert.truthy(out:find("-Authorization: Bearer <redacted>\n+Authorization: Bearer <redacted>", 1, true), out)
+    end)
+
+    it("paths that git C-quoted are unquoted (diff --git, ---/+++, rename from)", function()
+      for line, want in pairs({
+        ['diff --git "a/caf\\303\\251/.env" "b/caf\\303\\251/.env"'] = { "café/.env", "café/.env" },
+        ['diff --git a/plain.txt "b/pl\\303\\244n.txt"'] = { "plain.txt", "plän.txt" },
+        ['diff --git "a/na\\303\\257ve.http" b/new name.txt'] = { "naïve.http", "new name.txt" },
+        ['diff --git "a/we\\"ird\\\\dir/tab\\tname.http" "b/x\\ny"'] = { 'we"ird\\dir/tab\tname.http', "x\ny" },
+        ["diff --git a/a.txt b/b c.txt"] = { "a.txt", "b c.txt" },
+        ['diff --git "a/unterminated b/x'] = {},
+        ["index 1..2 100644"] = {},
+      }) do
+        assert.are.same(want, { secrets.diff_paths(line) }, line)
+      end
+      -- (what real `git diff` prints for these names)
+      local out = secrets.redact_diff(table.concat({
+        'diff --git "a/caf\\303\\251/.env" "b/caf\\303\\251/.env"',
+        "index 750364e..fe95f01 100644",
+        '--- "a/caf\\303\\251/.env"',
+        '+++ "b/caf\\303\\251/.env"',
+        "@@ -1 +1 @@",
+        "-KEY=envsecret1",
+        "+KEY=envsecret2",
+        'diff --git "a/caf\\303\\251/api.http" "b/caf\\303\\251/api.http"',
+        '--- "a/caf\\303\\251/api.http"',
+        '+++ "b/caf\\303\\251/api.http"',
+        "@@ -1,2 +1,2 @@",
+        " GET https://example.invalid/x",
+        "-Authorization: Bearer oldtoken123",
+        "+Authorization: Bearer newtoken123",
+        'diff --git "a/na\\303\\257ve.http" b/renamed.txt',
+        "similarity index 95%",
+        'rename from "na\\303\\257ve.http"',
+        "rename to renamed.txt",
+        '--- "a/na\\303\\257ve.http"',
+        "+++ b/renamed.txt",
+        "@@ -1,2 +1,2 @@",
+        "-Authorization: Bearer movedtoken789",
+        "+see the vault",
+        'diff --git "a/we\\"ird dir/tab\\tname.http" "b/we\\"ird dir/tab\\tname.http"',
+        '--- "a/we\\"ird dir/tab\\tname.http"\t',
+        '+++ "b/we\\"ird dir/tab\\tname.http"\t',
+        "@@ -1 +1 @@",
+        "-Authorization: Bearer oldcookie456",
+        "+Authorization: Bearer newcookie456",
+        'diff --git a/docs.txt "b/secr\\303\\251ts/id_rsa"',
+        "rename from docs.txt",
+        'rename to "secr\\303\\251ts/id_rsa"',
+        "@@ -1 +1 @@",
+        "-was public",
+        "+now private",
+      }, "\n"))
+      for _, leak in ipairs({ "envsecret", "token123", "movedtoken789", "cookie456", "now private" }) do
+        assert.falsy(out:find(leak, 1, true), leak .. "\n" .. out)
+      end
+      assert.truthy(out:find("[slop: diff of café/.env omitted]", 1, true), out)
+      assert.truthy(out:find("[slop: diff of secréts/id_rsa omitted]", 1, true), out)
+      assert.truthy(out:find('--- "a/caf\\303\\251/api.http"\n', 1, true), "quoted header lines are kept")
+      assert.truthy(out:find("+see the vault", 1, true))
+      -- a control character of an unquoted name does not break the note's line
+      out = secrets.redact_diff('diff --git "a/x\\ny/.env" "b/x\\ny/.env"\n@@ -1 +1 @@\n+A=1')
+      assert.truthy(out:find("[slop: diff of x?y/.env omitted]", 1, true), out)
+    end)
+
+    it("opts.path: the file of a diff made in memory (hunks without a header, a path with ' b/' in it)", function()
+      local hunks = "@@ -1,2 +1,2 @@\n GET /x\n-Authorization: Bearer old\n+Authorization: Bearer new"
+      assert.truthy(secrets.redact_diff(hunks):find("Bearer old", 1, true), "no header, no path: no rule can apply")
+      local out, n = secrets.redact_diff(hunks, { path = "/p/my b/api.http" })
+      local red = "Authorization: Bearer <redacted>"
+      assert.equal("@@ -1,2 +1,2 @@\n GET /x\n-" .. red .. "\n+" .. red, out)
+      assert.equal(2, n)
+      -- it wins over what a header says
+      out = secrets.redact_diff("diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n" .. hunks, {
+        path = "/p/my b/api.http",
+      })
+      assert.falsy(out:find("Bearer old", 1, true), out)
+      assert.falsy(out:find("Bearer new", 1, true), out)
+      -- a blocked file is not sent at all
+      out, n = secrets.redact_diff("@@ -1 +1 @@\n-A=1\n+A=2", { path = "/p/my b/.env" })
+      assert.equal("[slop: diff of /p/my b/.env omitted]", out)
+      assert.equal(1, n)
+    end)
   end)
 
   describe("symlinks", function()
@@ -397,6 +626,89 @@ describe("secrets", function()
       assert.are.same({ BODY2, BODY }, (secrets.redact_lines("/p/key-notes.md", { BODY2, BODY }, 3)))
     end)
 
+    it("keys written line by line as string literals in code (.. / . / + concatenation, b\"…\", calls)", function()
+      local BEG, END, TAIL = "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", "dGVzdGtleQ=="
+      local function tail_leaks(text, path)
+        local red = secrets.redact_text(text, path)
+        return leaks(text, path) or red:find(TAIL, 1, true) ~= nil
+      end
+      -- Lua (this very file writes a key that way), leading and trailing operator
+      local lua = ('local k = "%s\\n"\n  .. "%s\\n"\n  .. "%s\\n"\n  .. "%s\\n"\n  .. "%s"\nlocal after = 1')
+      assert.is_false(tail_leaks(lua:format(BEG, BODY, BODY2, TAIL, END), "/p/x.lua"))
+      assert.equal(
+        ('local k = "%s\\n"\n<redacted>\n<redacted>\n<redacted>\n  .. "%s"\nlocal after = 1'):format(BEG, END),
+        (secrets.redact_text(lua:format(BEG, BODY, BODY2, TAIL, END), "/p/x.lua"))
+      )
+      assert.is_false(
+        tail_leaks(('k = "%s\\n" ..\n  "%s\\n" ..\n  "%s\\n" ..\n  "%s"'):format(BEG, BODY, TAIL, END), "/p/x.lua")
+      )
+      -- PHP / Perl
+      assert.is_false(
+        tail_leaks(('$k = "%s\\n" .\n  "%s\\n" .\n  "%s\\n" .\n  "%s";'):format(BEG, BODY, TAIL, END), "/p/x.php")
+      )
+      assert.is_false(
+        tail_leaks(('$k = "%s\\n"\n  . "%s\\n"\n  . "%s\\n"\n  . "%s";'):format(BEG, BODY, TAIL, END), "/p/x.php")
+      )
+      -- Python bytes literals; the END line keeps its prefix
+      local py = ('KEY = (\n    b"%s\\n"\n    b"%s\\n"\n    b"%s\\n"\n    b"%s\\n"\n)'):format(BEG, BODY, TAIL, END)
+      assert.is_false(tail_leaks(py, "/p/x.py"))
+      assert.truthy(secrets.redact_text(py, "/p/x.py"):find('    b"' .. END, 1, true))
+      -- Java with comments after the operator, a builder, shell echo lines
+      local java = 'String k = "%s\\n" + // header\n  "%s\\n" + // 1\n  "%s\\n" + // last\n  "%s";'
+      assert.is_false(tail_leaks(java:format(BEG, BODY, TAIL, END), "/p/X.java"))
+      java = 'sb.append("%s\\n");\nsb.append("%s\\n");\nsb.append("%s\\n");\nsb.append("%s");'
+      assert.is_false(tail_leaks(java:format(BEG, BODY, TAIL, END), "/p/X.java"))
+      local sh = "echo '%s' > k\necho '%s' >> k\necho '%s' >> k\necho '%s' >> k\nchmod 600 k"
+      sh = sh:format(BEG, BODY, TAIL, END)
+      assert.equal(
+        ("echo '%s' > k\n<redacted>\n<redacted>\necho '%s' >> k\nchmod 600 k"):format(BEG, END),
+        (secrets.redact_text(sh, "/p/x.sh"))
+      )
+      -- several literals on one line, list items, quoted text, the "-" lines of a patch file
+      assert.is_false(leaks(('k = "%s\\n" + "%s\\n" + "%s\\n" + "%s"'):format(BEG, BODY, BODY2, END), "/p/x.js"))
+      assert.is_false(leaks(("key:\n  - %s\n  - %s\n  - %s"):format(BEG, BODY, END), "/p/x.yaml"))
+      assert.is_false(leaks(("> %s\n> %s\n> %s"):format(BEG, BODY, END), "/p/x.md"))
+      assert.is_false(leaks(("-%s\n-%s\n-%s"):format(BEG, BODY, END), "/p/x.patch"))
+      -- the ssh.com format
+      local B2, E2 = "---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----", "---- END SSH2 ENCRYPTED PRIVATE KEY ----"
+      assert.equal(
+        B2 .. "\n<redacted>\n<redacted>\n" .. E2,
+        (secrets.redact_text(("%s\nSubject: me\n%s\n%s"):format(B2, BODY, E2)))
+      )
+    end)
+
+    it("code around a marker is still only a mention", function()
+      for _, code in ipairs({
+        'if line:find("-----BEGIN PRIVATE KEY-----", 1, true) then\n  return\nend\nlocal x = 1',
+        'if (pem.includes("-----BEGIN PRIVATE KEY-----")) {\n  console.log("Found");\n}',
+        'echo "expecting -----BEGIN PRIVATE KEY----- here"\necho "done" >> log\nexit 1',
+        "const begin = '-----BEGIN PRIVATE KEY-----'\nconst encoding = 'utf8'\nconst n = 1",
+      }) do
+        assert.equal(code, (secrets.redact_text(code, "/p/x.txt")), code)
+      end
+    end)
+
+    it("a key block longer than LOOKBACK rows still covers a window in its middle", function()
+      local lines = { "-----BEGIN PGP PRIVATE KEY BLOCK-----", "" }
+      for _ = 1, 600 do
+        lines[#lines + 1] = BODY
+      end
+      vim.list_extend(lines, { "-----END PGP PRIVATE KEY BLOCK-----", "local x = 1", BODY })
+      local buf = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_name(buf, "/p/backup.asc")
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      assert.is_true(600 > secrets.LOOKBACK * 2)
+      for _, from in ipairs({ 150, 250, 400, 540 }) do
+        local red, n = secrets.redact_lines(buf, vim.api.nvim_buf_get_lines(buf, from, from + 60, false), from)
+        assert.equal(60, n, "rows from " .. from)
+        assert.are.same({ "<redacted>" }, vim.fn.uniq(red))
+        assert.is_true(secrets.is_cloaked(buf, { from + 5, 0, from + 5, 10 }))
+      end
+      -- below the block, and a base64-looking line that follows no key
+      assert.is_false(secrets.is_cloaked(buf, { 603, 0, 604, 64 }))
+      assert.are.same({ "local x = 1", BODY }, (secrets.redact_lines(buf, { "local x = 1", BODY }, 603)))
+    end)
+
     it("a mere mention of a marker in code does not redact what follows", function()
       local code = table.concat({
         "func isKey(s string) bool {",
@@ -505,6 +817,44 @@ describe("secrets", function()
       }) do
         assert.equal(s, red(s))
       end
+    end)
+
+    it("leave what only refers to a secret alone: variables, placeholders, kebab-case identifiers", function()
+      for _, s in ipairs({
+        "DATABASE_URL: postgres://app:${POSTGRES_PASSWORD}@db:5432/app",
+        "REDIS_URL: redis://:$REDIS_PASSWORD@cache:6379/0",
+        "url: amqp://{{rabbit_user}}:{{rabbit_pass}}@mq/",
+        "url: https://deploy:${{secrets.DEPLOY_TOKEN}}@example.com/repo.git",
+        "url: postgres://user:${var.db_password}@host/db",
+        'local url = ("%s://%s:%s@%s/%s"):format(scheme, user, pass, host, db)',
+        'url = f"postgresql://{user}:{password}@{host}/{db}"',
+        'url = "postgresql://%(user)s:%(password)s@%(host)s/db" % cfg',
+        'url = "mysql://#{user}:#{pass}@#{host}/db"',
+        "# connect with mysql://USER:<password>@HOST/DB or mysql://user:[password]@host/db",
+        "mask: https://user:***@host/",
+        ".sk-toggleable__label-arrow { color: red }",
+        "import sk-learn-contrib-extra-package-name",
+        "placeholder: sk-your-api-key-goes-here-please",
+      }) do
+        assert.equal(s, red(s))
+      end
+      -- real values stay secrets, also next to a variable or with a default in it
+      for from, to in pairs({
+        ["postgres://app:hunter2@db/app"] = "postgres://app:<redacted>@db/app",
+        ["postgres://app:p$VAR@db/app"] = "postgres://app:<redacted>@db/app",
+        ["postgres://app:${PW:-hunter2}@db/app"] = "postgres://app:<redacted>@db/app",
+        ["postgres://app:$ecret!@db/app"] = "postgres://app:<redacted>@db/app",
+        ["mysql://USER:PASSWORD@HOST/DB"] = "mysql://USER:<redacted>@HOST/DB",
+        ["sk-toggleable-label-arrow-V2"] = "<redacted>",
+        ["sk-abcdefghijklmnopqrst0"] = "<redacted>",
+      }) do
+        assert.equal(to, red(from), from)
+      end
+      -- so such a line does not count as secret (no completion, no edit) either
+      local buf = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_name(buf, "/p/docker-compose.yml")
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "  DB_URL: postgres://app:${POSTGRES_PASSWORD}@db:5432/app" })
+      assert.is_false(secrets.is_cloaked(buf))
     end)
 
     it("are AI-only (never display spans) and can be turned off with secrets.detectors = false", function()

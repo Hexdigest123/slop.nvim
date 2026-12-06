@@ -3,8 +3,17 @@
 ---
 --- init.lua stays cheap: the heavy parts (patterns, render, integrations) are required inside functions.
 
+---@class slop.cloak.SafeConfig  what an invalid config is still good for (see api._secrets_fallback)
+---@field patterns table[]          the rules that are valid on their own
+---@field blocked string[]          file patterns of the others
+---@field builtin_patterns boolean
+---@field exclude string[]
+---@field try_all_patterns boolean
+
 local state = {
   cfg = nil, ---@type table?
+  safe = nil, ---@type slop.cloak.SafeConfig?  set while the module is enabled but cannot load
+  fallback = nil, ---@type slop.secrets.Provider?  the provider handed to core.secrets meanwhile
   rules = {}, ---@type slop.cloak.Rule[]
   extra = {}, ---@type table<string, table[]>  add_rules() sets (raw cloak.nvim-style rules)
   extra_order = {}, ---@type string[]
@@ -25,7 +34,7 @@ end
 
 --- Compile every rule set: user/cloak.nvim `patterns`, slop builtins, add_rules() sets.
 local function compile()
-  local cfg = assert(state.cfg)
+  local cfg = assert(state.cfg or state.safe)
   local p = patterns()
   local all = p.normalize(cfg.patterns, "patterns")
   if cfg.builtin_patterns ~= false then
@@ -44,30 +53,83 @@ end
 local function rules_for(path)
   local c = state.path_cache[path]
   if not c then
-    c = patterns().rules_for(state.rules, path, state.cfg and state.cfg.exclude)
+    local cfg = state.cfg or state.safe
+    c = patterns().rules_for(state.rules, path, cfg and cfg.exclude)
     state.path_cache[path] = c
   end
   return c
 end
 
-local function register_provider()
-  local secrets = require("slop.core.secrets")
-  local block = {}
+--- Globs of the files never sent to AI: `block = true` rules and, without a valid config, the files of the rules
+--- that could not be used.
+---@param into string[]  filled in place (core.secrets keeps the provider table)
+---@return string[]
+local function block_globs(into)
+  for i = #into, 1, -1 do
+    into[i] = nil
+  end
   for _, r in ipairs(state.rules) do
     if r.block then
-      vim.list_extend(block, r.file_patterns)
+      vim.list_extend(into, r.file_patterns)
     end
   end
-  secrets.register({
+  if not state.cfg and state.safe then
+    vim.list_extend(into, state.safe.blocked)
+  end
+  return into
+end
+
+---@return slop.secrets.Provider
+local function provider()
+  return {
     name = "cloak",
-    block = block,
+    block = block_globs({}),
     match_path = function(path)
       return #rules_for(path) > 0
     end,
     spans = function(path, lines, first_row)
-      return patterns().compute(rules_for(path), lines, first_row, state.cfg)
+      return patterns().compute(rules_for(path), lines, first_row, state.cfg or state.safe)
     end,
-  })
+  }
+end
+
+local function register_provider()
+  state.safe, state.fallback = nil, nil
+  require("slop.core.secrets").register(provider())
+end
+
+---@param v any
+---@return string[]
+local function strings(v)
+  local out = {}
+  for _, g in ipairs(type(v) == "table" and v or { v }) do
+    if type(g) == "string" and g ~= "" then
+      out[#out + 1] = g
+    end
+  end
+  return out
+end
+
+--- What a config that failed validation is still good for: every rule that is valid on its own. The files of the
+--- other rules are blocked for AI: which of their values were to be hidden cannot be known.
+---@param cfg table
+local function salvage(cfg)
+  local p = patterns()
+  local good, blocked = {}, {}
+  for _, r in ipairs(type(cfg.patterns) == "table" and cfg.patterns or {}) do
+    if #p.validate({ r }, "patterns") == 0 then
+      good[#good + 1] = r
+    elseif type(r) == "table" then
+      vim.list_extend(blocked, strings(r.file_pattern))
+    end
+  end
+  return {
+    patterns = good,
+    blocked = blocked,
+    builtin_patterns = cfg.builtin_patterns ~= false,
+    exclude = strings(cfg.exclude),
+    try_all_patterns = cfg.try_all_patterns ~= false,
+  }
 end
 
 local function rebuild()
@@ -223,6 +285,9 @@ function api.add_rules(name, rules)
   state.extra[name] = vim.deepcopy(rules)
   if state.cfg then
     rebuild()
+  elseif state.fallback then
+    compile()
+    block_globs(state.fallback.block)
   end
 end
 
@@ -237,7 +302,33 @@ function api.remove_rules(name)
   end, state.extra_order)
   if state.cfg then
     rebuild()
+  elseif state.fallback then
+    compile()
+    block_globs(state.fallback.block)
   end
+end
+
+--- For core.secrets, not for users: the provider to use while cloak is enabled but cannot load (invalid options, a
+--- failing setup). It is made of the rules that are valid, so a typo in a display option does not switch AI
+--- redaction off; nothing is masked on screen meanwhile.
+---@private
+---@return slop.secrets.Provider?
+function api._secrets_fallback()
+  if state.cfg then
+    return nil -- loaded: setup() registered the real provider
+  end
+  local ok, cfg = pcall(function()
+    return require("slop.config").get("cloak")
+  end)
+  state.safe = salvage(ok and type(cfg) == "table" and cfg or {})
+  compile()
+  state.fallback = provider()
+  log().warn(
+    "could not load (see :checkhealth slop): no masks on screen. AI requests are still redacted with its"
+      .. " valid rules%s",
+    #state.safe.blocked > 0 and "; the files of the invalid rules are blocked" or ""
+  )
+  return state.fallback
 end
 
 -- Spec -----------------------------------------------------------------------------------------
@@ -314,7 +405,7 @@ return {
     check("builtin_patterns", cfg.builtin_patterns, "boolean")
     check("exclude", cfg.exclude, function(v)
       return type(v) == "table" and vim.iter(v):all(function(g)
-        return type(g) == "string"
+        return require("slop.core.secrets").valid_glob(g)
       end)
     end, false, "a list of globs")
     check("disable_completion", cfg.disable_completion, "boolean")
@@ -350,7 +441,7 @@ return {
     render().stop()
     require("slop.core.secrets").unregister("cloak")
     pcall(vim.api.nvim_del_augroup_by_name, "slop.cloak")
-    state.cfg = nil
+    state.cfg, state.safe, state.fallback = nil, nil, nil
   end,
   commands = {
     toggle = {
@@ -425,14 +516,12 @@ return {
         vim.health.error(e)
       end
     end
-    vim.health.info(
-      ("render = %s%s"):format(
-        cfg.render,
-        cfg.render == "overlay"
-            and (cfg.nowrap and " (window-local nowrap on cloaked buffers)" or " (nowrap=false: wrapped lines may leak)")
-          or " (conceallevel=2, concealcursor=nvic on cloaked windows)"
-      )
-    )
+    local how = " (conceallevel=2, concealcursor=nvic on cloaked windows)"
+    if cfg.render == "overlay" then
+      how = cfg.nowrap and " (window-local nowrap on cloaked buffers)"
+        or " (nowrap=false: lines that wrap are masked character by character)"
+    end
+    vim.health.info(("render = %s%s"):format(cfg.render, how))
     local s = require("slop.modules.cloak.integrations").status()
     if s.fzf_loaded then
       if not cfg.fzf_lua then
@@ -480,6 +569,11 @@ return {
       else
         vim.health.error("cloak loaded but its core.secrets provider is missing")
       end
+    elseif state.fallback and vim.tbl_contains(names, "cloak") then
+      vim.health.warn(
+        "cloak could not load (errors above): no masks on screen. AI requests are redacted with its valid rules;"
+          .. " the files of invalid rules are blocked"
+      )
     else
       vim.health.info("cloak not loaded yet (loads on the first file read or secrets query)")
     end

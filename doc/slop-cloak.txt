@@ -91,7 +91,8 @@ under `cloak = { ... }`. The slop additions are marked with (+).
     },
     render = "overlay",          -- (+) "overlay" | "conceal"
     nowrap = true,               -- (+) overlay: local 'nowrap' on cloaked
-                                 --     windows, restored afterwards
+                                 --     windows, restored afterwards (false:
+                                 --     see |slop-cloak-render|)
     builtin_patterns = true,     -- (+) extra rules, see |slop-cloak-builtin|
     exclude = {},                -- (+) globs never cloaked, e.g.
                                  --     { ".env.example" }
@@ -103,13 +104,19 @@ under `cloak = { ... }`. The slop additions are marked with (+).
   }
 <
 Invalid Lua patterns are reported with their path, e.g.
-`cloak.patterns[2].cloak_pattern[1]: invalid Lua pattern ...`; the module is
-then not loaded. The syntax is checked statically, so errors that Lua only
+`cloak.patterns[2].cloak_pattern[1]: invalid Lua pattern ...`, and so are
+`file_pattern` and `exclude` globs that are not valid; the module is then
+not loaded. The syntax is checked statically, so errors that Lua only
 raises once a line reaches them (a missing `)`, a trailing `%`, an unclosed
 `[`, `%b` or `%f` without arguments, a `%1` before its capture) are caught
 too. Should a pattern still fail while matching, the lines it fails on count
 as secret entirely (masked on screen and redacted for AI) and the error is
 reported once per rule.
+
+While an invalid option keeps the module from loading, nothing is masked on
+screen, but AI redaction stays on (|slop-cloak-secrets|): the builtin rules
+and every rule of yours that is valid still apply, and the files of the
+rules that are not valid are blocked for AI altogether.
 
 Changing these options with a later `setup()` applies them right away,
 including `render`, `nowrap`, `cloak_on_leave`, `fzf_lua` and
@@ -129,7 +136,8 @@ A rule (cloak.nvim format):
 <
 `file_pattern`: a glob without `/` matches the file name; a glob with `/`
 matches the full path (also below any directory, e.g. `config/*.yaml`). A
-leading `~/` is your home directory. Buffers, picker previews and
+leading `~/` is your home directory. Letter case is ignored (`.env*` also
+matches `.ENV.local`). Buffers, picker previews and
 pseudo-paths all use the same matcher (the one |slop-secrets| uses). For AI
 redaction, a file reached through a symlink is also matched by its
 target's path (`app.conf -> .env` gets the `.env` rules); the masks on
@@ -178,7 +186,8 @@ They are kept even when you set your own `patterns`:
   their scheme visible, `X-Auth-Token:`, `Api-Key:`, `Cookie:`, ...),
   `@name = value` variables (`@password`, `@api_key`, `@client_secret`),
   `?query=` and `form=` parameters (`?api_key=...`, `password=...`) and
-  JSON body strings (`"password": "..."`).
+  JSON body strings (`"password": "..."`, each up to its own closing quote:
+  the other fields of a one-line body stay readable).
 
 ==============================================================================
 6. RENDERING                                               *slop-cloak-render*
@@ -189,9 +198,18 @@ width, so tabs ('tabstop' and 'vartabstop'), wide characters and control
 characters (shown as `^X`) are fully covered (cloak.nvim leaked them). An
 overlay cannot cover wrapped continuation rows, so windows showing a cloaked
 buffer get a window-local 'nowrap'. It is restored when the buffer is
-uncloaked (cloak.nvim never restored it). Set `nowrap = false` to keep
-'wrap' at the risk of leaking long values. `:set wrap` in such a window is
-undone before the next redraw.
+uncloaked (cloak.nvim never restored it). `:set wrap` in such a window is
+undone before the next redraw. With 'list' and no `tab:` in 'listchars',
+tabs are drawn as `^I` and masked as such.
+
+While a window wraps anyway, a line longer than the window gets one overlay
+per character instead, which follows the text onto the next rows. That is
+the first frame of a window that got the buffer without autocommands (a
+`noautocmd` float, before its 'nowrap' is set), and every frame with
+`nowrap = false`, which keeps 'wrap' (slower for very long values). One gap
+remains there: a double-width character that does not fit at the window
+edge moves to the next row without its mask. Use `render = "conceal"` if
+you need 'wrap' with such values.
 
 conceal ~
 The value is concealed and replaced by inline virtual text, which works with
@@ -199,7 +217,8 @@ The value is concealed and replaced by inline virtual text, which works with
 value. The window gets 'conceallevel' 2 and 'concealcursor' "nvic", both
 restored later. A window that gets the buffer without autocommands (fzf-lua
 previews, `noautocmd` floats) shows overlay masks until its 'conceallevel'
-is set. Costs: the cursor is invisible while it is inside a value. A
+is set (one per character where a line wraps, see above). Costs: the cursor
+is invisible while it is inside a value. A
 wrapped line keeps its original height, so a blank screen row may remain
 (Neovim limitation). 'conceallevel' also affects other conceal in that
 buffer. In this mode `preview_line` reveals the line in every window showing
@@ -218,7 +237,8 @@ Both modes ~
 - The window options are restored when the buffer is uncloaked, also in
   windows split off a cloaked window (they inherit its local values) and
   in windows that get the buffer later (Neovim copies a buffer's window
-  options from another window, even a closed one).
+  options from another window, even a closed one). What you set yourself
+  while the masks are off (`:setlocal nowrap`) is yours and stays.
 
 Only the rows Neovim draws are processed (a closed fold is one row, even
 over 100k lines), with a per-row cache that is reset when the buffer or its
@@ -261,8 +281,10 @@ All of it is restored when the masks are turned off: `vim.b.completion` gets
 its old value, 'autocomplete' its old local value (none, when only the
 global value was set: then the global one applies again), and nvim-cmp the
 buffer config the buffer had before (so your own `enabled()` function
-applies again). This only covers completion IN the cloaked buffer, see
-|slop-cloak-limitations| for other buffers.
+applies again). `:bdelete` drops a buffer's variables and local options: the
+buffer gets all of it again when it is shown once more. This only covers
+completion IN the cloaked buffer, see |slop-cloak-limitations| for other
+buffers.
 
 Scratch / preview buffers ~
 Any buffer can carry a (pseudo-)path in `vim.b.slop_secret_path`; rules and
@@ -273,14 +295,19 @@ Any buffer can carry a (pseudo-)path in `vim.b.slop_secret_path`; rules and
 
 cloak registers the provider "cloak" with |slop-secrets| (`core.secrets`):
 - `secrets.redact_text/redact_lines/redact_diff` replace cloaked spans with
-  `<redacted>` (config `secrets.placeholder`).
+  `<redacted>` (config `secrets.placeholder`). In diffs this also holds for
+  renamed files and names with spaces, and the line of the file git repeats
+  after a hunk header's closing `@@` is dropped.
 - Rules with `block = true` add their globs to the block list: those files
   are never sent at all, even redacted.
 - `secrets.is_cloaked(buf, range)` tells whether a range touches a secret.
 The provider is computed from the TEXT, so toggling or previewing masks has
 no effect on it. Only `cloak.enabled = false` or
 `:Slop modules disable cloak` removes it. Even then, the core block list
-(`secrets.block`, `.env*` included) still applies.
+(`secrets.block`, `.env*` included) still applies. An invalid `cloak`
+option does not remove it either: the module does not load (no masks), but
+a provider made of the builtin rules and of your valid rules takes over,
+and the files of the invalid rules are blocked (|slop-cloak-config|).
 
 The first secrets query loads cloak, so its rules exist before any AI
 request.
@@ -294,9 +321,10 @@ password of `scheme://user:password@` URLs. These detectors never mask the
 screen; use cloak rules for that.
 
 Other modules or user code can register a `spans` provider with
-`display = true`; cloak then masks those spans on screen too. Window options
-and completion (|slop-cloak-integrations|) only change in buffers where such
-a span is actually drawn.
+`display = true`, at any time; cloak then masks those spans on screen too,
+from the next redraw on. Window options and completion
+(|slop-cloak-integrations|) only change in buffers where such a span is
+actually drawn.
 
 ==============================================================================
 9. LUA API                                                    *slop-cloak-api*
@@ -363,7 +391,9 @@ preview_line is per window.
   blink.cmp (visible buffers by default) or cmp-buffer (if configured for
   other buffers). Mitigations:
   - `nobuflisted = true` makes cloaked buffers 'nobuflisted' while they are
-    cloaked (listed again afterwards), so the `b` and `u` sources skip them.
+    cloaked (listed again afterwards), so the `b` and `u` sources skip them:
+    the ones you look at, the ones that are only in the buffer list (the
+    arglist, a session, |:badd|), and again after `:edit` listed one.
     They also disappear from |:ls| and buffer lines meanwhile. A cloaked
     buffer that is visible in a window is still scanned by `w`; drop `w`
     from 'complete' if that matters.

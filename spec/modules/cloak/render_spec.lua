@@ -28,6 +28,7 @@ describe("cloak render", function()
     vim.cmd("silent! only")
     vim.o.columns, vim.o.lines = 60, 24
     vim.o.wrap = true
+    vim.cmd("set nolist nonumber nolinebreak nobreakindent listchars&")
     h.source_plugin()
     dir = h.tmpdir("cloak")
   end)
@@ -657,6 +658,238 @@ describe("cloak render", function()
     vim.cmd("redraw") -- a normal redraw: attach() must have marked the window itself
     assert.are.same({ "TOKEN=******" }, screen(1))
     assert.is_false(vim.wo.wrap)
+  end)
+
+  it("nobuflisted: a buffer that `:edit` lists again, or that is only in the buffer list, is unlisted too", function()
+    local path, buf = open(".env", "STRIPE=sk_live_abcdefSECRET\n", { cloak = { nobuflisted = true } })
+    h.write(dir .. "/main.lua", "local x = 1\n")
+    h.write(dir .. "/.env.prod", "PROD=sk_live_prodSECRET\n")
+    vim.wait(30)
+    assert.is_false(vim.bo[buf].buflisted)
+    vim.cmd.edit(vim.fn.fnameescape(dir .. "/main.lua"))
+    vim.cmd.edit(vim.fn.fnameescape(path)) -- (`:edit` sets 'buflisted')
+    vim.cmd("redraw!")
+    vim.wait(30)
+    assert.equal(buf, api.nvim_get_current_buf())
+    assert.is_false(vim.bo[buf].buflisted, "listed again by :edit")
+    -- never shown in a window: :badd (the arglist, a session)
+    vim.cmd.edit(vim.fn.fnameescape(dir .. "/main.lua"))
+    vim.cmd("badd " .. vim.fn.fnameescape(dir .. "/.env.prod"))
+    local prod = vim.fn.bufnr(dir .. "/.env.prod")
+    vim.wait(30)
+    assert.is_false(vim.bo[prod].buflisted, ":badd of a cloaked file")
+    vim.cmd("badd " .. vim.fn.fnameescape(dir .. "/notes.txt"))
+    assert.is_true(vim.bo[vim.fn.bufnr(dir .. "/notes.txt")].buflisted, "other buffers are left alone")
+    vim.bo.complete = ".,w,b,u"
+    h.feed("Gosk_l<C-n><Esc>")
+    assert.equal("sk_l", api.nvim_get_current_line())
+    -- the masks go: every buffer cloak unlisted is listed again
+    require("slop").cloak.disable()
+    assert.is_true(vim.bo[buf].buflisted)
+    assert.is_true(vim.bo[prod].buflisted)
+    -- and back
+    require("slop").cloak.enable()
+    assert.is_false(vim.bo[buf].buflisted)
+    assert.is_false(vim.bo[prod].buflisted, "a buffer no window shows")
+  end)
+
+  it("completion is disabled again in a cloaked buffer that was :bdelete'd (its variables are dropped)", function()
+    vim.o.autocomplete = true
+    local path, buf = open("api.http", "GET https://example.invalid\nAuthorization: Bearer abcdefSECRET\n")
+    h.write(dir .. "/other.txt", "x\n")
+    vim.wait(30)
+    assert.equal(false, vim.b[buf].completion)
+    vim.cmd.edit(vim.fn.fnameescape(dir .. "/other.txt"))
+    vim.cmd("bdelete " .. buf)
+    assert.is_nil(vim.b[buf].completion, "precondition: :bdelete clears b: variables")
+    vim.cmd.edit(vim.fn.fnameescape(path))
+    vim.cmd("redraw!")
+    vim.wait(30)
+    assert.equal(buf, api.nvim_get_current_buf(), "precondition: the buffer keeps its number")
+    assert.equal(false, vim.b[buf].completion)
+    assert.equal(false, api.nvim_get_option_value("autocomplete", { scope = "local", buf = buf }))
+    -- and what the user had comes back with the masks off
+    require("slop").cloak.disable()
+    assert.is_nil(vim.b[buf].completion)
+    assert.is_nil(api.nvim_get_option_value("autocomplete", { scope = "local", buf = buf }))
+    vim.o.autocomplete = false
+  end)
+
+  it("a display provider registered after a buffer was drawn masks it from the next redraw on", function()
+    open("notes.txt", "a SECRETabc b\n")
+    assert.are.same({ "a SECRETabc b" }, screen(1))
+    local function provider(word)
+      return {
+        name = "late_display",
+        display = true,
+        spans = function(_, lines, first_row)
+          local out = {}
+          for i, l in ipairs(lines) do
+            local s, e = l:find(word .. "%w+")
+            if s then
+              out[#out + 1] = { row = first_row + i - 1, col = s - 1, end_col = e }
+            end
+          end
+          return out
+        end,
+      }
+    end
+    local secrets = require("slop.core.secrets")
+    secrets.register(provider("SECRET"))
+    vim.cmd("redraw!")
+    assert.are.same({ "a ********* b" }, screen(1))
+    vim.wait(30)
+    assert.is_false(vim.wo.wrap, "and the buffer gets the side effects")
+    -- replaced by other rules, then gone: no stale mask
+    api.nvim_buf_set_lines(0, 0, -1, false, { "a SECRETabc b TOKENxyz" })
+    secrets.register(provider("TOKEN"))
+    vim.cmd("redraw!")
+    assert.are.same({ "a SECRETabc b ********" }, screen(1))
+    secrets.unregister("late_display")
+    vim.cmd("redraw!")
+    assert.are.same({ "a SECRETabc b TOKENxyz" }, screen(1))
+  end)
+
+  for _, mode in ipairs({ "overlay", "conceal" }) do
+    it(("first frame of a noautocmd float: the wrapped rows of a long value are masked (%s)"):format(mode), function()
+      open("main.lua", "x\n", { cloak = { render = mode } })
+      local long = "LONG=" .. ("x"):rep(40) .. "TAILSECRET # c"
+      h.write(dir .. "/.env", "KEY=supersecret\n" .. long .. "\nT=a\tb" .. ("y"):rep(40) .. "END\n")
+      local env = vim.fn.bufadd(dir .. "/.env")
+      vim.fn.bufload(env)
+      local w = api.nvim_open_win(env, false, {
+        relative = "editor",
+        row = 3,
+        col = 2,
+        width = 30,
+        height = 8,
+        style = "minimal",
+        border = "none",
+        noautocmd = true,
+      })
+      vim.cmd("redraw") -- before any vim.schedule() callback: 'wrap' is still on
+      assert.is_true(vim.wo[w].wrap, "precondition: the window wraps")
+      local s = all_screen()
+      for _, raw in ipairs({ "supersecret", "TAILSECRET", "xxx", "yyy", "END" }) do
+        assert.falsy(s:find(raw, 1, true), raw)
+      end
+      assert.truthy(s:find("LONG=*", 1, true))
+    end)
+  end
+
+  it("nowrap = false: a value that wraps is masked on every row (one overlay per character)", function()
+    local lines = {
+      "KEY=" .. ("abcdefghij"):rep(9) .. "TAILSECRET",
+      "TAB=a\tb\1c" .. ("z"):rep(60) .. "ENDSECRET",
+      "U=é" .. ("ü"):rep(50) .. "LASTSECRET # c",
+      "A=first B=" .. ("0123456789"):rep(5) .. "MIDSECRET C=x",
+    }
+    open(".env", table.concat(lines, "\n") .. "\n", {
+      cloak = { nowrap = false, patterns = { { file_pattern = ".env*", cloak_pattern = "=[^ ]+" } } },
+    })
+    vim.cmd("vsplit") -- two windows of half the width: every line above wraps
+    assert.is_true(vim.wo.wrap)
+    assert.is_true(api.nvim_win_get_width(0) < 45)
+    for _, opts in ipairs({ {}, { linebreak = true }, { breakindent = true, number = true }, { list = true } }) do
+      for k, v in pairs(opts) do
+        vim.wo[k] = v
+      end
+      vim.cmd("redraw!")
+      local s = all_screen()
+      for _, raw in ipairs({ "TAILSECRET", "ENDSECRET", "LASTSECRET", "MIDSECRET", "abc", "zzz", "üü", "012" }) do
+        assert.falsy(s:find(raw, 1, true), raw .. " with " .. vim.inspect(opts))
+      end
+      -- what is no value stays readable, also on the rows a line continues on
+      assert.truthy(s:find("KEY=*", 1, true))
+      assert.truthy(s:find(" C=*", 1, true), s)
+      assert.truthy(s:find("# c", 1, true), s)
+    end
+    vim.cmd("set nolinebreak nobreakindent nonumber nolist")
+    -- a fixed-length mask stays one (the rest of the value is blanked), a wide mask character falls back to "*"
+    -- where a single cell is to be covered
+    require("slop").setup({ cloak = { nowrap = false, cloak_length = 3 } })
+    vim.cmd("redraw!")
+    assert.equal("KEY=***", screen(1, 30)[1])
+    assert.falsy(all_screen():find("SECRET", 1, true))
+    require("slop").setup({ cloak = { nowrap = false, cloak_character = "＊" } })
+    vim.cmd("redraw!")
+    assert.matches("^KEY=%*+$", screen(1, 30)[1])
+    assert.falsy(all_screen():find("SECRET", 1, true))
+  end)
+
+  it("tabs drawn as ^I ('list' without tab: in 'listchars') are masked at that width", function()
+    open(".env", "KEYS=ab\tcdefghi\tklmnopq\tSECRETEND\nW=\t\t\tx\n")
+    vim.o.listchars = "eol:$"
+    vim.wo.list = true
+    vim.cmd("redraw!")
+    -- (each tab is 1 cell wide when expanded here, and 2 as ^I: the mask was 3 cells short)
+    assert.are.same({ "KEYS=" .. ("*"):rep(31) .. "$", "W=*******$" }, screen(2, 60))
+    vim.o.listchars = "tab:>-,eol:$"
+    vim.cmd("redraw!")
+    assert.are.same({ "KEYS=" .. ("*"):rep(28) .. "$", "W=" .. ("*"):rep(23) .. "$" }, screen(2, 60))
+  end)
+
+  it("a combining character after an invalid byte is covered (it gets a cell of its own there)", function()
+    open(".env", "A=1\n")
+    -- (set as lines: a file with invalid bytes would be read as latin1)
+    api.nvim_buf_set_lines(0, 0, -1, false, {
+      "A=\255\204\129ZQZQ",
+      "B=\255\239\184\143ZQZQ",
+      "C=\255\226\128\141ZQZQ",
+      "D=\255\255x\204\129ZQ",
+    })
+    vim.cmd("redraw!")
+    local rows = screen(4)
+    for i, row in ipairs(rows) do
+      assert.matches("^%u=%*+$", row, "row " .. i)
+    end
+    -- <ff> + the character in its own cell(s) + ZQZQ
+    assert.equal("A=" .. ("*"):rep(9), rows[1])
+    assert.equal("C=" .. ("*"):rep(14), rows[3])
+  end)
+
+  it("what the user sets while the masks are off is not undone later (:setlocal nowrap)", function()
+    open(".env", "KEY=supersecret\n")
+    local cloak = require("slop").cloak
+    assert.is_false(vim.wo.wrap)
+    cloak.disable()
+    assert.is_true(vim.wo.wrap, "restored")
+    vim.cmd("setlocal nowrap") -- the user's own choice now
+    cloak.enable()
+    assert.is_false(vim.wo.wrap)
+    cloak.disable()
+    assert.is_false(vim.wo.wrap, "not taken for a value copied from a cloaked window")
+    -- and their 'wrap' is still restored
+    vim.cmd("setlocal wrap")
+    cloak.enable()
+    assert.is_false(vim.wo.wrap)
+    cloak.disable()
+    assert.is_true(vim.wo.wrap)
+  end)
+
+  it("every state table exists from the start and after a teardown (no handler indexes nil)", function()
+    local R = require("slop.modules.cloak.render")
+    local tables = { "bufs", "bufs_key", "reveal", "saved", "orig", "completion", "unlisted" }
+    for _, f in ipairs(tables) do
+      assert.equal("table", type(R._state[f]), f .. " before start()")
+    end
+    local path = open(".env", "A=secret\n")
+    local registry = require("slop.core.registry")
+    for _ = 1, 2 do
+      registry.disable("cloak")
+      for _, f in ipairs(tables) do
+        assert.equal("table", type(R._state[f]), f .. " after stop()")
+      end
+      registry.enable("cloak")
+      vim.cmd.edit(vim.fn.fnameescape(path)) -- BufReadPost: invalidate() + refresh()
+      vim.cmd("redraw!")
+      assert.are.same({ "A=******" }, screen(1))
+      R.invalidate()
+      R.refresh()
+      for _, f in ipairs(tables) do
+        assert.equal("table", type(R._state[f]), f .. " after invalidate()")
+      end
+    end
   end)
 
   it("live setup(): render mode options are swapped, cloak_on_leave and fzf_lua re-applied", function()

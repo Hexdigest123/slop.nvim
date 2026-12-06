@@ -43,7 +43,7 @@ M.core_defaults = {
   log = { level = "warn", max_entries = 2000 },
   project = { root_markers = { ".git" }, dir = ".nvim" },
   secrets = {
-    -- Globs without "/" match the file name, the others match below any directory.
+    -- Globs without "/" match the file name, the others match below any directory. Letter case is ignored.
     block = {
       ".env*",
       "*.pem",
@@ -449,7 +449,19 @@ local core_schema = {
   secrets = function(c, check)
     -- (a map would silently block nothing: the defaults are replaced and only list items are globs)
     check("block", c.block, function(v)
-      return is_list_of(v, is_string)
+      if not is_list_of(v, is_string) then
+        return false
+      end
+      -- A glob that does not compile matches nothing: say so, instead of silently not blocking its files. (The
+      -- default list is known to compile, so vim.glob is not loaded for it at startup.)
+      if not vim.deep_equal(v, M.core_defaults.secrets.block) then
+        for i, g in ipairs(v) do
+          if g == "" or not pcall(vim.glob.to_lpeg, g:lower()) then
+            return false, ("item %d is not a valid glob"):format(i)
+          end
+        end
+      end
+      return true
     end, false, "list of file globs")
     check("placeholder", c.placeholder, "string")
     check("agent_reads", c.agent_reads, function(v)

@@ -69,6 +69,18 @@ describe("secrets v2", function()
     assert.equal(1, #secrets.spans("/p/a", { "tok" }))
   end)
 
+  it("generation() changes with the provider list", function()
+    local g = secrets.generation()
+    secrets.register(finder("abc"))
+    assert.is_true(secrets.generation() > g)
+    g = secrets.generation()
+    secrets.register(finder("abc")) -- replaced: other rules
+    assert.is_true(secrets.generation() > g)
+    g = secrets.generation()
+    secrets.unregister("find_abc")
+    assert.is_true(secrets.generation() > g)
+  end)
+
   it("loads providers once per config generation", function()
     local registry = require("slop.core.registry")
     local calls = 0
@@ -203,6 +215,79 @@ describe("secrets v2", function()
       assert.are.same({ "key=<redacted>" }, (secrets.redact_lines("/p/a.ini", { "key=v" })))
       require("slop").cloak.remove_rules("mine")
       assert.are.same({ "key=v" }, (secrets.redact_lines("/p/a.ini", { "key=v" })))
+    end)
+
+    it("file patterns ignore letter case", function()
+      local red = secrets.redact_lines("/p/API.HTTP", { "Authorization: Bearer x" })
+      assert.are.same({ "Authorization: Bearer <redacted>" }, red)
+      assert.is_true(secrets.is_blocked("/home/u/.AWS/Credentials"))
+      assert.is_true(secrets.is_blocked("/p/.Nvim/State/rest/cookies.txt"))
+    end)
+
+    it("an invalid cloak option does not switch AI redaction off: a fallback provider takes over", function()
+      local notes = {}
+      vim.notify = function(m)
+        notes[#notes + 1] = m
+      end
+      local registry = require("slop.core.registry")
+      require("slop").setup({
+        cloak = {
+          render = "overlayy", -- a typo in a display option: the module does not load
+          exclude = { "example.yaml" },
+          patterns = {
+            { file_pattern = "*.yaml", cloak_pattern = "(password: ).+", replace = "%1" },
+            { file_pattern = { "*.ini", "*.cfg" }, cloak_pattern = "(key=.+" }, -- does not compile
+          },
+        },
+      })
+      local http = { "GET /x", "Authorization: Bearer abc.def" }
+      assert.are.same({ "GET /x", "Authorization: Bearer <redacted>" }, (secrets.redact_lines("/p/api.http", http)))
+      assert.is_false(registry.is_loaded("cloak"))
+      -- builtin `block = true` rules, the user's valid rule (and exclude), the files of the invalid rule
+      assert.is_true(secrets.is_blocked("/p/.nvim/state/rest/cookies.txt"))
+      assert.are.same({ "password: <redacted>" }, (secrets.redact_lines("/p/a.yaml", { "password: x" })))
+      assert.are.same({ "password: x" }, (secrets.redact_lines("/p/example.yaml", { "password: x" })))
+      assert.is_true(secrets.is_blocked("/p/app.ini"))
+      assert.is_true(secrets.is_blocked("/p/app.cfg"))
+      assert.is_false(secrets.is_blocked("/p/app.txt"))
+      local told = vim.tbl_filter(function(m)
+        return m:find("could not load", 1, true) ~= nil
+      end, notes)
+      assert.equal(1, #told, vim.inspect(notes))
+      assert.matches("AI requests are still redacted", told[1])
+      assert.matches("files of the invalid rules are blocked", told[1])
+      -- add_rules() sets count meanwhile
+      local api = require("slop.modules.cloak").api
+      api.add_rules("mine", { { file_pattern = "*.toml", cloak_pattern = "(token = ).+", block = true } })
+      assert.is_true(secrets.is_blocked("/p/x.toml"))
+      api.remove_rules("mine")
+      assert.is_false(secrets.is_blocked("/p/x.toml"))
+      -- no masks on screen meanwhile, and nothing breaks for the display side
+      assert.are.same({}, api.spans(0))
+
+      -- the config is fixed: the module loads and its own provider replaces the fallback
+      require("slop").setup({ cloak = {} })
+      assert.are.same({ "GET /x", "Authorization: Bearer <redacted>" }, (secrets.redact_lines("/p/api.http", http)))
+      assert.is_true(registry.is_loaded("cloak"))
+      assert.is_false(secrets.is_blocked("/p/app.ini"))
+      assert.are.same({ "password: x" }, (secrets.redact_lines("/p/a.yaml", { "password: x" })))
+      assert.equal(1, #secrets.providers())
+
+      -- an invalid option given to the loaded module: it keeps its last valid config
+      require("slop").setup({ cloak = { cloak_character = "" } })
+      assert.are.same({ "GET /x", "Authorization: Bearer <redacted>" }, (secrets.redact_lines("/p/api.http", http)))
+      assert.equal(1, #secrets.providers())
+    end)
+
+    it("the fallback provider goes when cloak is disabled", function()
+      require("slop").setup({ cloak = { cloak_character = "" } })
+      local http = { "Authorization: Bearer abc.def" }
+      assert.are.same({ "Authorization: Bearer <redacted>" }, (secrets.redact_lines("/p/api.http", http)))
+      assert.equal(1, #secrets.providers())
+      require("slop").setup({ cloak = false })
+      assert.are.same(http, (secrets.redact_lines("/p/api.http", http)))
+      assert.equal(0, #secrets.providers())
+      assert.is_true(secrets.is_blocked("/p/.env"))
     end)
 
     it("cloak disabled in config -> no cloak provider (core block list still applies)", function()

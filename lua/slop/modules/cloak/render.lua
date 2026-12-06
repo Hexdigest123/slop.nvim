@@ -3,8 +3,10 @@
 --- `zM`), on_line gets a closed fold's first line only, the one its fold line shows.
 ---
 --- overlay (default): ephemeral `virt_text_pos = "overlay"` marks created inside the redraw that shows the
----   text; masks are sized by display width (tabs, wide chars). Windows get local 'nowrap' (overlay cannot
----   cover continuation rows), restored when the buffer is uncloaked.
+---   text; masks are sized by display width (tabs, wide chars). Windows get local 'nowrap' (an overlay cannot
+---   cover continuation rows), restored when the buffer is uncloaked. While a window wraps anyway (its first
+---   frame when it got the buffer without autocommands, `nowrap = false`), a line longer than the window is
+---   masked with one overlay per character.
 --- conceal: persistent `conceal = ""` + inline virt_text marks reconciled for the drawn rows (ephemeral
 ---   inline virt_text does not render), windows get conceallevel=2 / concealcursor=nvic (restored later).
 ---   Until a window has conceallevel >= 1 (it got the buffer without BufWinEnter), overlay masks are drawn.
@@ -23,11 +25,20 @@ local api = vim.api
 ---@field display boolean        display providers of core.secrets may add spans
 ---@field has_spans? boolean     a span was drawn (display-only buffers get side effects only then)
 ---@field tick integer
----@field tabs? string           'tabstop'|'vartabstop' the row cache was computed with
+---@field tabs? string           'tabstop'|'vartabstop' (and how 'list' draws tabs) the row cache was computed with
 ---@field ts? integer
 ---@field vts? integer[]
----@field rows table<integer, {col: integer, end_col: integer, text: string, width: integer}[]>
+---@field ctl? boolean           tabs are drawn as ^I ('list' without "tab:" in 'listchars')
+---@field rows table<integer, slop.cloak.RowSpan[]>
 ---@field drawn table<integer, string>  conceal mode: row -> key of what is drawn
+
+---@class slop.cloak.RowSpan
+---@field col integer
+---@field end_col integer
+---@field text string      the mask
+---@field width integer    display width of the masked text
+---@field vcol integer     screen column the masked text starts at
+---@field pieces? {[1]: integer, [2]: string}[]  { col, mask } per character, for windows that wrap
 
 local S = {
   cfg = nil, ---@type table?
@@ -37,7 +48,7 @@ local S = {
   end,
   global = true,
   bufs = {}, ---@type table<integer, slop.cloak.BufState|false>
-  bufs_path = {}, ---@type table<integer, string>  path a `false` entry was computed for
+  bufs_key = {}, ---@type table<integer, string>  what an entry was computed for (see buf_state())
   reveal = {}, ---@type table<integer, {buf: integer, srow: integer, erow: integer, ids: integer[]}>
   saved = {}, ---@type table<integer, table<integer, table<string, any>>>  win -> buf -> saved options
   --- buf -> option -> cloak set it to `to` in place of the user's `from` (other windows may copy `to` along with the
@@ -91,27 +102,170 @@ local function tab_width(vcol, ts, vts)
   return last - ((vcol - stop) % last)
 end
 
---- Display width of `s` starting at screen column `vcol`: tabs expand per 'tabstop'/'vartabstop', the rest as
---- Neovim draws it (wide chars, ^X for control chars, <xx> for invalid bytes; nvim_strwidth() says 1 for ^X).
+--- Display width of text without tabs. An invalid byte is drawn as <xx>, and what follows it starts a new character
+--- (a combining character gets a cell of its own there), which strdisplaywidth() of the whole text does not count.
+---@param text string
+---@return integer
+local function text_width(text)
+  if not text:find("[\128-\255]") then
+    return vim.fn.strdisplaywidth(text)
+  end
+  local w, from, i, n = 0, 1, 1, #text
+  while i <= n do
+    if text:byte(i) < 0x80 then
+      i = i + 1
+    else
+      local last = vim.str_utf_end(text, i)
+      if last == 0 then -- a lone byte: invalid
+        if i > from then
+          w = w + vim.fn.strdisplaywidth(text:sub(from, i - 1))
+        end
+        w = w + vim.fn.strdisplaywidth(text:sub(i, i))
+        from = i + 1
+      end
+      i = i + last + 1
+    end
+  end
+  if from <= n then
+    w = w + vim.fn.strdisplaywidth(text:sub(from))
+  end
+  return w
+end
+
+--- Display width of `s` starting at screen column `vcol`: tabs expand per 'tabstop'/'vartabstop' (`ctl`: they are
+--- drawn as ^I), the rest as Neovim draws it (wide chars, ^X for control chars, <xx> for invalid bytes;
+--- nvim_strwidth() says 1 for ^X).
 ---@param s string
 ---@param vcol integer
 ---@param ts integer
 ---@param vts? integer[]
+---@param ctl? boolean
 ---@return integer
-function M.width(s, vcol, ts, vts)
+function M.width(s, vcol, ts, vts, ctl)
   if not s:find("[\t\128-\255%c]") then
     return #s
   end
   local w = 0
   for text, tab in s:gmatch("([^\t]*)(\t?)") do
     if text ~= "" then
-      w = w + vim.fn.strdisplaywidth(text)
+      w = w + text_width(text)
     end
     if tab ~= "" then
-      w = w + tab_width(vcol + w, ts, vts)
+      w = w + (ctl and 2 or tab_width(vcol + w, ts, vts))
     end
   end
   return w
+end
+
+--- The characters of `s` as Neovim draws them (a base character with what combines with it), each with its byte
+--- offset in `s` and its display width at screen column `vcol`.
+---@param s string
+---@param vcol integer
+---@param ts integer
+---@param vts? integer[]
+---@param ctl? boolean
+---@return {[1]: integer, [2]: integer}[]
+local function chars_of(s, vcol, ts, vts, ctl)
+  local out, w = {}, 0
+  local function add(off, cw)
+    out[#out + 1] = { off, cw }
+    w = w + cw
+  end
+  --- A stretch without tabs and invalid bytes.
+  local function run(off, text)
+    if not text:find("[\128-\255%c]") then
+      for i = 0, #text - 1 do
+        add(off + i, 1)
+      end
+      return
+    end
+    for _, ch in ipairs(vim.fn.split(text, "\\zs")) do
+      add(off, vim.fn.strdisplaywidth(ch))
+      off = off + #ch
+    end
+  end
+  local pos = 0
+  for text, tab in s:gmatch("([^\t]*)(\t?)") do
+    local from, i, n = 1, 1, #text
+    while i <= n do
+      local last = text:byte(i) < 0x80 and -1 or vim.str_utf_end(text, i)
+      if last == 0 then -- an invalid byte: <xx>
+        if i > from then
+          run(pos + from - 1, text:sub(from, i - 1))
+        end
+        add(pos + i - 1, vim.fn.strdisplaywidth(text:sub(i, i)))
+        from = i + 1
+      end
+      i = i + math.max(last, 0) + 1
+    end
+    if from <= n then
+      run(pos + from - 1, text:sub(from))
+    end
+    pos = pos + n
+    if tab ~= "" then
+      add(pos, ctl and 2 or tab_width(vcol + w, ts, vts))
+      pos = pos + 1
+    end
+  end
+  return out
+end
+
+--- The screen cells of a mask text. A wide character takes two: its second one is "", and `half` has what to draw in
+--- one of its cells alone ("*" for a mask character, a blank for padding or a prefix).
+---@param text string
+---@return string[] cells, table<integer, string> half
+local function cells_of(text)
+  local out, half = {}, {}
+  if not text:find("[\128-\255%c]") then
+    for i = 1, #text do
+      out[i] = text:sub(i, i)
+    end
+    return out, half
+  end
+  local char = S.cfg and S.cfg.cloak_character
+  for _, ch in ipairs(vim.fn.split(text, "\\zs")) do
+    out[#out + 1] = ch
+    for _ = 2, vim.fn.strdisplaywidth(ch) do
+      half[#out], half[#out + 1] = ch == char and "*" or " ", ch == char and "*" or " "
+      out[#out + 1] = ""
+    end
+  end
+  return out, half
+end
+
+--- A span's mask as one overlay per character of the masked text. An overlay ends with its screen row: in a window
+--- that wraps, a single one leaves the rows below the first unmasked.
+---@param line string
+---@param s slop.cloak.RowSpan
+---@param st slop.cloak.BufState
+---@return {[1]: integer, [2]: string}[]  { col, text }
+local function pieces(line, s, st)
+  local cells, half = cells_of(s.text)
+  local out, c = {}, 1 -- c: the next mask cell
+  local ts = st.ts or 8
+  for _, ch in ipairs(chars_of(line:sub(s.col + 1, s.end_col), s.vcol, ts, st.vts, st.ctl)) do
+    local w = ch[2]
+    if w > 0 then
+      local t = {}
+      for k = c, c + w - 1 do
+        local cell = cells[k]
+        if cell == nil then
+          cell = " " -- no mask left (conceal-mode masks are exact)
+        elseif (cell == "" and k == c) or (cell ~= "" and cells[k + 1] == "" and k == c + w - 1) then
+          cell = half[k] -- one cell of a wide mask character: the other one belongs to the next overlay
+        end
+        t[#t + 1] = cell
+      end
+      out[#out + 1] = { s.col + ch[1], table.concat(t) }
+      c = c + w
+    end
+  end
+  -- a mask longer than the value (cloak_length, a `replace` prefix) goes on after its last character
+  if #out > 0 and cells[c] then
+    local rest = table.concat(cells, "", c)
+    out[#out][2] = out[#out][2] .. (cells[c] == "" and half[c] or "") .. rest
+  end
+  return out
 end
 
 --- Tab settings of a buffer, plus a key that changes when they do.
@@ -174,7 +328,8 @@ local function path_of(buf, win)
   return name
 end
 
---- Cloak state of a buffer, nil when no rule applies. Recomputed when the effective path changes.
+--- Cloak state of a buffer, nil when no rule applies. Recomputed when the effective path changes, and when a
+--- secrets provider is registered or unregistered (a display provider may come late).
 ---@param buf integer
 ---@param win? integer
 ---@return slop.cloak.BufState?
@@ -184,8 +339,9 @@ function M.buf_state(buf, win)
     return nil
   end
   local path = path_of(buf, win)
+  local key = require("slop.core.secrets").generation() .. "\0" .. path
   local st = S.bufs[buf]
-  if st ~= nil and (st == false and S.bufs_path[buf] == path or st and st.path == path) then
+  if st ~= nil and S.bufs_key[buf] == key then
     return st or nil
   end
   -- An unnamed buffer's fallback path (fzf-lua preview) needs a window. A window-less lookup (apply_buf,
@@ -193,7 +349,7 @@ function M.buf_state(buf, win)
   if st ~= nil and win == nil and path == "" then
     return st or nil
   end
-  S.bufs_path[buf] = path
+  S.bufs_key[buf] = key
   local rules = path ~= "" and S.rules(path) or {}
   local display = path ~= "" and has_display_providers()
   if #rules == 0 and not display then
@@ -275,15 +431,16 @@ local function row_spans(buf, st, row, line)
       spans = merged
     end
   end
-  local ts, vts = st.ts or vim.bo[buf].tabstop, st.vts
+  local ts, vts, ctl = st.ts or vim.bo[buf].tabstop, st.vts, st.ctl
   local exact = render_mode() == "conceal"
   local out = {}
   for _, s in ipairs(spans) do
     local ec = math.min(s.end_col, #line)
     if ec > s.col then
-      local vcol = M.width(line:sub(1, s.col), 0, ts, vts)
-      local w = M.width(line:sub(s.col + 1, ec), vcol, ts, vts)
-      out[#out + 1] = { col = s.col, end_col = ec, text = M.mask(s.prefix or "", w, exact), width = w }
+      local vcol = M.width(line:sub(1, s.col), 0, ts, vts, ctl)
+      local w = M.width(line:sub(s.col + 1, ec), vcol, ts, vts, ctl)
+      out[#out + 1] =
+        { col = s.col, end_col = ec, text = M.mask(s.prefix or "", w, exact), width = w, vcol = vcol }
     end
   end
   if #out > 0 then
@@ -311,7 +468,15 @@ end
 
 local schedule_win -- forward
 
----@type table<integer, {buf: integer, st: slop.cloak.BufState, tick: integer, hl: string, conceal: boolean}>
+---@class slop.cloak.Drawing
+---@field buf integer
+---@field st slop.cloak.BufState
+---@field tick integer
+---@field hl string
+---@field conceal boolean        conceal marks (else overlays)
+---@field wrap integer|false     overlays in a window that wraps: the width of its text area
+
+---@type table<integer, slop.cloak.Drawing>
 local drawing = {} -- window -> what on_line draws for it in the current redraw
 
 local function on_win(_, win, buf)
@@ -323,10 +488,16 @@ local function on_win(_, win, buf)
   ---@cast st slop.cloak.BufState
   local tick = api.nvim_buf_get_changedtick(buf)
   local ts, vts, tabs = tabs_of(buf)
+  -- 'list' without "tab:" in 'listchars' draws a tab as ^I: two cells, wherever it is
+  local ctl = vim.wo[win].list and not ("," .. vim.wo[win].listchars):find(",tab:", 1, true)
+  if ctl then
+    tabs = tabs .. "|^I"
+  end
   if st.tick ~= tick or st.tabs ~= tabs then
     -- mask widths depend on the tab settings too (a wider tab must not reuse a narrower mask)
-    st.tick, st.tabs, st.ts, st.vts, st.rows, st.drawn = tick, tabs, ts, vts, {}, {}
+    st.tick, st.tabs, st.ts, st.vts, st.ctl, st.rows, st.drawn = tick, tabs, ts, vts, ctl, {}, {}
   end
+  local conceal = render_mode() == "conceal" and vim.wo[win].conceallevel >= 1
   drawing[win] = {
     buf = buf,
     st = st,
@@ -334,7 +505,10 @@ local function on_win(_, win, buf)
     hl = (S.cfg and S.cfg.highlight_group) or "SlopCloakMask",
     -- conceal marks need conceallevel >= 1; a window that got the buffer without BufWinEnter (fzf-lua swaps
     -- preview buffers with eventignore, noautocmd floats) only gets it from schedule_win: draw overlays until then
-    conceal = render_mode() == "conceal" and vim.wo[win].conceallevel >= 1,
+    conceal = conceal,
+    -- overlays in a window that wraps (until schedule_win sets 'nowrap', or with `nowrap = false`): the width of
+    -- its text area, beyond which a line needs one overlay per character
+    wrap = not conceal and vim.wo[win].wrap and (api.nvim_win_get_width(win) - vim.fn.getwininfo(win)[1].textoff),
   }
   if affected(buf, st) then
     schedule_win(win, buf)
@@ -380,16 +554,36 @@ local function on_line(_, win, buf, row)
     end
   elseif not revealed(win, buf, row) then
     local nso = ns()
-    for _, s in ipairs(row_spans(buf, st, row, line)) do
-      -- conceal-mode masks are exact (cloak_length): as an overlay it must still cover the whole value
-      local pad = s.width - api.nvim_strwidth(s.text)
-      pcall(api.nvim_buf_set_extmark, buf, nso, row, s.col, {
-        virt_text = { { pad > 0 and s.text .. (" "):rep(pad) or s.text, d.hl } },
-        virt_text_pos = "overlay",
-        hl_mode = "combine",
-        ephemeral = true,
-        priority = 200,
-      })
+    local spans = row_spans(buf, st, row, line)
+    -- a line that does not fit the window continues on the next screen row, where one overlay cannot follow
+    local wraps = false
+    if d.wrap and #spans > 0 then
+      spans.line_width = spans.line_width or M.width(line, 0, st.ts or 8, st.vts, st.ctl)
+      wraps = spans.line_width > d.wrap
+    end
+    for _, s in ipairs(spans) do
+      if wraps then
+        s.pieces = s.pieces or pieces(line, s, st)
+        for _, p in ipairs(s.pieces) do
+          pcall(api.nvim_buf_set_extmark, buf, nso, row, p[1], {
+            virt_text = { { p[2], d.hl } },
+            virt_text_pos = "overlay",
+            hl_mode = "combine",
+            ephemeral = true,
+            priority = 200,
+          })
+        end
+      else
+        -- conceal-mode masks are exact (cloak_length): as an overlay it must still cover the whole value
+        local pad = s.width - api.nvim_strwidth(s.text)
+        pcall(api.nvim_buf_set_extmark, buf, nso, row, s.col, {
+          virt_text = { { pad > 0 and s.text .. (" "):rep(pad) or s.text, d.hl } },
+          virt_text_pos = "overlay",
+          hl_mode = "combine",
+          ephemeral = true,
+          priority = 200,
+        })
+      end
     end
   end
   -- row_spans() may just have found the first span of a display-only buffer: it gets the side effects now
@@ -474,6 +668,12 @@ local function apply_win(win, entered)
     if saved then
       S.saved[win][buf] = nil
     end
+    if saved or entered then
+      -- This window has the user's values again, and the next window to show the buffer copies them from here:
+      -- an option that has cloak's value from now on is the user's own choice (`:setlocal nowrap` while the masks
+      -- are off), not a copy to undo.
+      S.orig[buf] = nil
+    end
   end
 end
 
@@ -506,7 +706,10 @@ schedule_win = function(win, buf)
     end
   end
   local cfg = S.cfg or {}
-  if need or (cfg.disable_completion and not S.completion[buf]) or (cfg.nobuflisted and S.unlisted[buf] == nil) then
+  -- (`:bdelete` drops the buffer's variables and `:edit` lists it again: both are applied once more)
+  local completion = cfg.disable_completion and (not S.completion[buf] or vim.b[buf].completion ~= false)
+  local listing = cfg.nobuflisted and (S.unlisted[buf] == nil or vim.bo[buf].buflisted)
+  if need or completion or listing then
     if not pending_wins[win] then
       pending_wins[win] = true
       vim.schedule(function()
@@ -520,6 +723,34 @@ schedule_win = function(win, buf)
   end
 end
 
+--- Is something masked in the buffer right now (see affected())?
+---@param buf integer
+---@return boolean
+local function masked(buf)
+  return S.active and S.cfg ~= nil and affected(buf, M.buf_state(buf))
+end
+
+--- Opt-in (`nobuflisted`): the b/u sources of 'complete' skip unlisted buffers, so other buffers' <C-n> /
+--- 'autocomplete' stop offering the cloaked values. Also a buffer that is only in the buffer list (arglist, session,
+--- :badd), and one that `:edit` listed again.
+---@param buf integer
+---@param hit boolean  something is masked in it
+local function apply_listing(buf, hit)
+  if hit and S.cfg.nobuflisted == true then
+    if vim.bo[buf].buflisted then
+      S.unlisted[buf] = true -- only a buffer we unlisted is listed again
+      vim.bo[buf].buflisted = false
+    elseif S.unlisted[buf] == nil then
+      S.unlisted[buf] = false
+    end
+  elseif S.unlisted[buf] ~= nil then
+    if S.unlisted[buf] then
+      vim.bo[buf].buflisted = true
+    end
+    S.unlisted[buf] = nil
+  end
+end
+
 --- Disable/restore completion (and, with nobuflisted, the listing) of a buffer per its cloak display state.
 ---@param buf integer
 function M.apply_buf(buf)
@@ -528,27 +759,17 @@ function M.apply_buf(buf)
     return
   end
   local integ = require("slop.modules.cloak.integrations")
-  local hit = S.active and S.cfg ~= nil and affected(buf, M.buf_state(buf))
+  local hit = masked(buf)
   local want = hit and S.cfg.disable_completion ~= false
-  if want and not S.completion[buf] then
+  -- (`:bdelete` drops the buffer's variables and local options while it keeps its number: disabled once more)
+  if want and (not S.completion[buf] or vim.b[buf].completion ~= false) then
     S.completion[buf] = true
     integ.completion(buf, false)
   elseif not want and S.completion[buf] then
     S.completion[buf] = nil
     integ.completion(buf, true)
   end
-  -- opt-in: the b/u sources of 'complete' skip unlisted buffers, so other buffers' <C-n> / 'autocomplete'
-  -- stop offering the cloaked values
-  local unlist = hit and S.cfg.nobuflisted == true
-  if unlist and S.unlisted[buf] == nil then
-    S.unlisted[buf] = vim.bo[buf].buflisted -- only a buffer we unlisted is listed again
-    vim.bo[buf].buflisted = false
-  elseif not unlist and S.unlisted[buf] ~= nil then
-    if S.unlisted[buf] then
-      vim.bo[buf].buflisted = true
-    end
-    S.unlisted[buf] = nil
-  end
+  apply_listing(buf, hit)
 end
 
 -- Redraw / state changes ----------------------------------------------------------------------
@@ -579,6 +800,14 @@ function M.refresh(buf)
       M.apply_buf(b)
     end
   end
+  -- and a cloaked buffer that no window shows is unlisted like the others
+  if S.active and S.cfg and S.cfg.nobuflisted then
+    for _, b in ipairs(buf and { buf } or api.nvim_list_bufs()) do
+      if api.nvim_buf_is_valid(b) then
+        apply_listing(b, masked(b))
+      end
+    end
+  end
 end
 
 --- Forget cached state (rules changed, buffer renamed...).
@@ -586,7 +815,7 @@ end
 function M.invalidate(buf)
   buf = buf == 0 and api.nvim_get_current_buf() or buf
   if buf then
-    S.bufs[buf], S.bufs_path[buf] = nil, nil
+    S.bufs[buf], S.bufs_key[buf] = nil, nil
     if api.nvim_buf_is_valid(buf) then
       api.nvim_buf_clear_namespace(buf, ns_conceal(), 0, -1)
     end
@@ -596,7 +825,7 @@ function M.invalidate(buf)
         api.nvim_buf_clear_namespace(b, ns_conceal(), 0, -1)
       end
     end
-    S.bufs, S.bufs_path = {}, {}
+    S.bufs, S.bufs_key = {}, {}
   end
 end
 
@@ -749,8 +978,23 @@ function M.start(cfg, rules_for)
     group = group,
     desc = "slop: cloak forget buffer",
     callback = function(ev)
-      S.bufs[ev.buf], S.bufs_path[ev.buf], S.completion[ev.buf], S.unlisted[ev.buf] = nil, nil, nil, nil
+      S.bufs[ev.buf], S.bufs_key[ev.buf], S.completion[ev.buf], S.unlisted[ev.buf] = nil, nil, nil, nil
       S.orig[ev.buf] = nil
+    end,
+  })
+  -- nobuflisted: a cloaked buffer that only enters the buffer list (:badd, :args, a session), or that `:edit` lists
+  -- again. Scheduled: the buffer is in the middle of that command.
+  api.nvim_create_autocmd("BufAdd", {
+    group = group,
+    desc = "slop: cloak nobuflisted",
+    callback = function(ev)
+      if S.cfg and S.cfg.nobuflisted then
+        vim.schedule(function()
+          if S.active and S.cfg and api.nvim_buf_is_valid(ev.buf) then
+            apply_listing(ev.buf, masked(ev.buf))
+          end
+        end)
+      end
     end,
   })
   api.nvim_create_autocmd("WinClosed", {

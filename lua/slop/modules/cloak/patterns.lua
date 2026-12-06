@@ -12,7 +12,8 @@
 --- groups and a `replace`: then the gsub result is the prefix; a prefix equal to the original text stays as
 --- real text and only the rest is masked, otherwise the prefix is drawn over the original.
 --- Fixed: every rule matching a file contributes (spans are unioned), the search always advances (no infinite
---- loop on 1-char/empty matches), and file patterns use one matcher everywhere (core.secrets.match_glob).
+--- loop on 1-char/empty matches), and file patterns use one matcher everywhere (core.secrets.match_glob, which
+--- ignores letter case).
 --- Fail closed: validate() checks the pattern syntax statically, and a pattern that throws anyway counts the
 --- whole line as secret (screen and AI) instead of matching nothing.
 local M = {}
@@ -50,13 +51,22 @@ local HTTP_WORDS = { "auth", "token", "key", "secret", "passw", "pwd", "cookie",
 local function http_patterns()
   -- Authorization-style headers keep their scheme visible ("Bearer ****"); first in the list so it wins ties
   local pats = { "^(%s*[%w%-]*" .. ci("authorization") .. "[%w%-]*:%s*%a+%s+)%S.*" }
+  -- a JSON string body: plain characters around its escapes (\" \\ \n), up to its own closing quote
+  local plain, esc = '[^"\\]*', "\\."
   for _, word in ipairs(HTTP_WORDS) do
     local w = ci(word)
+    local json = '("[%w_%-%.]*' .. w .. '[%w_%-%.]*"%s*:%s*")' -- "json": "
     vim.list_extend(pats, {
       "^(%s*[%w%-]*" .. w .. "[%w%-]*:%s*).+", -- header
       "^(%s*@[%w_%-%.]*" .. w .. "[%w_%-%.]*%s*=%s*).+", -- @variable = value
       "(%f[%w_][%w_%-%.]*" .. w .. '[%w_%-%.]*=)[^&%s#"]+', -- ?query= / form body
-      '("[%w_%-%.]*' .. w .. '[%w_%-%.]*"%s*:%s*").*[^\\]"', -- "json": "value" (escaped quotes included)
+      -- "json": "value": the value ends at ITS closing quote, so the fields after it on a one-line body stay.
+      -- One pattern per number of escapes (exactly one of them matches a value: the longest match wins ties,
+      -- and a lazy `.-[^\\]"` would run on to the next field after `""` or `"a"`)
+      json .. '[^"\\]+"',
+      json .. plain .. esc .. plain .. '"',
+      json .. plain .. esc .. plain .. esc .. plain .. '"',
+      json .. plain .. esc .. plain .. esc .. plain .. '\\.-[^\\]"', -- three or more
     })
   end
   return pats
@@ -260,6 +270,15 @@ function M.validate(rules, prefix)
       end
       if not fp_ok then
         errs[#errs + 1] = p .. ".file_pattern: expected string|string[]"
+      else
+        -- (a glob that does not compile matches no file: the rule would silently never apply)
+        local valid_glob = require("slop.core.secrets").valid_glob
+        for j, f in ipairs(type(fp) == "table" and fp or { fp }) do
+          if not valid_glob(f) then
+            local at = type(fp) == "table" and ("[%d]"):format(j) or ""
+            errs[#errs + 1] = ("%s.file_pattern%s: invalid glob %q"):format(p, at, f)
+          end
+        end
       end
       local cp = r.cloak_pattern
       if type(cp) == "string" then

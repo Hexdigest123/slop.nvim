@@ -10,7 +10,8 @@
 ---     passwords), unless config `secrets.detectors = false`; AI redaction only, never masked on screen
 ---
 --- Works with no provider registered: `secrets.block` (config) defaults to a conservative glob list
---- (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*secret*", "*credential*", "*private-key*").
+--- (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*secret*", "*credential*", "*private-key*"). Globs ignore
+--- letter case (`.ENV`, `Secrets.yaml`, `server.PEM`).
 ---
 --- Effective path contract: a buffer's path is `vim.b[buf].slop_secret_path` if set (scratch/preview
 --- buffers showing a file's content set it), else its buffer name. An absolute path that is (or lies below) a
@@ -18,7 +19,8 @@
 ---
 --- Display toggles (e.g. :Slop cloak toggle) never disable redaction.
 --- Call from the main loop (not from luv callbacks): the first query lazily loads secret providers
---- (`registry.load_capability("secrets")`, i.e. cloak if enabled).
+--- (`registry.load_capability("secrets")`, i.e. cloak if enabled). A provider module that is enabled but cannot
+--- load (invalid options) is asked for a fallback provider (`api._secrets_fallback()`), so its redaction stays on.
 ---@class slop.secrets
 local M = {}
 
@@ -36,13 +38,34 @@ local M = {}
 
 local providers = {} ---@type table<string, slop.secrets.Provider>
 local order = {} ---@type string[]
+local generation = 0 -- bumped when the provider list changes
 local glob_cache = {} ---@type table<string, vim.lpeg.Pattern|false>
 local failed = {} ---@type table<string, true>  providers whose error was already reported
+local fallbacks = {} ---@type table<string, slop.secrets.Provider>  module -> the fallback provider registered for it
 local ensuring = false
 local ensured = false -- load_capability ran for the current config generation
 
 local function cfg()
   return require("slop.config").get("secrets")
+end
+
+--- A provider module that is enabled but did not load (invalid options, a failing setup) must not take its
+--- redaction and block globs with it: its api may offer `_secrets_fallback()`, a provider built from what is valid.
+local function load_fallbacks()
+  local registry = require("slop.core.registry")
+  for _, name in ipairs(registry.names()) do
+    local e = registry.entry(name)
+    local provides = type(e.provides) == "table" and vim.tbl_contains(e.provides, "secrets")
+    if provides and registry.is_enabled(name) and not registry.is_loaded(name) then
+      local spec = registry.spec(name)
+      local fb = spec and type(spec.api) == "table" and spec.api._secrets_fallback
+      local p = type(fb) == "function" and fb() or nil
+      if type(p) == "table" and type(p.name) == "string" then
+        M.register(p)
+        fallbacks[name] = p
+      end
+    end
+  end
 end
 
 --- Load secret providers (cloak) once per config generation. A later `setup()` (User SlopConfigChanged)
@@ -52,9 +75,17 @@ local function ensure()
     return
   end
   ensuring = true
+  -- the fallbacks of the previous generation go (unless the module registered its own provider meanwhile)
+  for name, p in pairs(fallbacks) do
+    if providers[p.name] == p then
+      M.unregister(p.name)
+    end
+    fallbacks[name] = nil
+  end
   pcall(function()
     require("slop.core.registry").load_capability("secrets")
   end)
+  pcall(load_fallbacks)
   ensuring = false
   ensured = true
   pcall(vim.api.nvim_create_autocmd, "User", {
@@ -83,6 +114,7 @@ function M.register(provider)
   end
   providers[provider.name] = provider
   failed[provider.name] = nil
+  generation = generation + 1
 end
 
 ---@param name string
@@ -91,6 +123,14 @@ function M.unregister(name)
   order = vim.tbl_filter(function(n)
     return n ~= name
   end, order)
+  generation = generation + 1
+end
+
+--- Changes whenever a provider is registered or unregistered: what was computed with the providers of another
+--- generation (cloak's per-buffer display state) is stale.
+---@return integer
+function M.generation()
+  return generation
 end
 
 ---@return slop.secrets.Provider[]
@@ -144,7 +184,9 @@ local matchers = {} ---@type table<string, slop.secrets.Matcher|false>
 local sets = {} ---@type table<string, slop.secrets.Matcher>  glob lists combined (key: globs joined by "\0")
 local nsets = 0
 
---- Compiled form of a glob (cached; false when it is invalid). A leading "~/" is the home directory.
+--- Compiled form of a glob (cached; false when it is invalid). A leading "~/" is the home directory. Letter case
+--- is ignored: globs are compiled in lower case and matched against lower-cased paths (accepts()' callers), so
+--- `.ENV`, `Secrets.yaml` and `server.PEM` are the secrets their lower-case names are.
 ---@param glob string
 ---@return slop.secrets.Matcher|false
 local function matcher(glob)
@@ -156,7 +198,10 @@ local function matcher(glob)
       local home = vim.fs.normalize(vim.uv.os_homedir() or "~"):gsub("[%*%?%[%]{}\\]", "\\%0")
       g = home .. g:sub(2)
     end
-    if not g:find("/", 1, true) then
+    g = g:lower()
+    if g == "" then
+      m = false -- (compiles, but matches no file)
+    elseif not g:find("/", 1, true) then
       local base = compile(g)
       m = base and { base = base } or false
     else
@@ -169,7 +214,7 @@ local function matcher(glob)
   return m
 end
 
---- Does a matcher accept a NORMALIZED path (whose basename is `base`)?
+--- Does a matcher accept a NORMALIZED, LOWER-CASED path (whose basename is `base`)?
 ---@param m slop.secrets.Matcher|false
 ---@param path string
 ---@param base string
@@ -206,13 +251,21 @@ local function glob_set(globs)
 end
 
 --- Does `path` match `glob`? Globs without "/" match the basename; others match the full path
---- (also anywhere below a directory, i.e. as "**/<glob>"). A leading "~/" is the home directory.
+--- (also anywhere below a directory, i.e. as "**/<glob>"). A leading "~/" is the home directory. Letter case is
+--- ignored.
 ---@param glob string
 ---@param path string
 ---@return boolean
 function M.match_glob(glob, path)
-  path = vim.fs.normalize(path)
+  path = vim.fs.normalize(path):lower()
   return accepts(matcher(glob), path, vim.fs.basename(path))
+end
+
+--- Is `glob` a glob the matcher can use? (An invalid one matches nothing: config checks report it instead.)
+---@param glob any
+---@return boolean
+function M.valid_glob(glob)
+  return type(glob) == "string" and matcher(glob) ~= false
 end
 
 --- Globs currently blocking files (config secrets.block + provider block lists).
@@ -247,11 +300,16 @@ end
 ---@return boolean
 local function blocked_by(set, path)
   path = vim.fs.normalize(path)
-  if accepts(set, path, vim.fs.basename(path)) then
+  local lower = path:lower()
+  if accepts(set, lower, vim.fs.basename(lower)) then
     return true
   end
   local real = link_target(path)
-  return real ~= nil and accepts(set, real, vim.fs.basename(real))
+  if not real then
+    return false
+  end
+  real = real:lower()
+  return accepts(set, real, vim.fs.basename(real))
 end
 
 --- Must this file never be sent to AI at all? Accepts a path or a buffer number. A symlink is blocked when its
@@ -279,14 +337,26 @@ function M.filter_paths(paths)
   end, paths)
 end
 
---- Rows looked back for multi-line rules (a 4096-bit PEM key is ~50 lines): by is_cloaked(), and by spans() /
---- redact_lines() when the source is a buffer and the lines start below row 0.
+--- Rows callers prepend to the lines of a buffer window so that multi-line rules see their start (a 4096-bit PEM
+--- key is ~50 lines). spans() / redact_lines() / is_cloaked() look back themselves for an open private-key block
+--- when the source is a buffer (see KEY_LOOKBACK).
 M.LOOKBACK = 200
 
--- PEM / OpenSSH / PGP private-key markers, anywhere in a line (keys are often embedded in strings)
-local PEM_BEGIN = "%-%-%-%-%-BEGIN [%u%d ]*PRIVATE KEY[%u ]*%-%-%-%-%-"
-local PEM_END = "%-%-%-%-%-END [%u%d ]*PRIVATE KEY[%u ]*%-%-%-%-%-"
--- armour headers inside a block (encrypted PEM, PGP)
+--- How far above a window a private-key block may begin (a 16384-bit PEM key has ~200 lines, an armoured PGP key
+--- ring more). The rows are only walked while they look like key material, so ordinary text costs a line or two.
+M.KEY_LOOKBACK = 2000
+
+-- PEM / OpenSSH / PGP private-key markers, anywhere in a line (keys are often embedded in strings); the second
+-- form is the ssh.com (SSH2) one
+local PEM_BEGIN = {
+  "%-%-%-%-%-BEGIN [%u%d ]*PRIVATE KEY[%u ]*%-%-%-%-%-",
+  "%-%-%-%- BEGIN [%u%d ]*PRIVATE KEY[%u ]* %-%-%-%-",
+}
+local PEM_END = {
+  "%-%-%-%-%-END [%u%d ]*PRIVATE KEY[%u ]*%-%-%-%-%-",
+  "%-%-%-%- END [%u%d ]*PRIVATE KEY[%u ]* %-%-%-%-",
+}
+-- armour headers inside a block (encrypted PEM, PGP, SSH2)
 local PEM_HEADERS = {
   ["Proc-Type"] = true,
   ["DEK-Info"] = true,
@@ -295,25 +365,43 @@ local PEM_HEADERS = {
   Hash = true,
   Charset = true,
   MessageID = true,
+  Subject = true,
 }
 
---- Strip what wraps key material in text and code: comment leaders, quotes, string escapes (`\n`), concatenation.
+--- First match of one of the marker patterns in `l`.
+---@param l string
+---@param pats string[]
+---@param init? integer
+---@return integer? s, integer? e
+local function find_marker(l, pats, init)
+  local bs, be
+  for _, p in ipairs(pats) do
+    local s, e = l:find(p, init)
+    if s and (not bs or s < bs) then
+      bs, be = s, e
+    end
+  end
+  return bs, be
+end
+
+--- Strip what wraps key material in text and code: comment / quote / list leaders, quotes, string prefixes
+--- (b"…", @"…"), string escapes (`\n`), concatenation (`+`, `..`, `.`, `&`, adjacent literals).
 ---@param s string
 ---@return string
 local function unwrap(s)
   s = s:gsub("\\[nrt]", " "):gsub("\\", " ")
-  s = s:gsub("^%s*", ""):gsub("^[#;]+", ""):gsub("^//+", ""):gsub("^%-%-+", ""):gsub("^%*+", "")
-  return (s:gsub("^[%s\"'`(+,;]+", ""):gsub("[%s\"'`)+,;]+$", ""))
+  -- the join of two string literals: "…" + "…", '…' .. '…', "…", "…", "…" b"…"
+  s = s:gsub("[\"'`]%s*[+.,&]*%s*[%a@$]?[%a8@$]?[\"'`]", " ")
+  s = s:gsub("^%s*", ""):gsub("^[#;>]+", ""):gsub("^//+", ""):gsub("^%-+", ""):gsub("^%*+", "")
+  -- a string prefix in front of the opening quote: b"…", rb'…', u8"…", L"…", @"…", $"…"
+  s = s:gsub("^[%s(+.,;&]*[%a@$][%a8@$]?([\"'`])", "%1")
+  return (s:gsub("^[%s\"'`(+.,;&]+", ""):gsub("[%s\"'`)+.,;&]+$", ""))
 end
 
---- Does a piece of a line look like private-key material?
----   "blank"  nothing but wrappers           "body"  base64 / armour header (certainly key material)
----   "weak"   one short or plain-word token  (key material only if an END marker follows)
----   nil      code or prose
----@param s string
+--- Kind of unwrapped text, see key_kind().
+---@param u string
 ---@return "blank"|"body"|"weak"|nil
-local function key_kind(s)
-  local u = unwrap(s)
+local function classify(u)
   if u == "" then
     return "blank"
   end
@@ -344,9 +432,56 @@ local function key_kind(s)
   return (#t >= 20 and random) and "body" or "weak"
 end
 
+--- Key material in the string literals of a line of code that unwrap() cannot peel (`echo 'MIIE…' >> key`,
+--- `sb.append("MIIE…\n");`, `"MIIE…\n" + // line 1`): "body" when a literal certainly is base64; `lenient` (next
+--- to certain key material) also takes a short literal as the key's last chunk ("weak").
+---@param s string
+---@param lenient? boolean
+---@return "body"|"weak"|nil
+local function quoted_kind(s, lenient)
+  local kind
+  for _, body in s:gmatch("([\"'`])(.-)%1") do
+    local u = unwrap(body)
+    local k = classify(u)
+    if k == "body" and not u:find(":", 1, true) then
+      return "body"
+    elseif k == "weak" and lenient then
+      kind = "weak"
+    end
+  end
+  return kind
+end
+
+--- Does a piece of a line look like private-key material?
+---   "blank"  nothing but wrappers           "body"  base64 / armour header (certainly key material)
+---   "weak"   one short or plain-word token  (key material only if an END marker follows)
+---   nil      code or prose
+---@param s string
+---@param lenient? boolean  the piece is next to certain key material, see quoted_kind()
+---@return "blank"|"body"|"weak"|nil
+local function key_kind(s, lenient)
+  if not s:find("[^%w+/=]") then
+    return classify(s) -- a bare base64 line: nothing to unwrap
+  end
+  local kind = classify(unwrap(s))
+  if kind == nil then
+    kind = quoted_kind(s, lenient)
+  end
+  return kind
+end
+
+--- Is the text in front of an END marker code rather than the key's last chunk (`echo '-----END…`)? Then its only
+--- quote opens the string that holds the marker.
+---@param piece string
+---@return boolean
+local function opens_string(piece)
+  return piece:match("^[^\"'`]*[\"'`]%s*$") ~= nil
+end
+
 --- Built-in private-key rule: spans of PEM/OpenSSH/PGP key material in `lines`. Handles markers anywhere in a
---- line, one-line escaped keys, bodies whose BEGIN lies before `lines` (an END without BEGIN), and a mere mention
---- of a marker in code or prose (the block ends at the first line that is not key material).
+--- line, one-line escaped keys, keys written as string literals in code, bodies whose BEGIN lies before `lines` (an
+--- END without BEGIN), and a mere mention of a marker in code or prose (the block ends at the first line that is
+--- not key material).
 ---@param lines string[]
 ---@param add fun(i: integer, s: integer, e: integer)
 ---@param skip? integer  leading look-back lines: scanned for state, no spans reported for them
@@ -358,6 +493,9 @@ local function pem_spans(lines, add, skip)
     end
   end
   local in_pem = false
+  local opened = 0 -- line of the open block's BEGIN marker
+  local strong = false -- the open block has certain key material
+  local junk = false -- code followed the BEGIN marker on its line: only key material right below keeps the block
   local pending = {} ---@type {[1]: integer, [2]: integer, [3]: integer}[]  weak lines of the open block
   local function flush(keep)
     if keep then
@@ -369,46 +507,58 @@ local function pem_spans(lines, add, skip)
   end
   for i, l in ipairs(lines) do
     -- outside a block only lines with a marker matter
-    local pos = (in_pem or l:find("-----", 1, true)) and 1 or #l + 2
+    local pos = (in_pem or l:find("----", 1, true)) and 1 or #l + 2
     while pos <= #l + 1 do
       if in_pem then
-        local es, ee = l:find(PEM_END, pos)
-        local kind = key_kind(l:sub(pos, (es or #l + 1) - 1))
+        local es, ee = find_marker(l, PEM_END, pos)
+        local piece = l:sub(pos, (es or #l + 1) - 1)
+        local kind = key_kind(piece, strong)
         if es then
-          flush(kind ~= nil)
-          if kind == "body" or kind == "weak" then
+          -- the END of a block with certain key material confirms its weak lines, whatever code precedes it here
+          flush(kind ~= nil or strong)
+          if kind == "body" or (kind == "weak" and not opens_string(piece)) then
             put(i, pos - 1, es - 1)
           end
-          in_pem, pos = false, ee + 1
+          in_pem, strong, junk, pos = false, false, false, ee + 1
         elseif kind == "body" then
           flush(true)
           put(i, pos - 1, #l)
+          strong, junk = true, false
           break
-        elseif kind == "weak" then
-          pending[#pending + 1] = { i, pos - 1, #l }
+        elseif kind == nil and opened == i then
+          -- code after the marker on its own line (`echo '-----BEGIN…-----' > key`, or a mere mention): the next
+          -- line tells
+          junk = true
           break
-        elseif kind == "blank" then
-          break
-        else
+        elseif kind == nil or junk then
           -- not key material: the marker was only mentioned (code / docs); the rest of this line is scanned
           -- outside a block (pos is kept, so the same BEGIN is not found again)
           flush(false)
-          in_pem = false
+          in_pem, strong, junk = false, false, false
+        elseif kind == "weak" then
+          pending[#pending + 1] = { i, pos - 1, #l }
+          break
+        else -- blank
+          break
         end
       else
-        local bs, be = l:find(PEM_BEGIN, pos)
-        local es, ee = l:find(PEM_END, pos)
+        local bs, be = find_marker(l, PEM_BEGIN, pos)
+        local es, ee = find_marker(l, PEM_END, pos)
         if es and (not bs or es < bs) then
           -- END without BEGIN in these lines: the body started above them (e.g. a window inside a key)
-          local kind = key_kind(l:sub(pos, es - 1))
+          local piece = l:sub(pos, es - 1)
+          local kind = key_kind(piece)
+          if kind == "weak" and opens_string(piece) then
+            kind = "blank"
+          end
           local run = {}
           if kind == "body" or kind == "weak" then
             run[1] = { i, pos - 1, es - 1 }
           end
           if kind ~= nil and pos == 1 then
             for j = i - 1, 1, -1 do
-              local k = key_kind(lines[j])
-              if k == nil or lines[j]:find(PEM_BEGIN) or lines[j]:find(PEM_END) then
+              local k = key_kind(lines[j], true)
+              if k == nil or find_marker(lines[j], PEM_BEGIN) or find_marker(lines[j], PEM_END) then
                 break
               end
               if k ~= "blank" then
@@ -421,7 +571,7 @@ local function pem_spans(lines, add, skip)
           end
           pos = ee + 1
         elseif bs then
-          in_pem, pos = true, be + 1
+          in_pem, opened, strong, junk, pos = true, i, false, false, be + 1
         else
           break
         end
@@ -432,8 +582,72 @@ local function pem_spans(lines, add, skip)
   flush(in_pem)
 end
 
--- Built-in token detectors (AI redaction only, never masked on screen): { hint, pattern }. `hint` is a cheap
--- pre-check; the pattern's two position captures delimit the secret, frontiers keep longer tokens out.
+--- Rows above `first_row` that pem_spans() must scan to know whether a private-key block is open there. A block is
+--- given up at its first line that is not key material, so the walk goes up while the rows are key material and
+--- ends at the nearest marker line. Longer runs of short lines are no key (a word list), and past KEY_LOOKBACK
+--- rows the answer is "no block".
+---@param buf integer
+---@param first_row integer
+---@return string[] lines  rows [first_row - #lines, first_row), {} when no block can be open
+local function lookback(buf, first_row)
+  local limit = math.max(0, first_row - M.KEY_LOOKBACK)
+  local row, step = first_row, 8
+  local soft, loose = 0, 0 -- consecutive lines that are not certain key material / only count as code literals
+  while row > limit do
+    local from = math.max(limit, row - step)
+    local chunk = vim.api.nvim_buf_get_lines(buf, from, row, false)
+    for j = #chunk, 1, -1 do
+      local l = chunk[j]
+      if l:find("----", 1, true) and (find_marker(l, PEM_BEGIN) or find_marker(l, PEM_END)) then
+        return vim.api.nvim_buf_get_lines(buf, from + j - 1, first_row, false)
+      end
+      local kind = key_kind(l)
+      if kind == nil then
+        -- (never stricter than pem_spans(): the short last chunk of a key written as code literals)
+        kind, loose = key_kind(l, true), loose + 1
+      end
+      if kind == "body" then
+        soft, loose = 0, 0
+      else
+        soft = soft + 1
+      end
+      if kind == nil or soft > 64 or loose > 2 then
+        return {}
+      end
+    end
+    row, step = from, math.min(step * 4, 512)
+  end
+  return {}
+end
+
+--- Is the password of a URL only a reference to one: a variable, a template or a format placeholder
+--- (`postgres://app:${DB_PASSWORD}@db`, `"%s://%s:%s@%s"`)? That is code, not a secret: redacting it garbles what
+--- the AI is to work on, and the line would count as secret (no completion, no edit).
+---@param s string
+---@return boolean
+local function is_reference(s)
+  return s:match("^%$[%a_][%w_]*$") ~= nil -- $VAR
+    or s:match("^%${[%a_][%w_.]*}$") ~= nil -- ${VAR}, ${var.name}
+    or s:match("^%$%([%a_][%w_.]*%)$") ~= nil -- $(VAR)
+    or s:match("^%$?{{[%w_.]+}}$") ~= nil -- {{var}}, ${{secrets.X}}
+    or s:match("^#?{[%w_.@]*}$") ~= nil -- {password}, {0}, {}, #{var}
+    or s:match("^%%[%-+#0]*[%d.]*[sdvq]$") ~= nil -- %s, %v, %q
+    or s:match("^%%%([%w_]+%)[sd]$") ~= nil -- %(password)s
+    or s:match("^<[%w_%-]+>$") ~= nil -- <password>
+    or s:match("^%[[%w_%-]+%]$") ~= nil -- [password]
+    or s:match("^%*+$") ~= nil -- ***
+end
+
+--- A key has digits or capitals: all-lower-case kebab-case is an identifier (`.sk-toggleable__label-arrow`).
+---@param s string
+---@return boolean
+local function not_kebab(s)
+  return s:find("[%u%d]") ~= nil
+end
+
+-- Built-in token detectors (AI redaction only, never masked on screen): { hint, pattern, accept? }. `hint` is a
+-- cheap pre-check; the pattern's two position captures delimit the secret, frontiers keep longer tokens out;
+-- `accept(secret)` may still turn a match down.
 local function rep(set, count)
   return set:rep(count)
 end
@@ -445,12 +659,19 @@ local DETECTORS = {
   { "glpat%-", "%f[%w_%-]()glpat%-" .. rep("[%w_%-]", 20) .. "[%w_%-]*()%f[^%w_%-]" }, -- GitLab
   { "xox[abprs]%-", "%f[%w_%-]()xox[abprs]%-" .. rep("[%w%-]", 10) .. "[%w%-]*()%f[^%w_%-]" }, -- Slack
   -- OpenAI / Anthropic (sk-proj-, sk-ant-)
-  { "sk%-", "%f[%w_%-]()sk%-" .. rep("[%w_%-]", 20) .. "[%w_%-]*()%f[^%w_%-]" },
+  { "sk%-", "%f[%w_%-]()sk%-" .. rep("[%w_%-]", 20) .. "[%w_%-]*()%f[^%w_%-]", not_kebab },
   { "k_live_", "%f[%w_]()[sr]k_live_" .. rep("%w", 16) .. "%w*()%f[^%w_]" }, -- Stripe
   { "k_test_", "%f[%w_]()[sr]k_test_" .. rep("%w", 16) .. "%w*()%f[^%w_]" }, -- Stripe (test mode)
   { "AIza", "%f[%w_%-]()AIza" .. rep("[%w_%-]", 35) .. "()%f[^%w_%-]" }, -- Google API key
   { "eyJ", "%f[%w_%-]()eyJ[%w_%-]+%.eyJ[%w_%-]+%.[%w_%-]+()%f[^%w_%-]" }, -- JWT
-  { "://", "%f[%w]%a[%w+.%-]*://[^%s:/@]*:()[^%s/@]+()@" }, -- URL credentials: only the password
+  -- URL credentials: only the password
+  {
+    "://",
+    "%f[%w]%a[%w+.%-]*://[^%s:/@]*:()[^%s/@]+()@",
+    function(s)
+      return not is_reference(s)
+    end,
+  },
 }
 
 ---@param lines string[]
@@ -465,7 +686,9 @@ local function token_spans(lines, add)
           if not s then
             break
           end
-          add(i, a - 1, b - 1)
+          if not d[3] or d[3](l:sub(a, b - 1)) then
+            add(i, a - 1, b - 1)
+          end
           init = e + 1
         end
       end
@@ -496,9 +719,11 @@ local function collect(path, lines, first_row, display_only, buf)
   if not display_only then
     local scan, skip = lines, 0
     if buf and first_row > 0 and vim.api.nvim_buf_is_valid(buf) then
-      local pre = vim.api.nvim_buf_get_lines(buf, math.max(0, first_row - M.LOOKBACK), first_row, false)
-      skip = #pre
-      scan = vim.list_extend(pre, lines)
+      local pre = lookback(buf, first_row)
+      if #pre > 0 then
+        skip = #pre
+        scan = vim.list_extend(pre, lines)
+      end
     end
     pem_spans(scan, add, skip)
     if cfg().detectors ~= false then
@@ -577,7 +802,7 @@ end
 
 --- All secret spans of `lines` (built-in rules + every provider whose match_path accepts the source),
 --- merged per row and sorted. Rows are absolute (`first_row` + index). Blocked sources are not special-cased.
---- For a buffer source, rows above `first_row` (up to M.LOOKBACK) are looked back for an open private-key block.
+--- For a buffer source, rows above `first_row` (up to M.KEY_LOOKBACK) are looked back for an open private-key block.
 ---@param src string|integer|nil  path or buffer (effective path)
 ---@param lines string[]
 ---@param first_row? integer  0-based row of lines[1] (default 0)
@@ -599,7 +824,7 @@ function M.spans(src, lines, first_row, opts)
 end
 
 --- Redact lines. Blocked source -> every line replaced by the placeholder (n = #lines).
---- For a buffer source, rows above `first_row` (up to M.LOOKBACK) are looked back for an open private-key block.
+--- For a buffer source, rows above `first_row` (up to M.KEY_LOOKBACK) are looked back for an open private-key block.
 ---@param src string|integer|nil  path or buffer (effective path used for provider matching)
 ---@param lines string[]
 ---@param first_row? integer      0-based row of lines[1] in the source (default 0)
@@ -652,20 +877,116 @@ function M.redact_text(text, path)
   return table.concat(lines, "\n"), n
 end
 
+local C_ESCAPES = { a = "\a", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t", v = "\v", ["\\"] = "\\", ['"'] = '"' }
+
+--- The C-quoted string that starts at `init` of `s`: git quotes a path with special characters this way
+--- ("caf\303\251.txt", "we\"ird.txt": \a \b \f \n \r \t \v \\ \" and \NNN octal bytes).
+---@param s string
+---@param init integer
+---@return string? value, integer? e  index of the closing quote; nil when `s` has no well-formed one there
+local function c_unquote(s, init)
+  if s:sub(init, init) ~= '"' then
+    return nil
+  end
+  local out, i, n = {}, init + 1, #s
+  while i <= n do
+    local c = s:sub(i, i)
+    if c == '"' then
+      return table.concat(out), i
+    elseif c ~= "\\" then
+      out[#out + 1] = c
+      i = i + 1
+    elseif C_ESCAPES[s:sub(i + 1, i + 1)] then
+      out[#out + 1] = C_ESCAPES[s:sub(i + 1, i + 1)]
+      i = i + 2
+    else
+      local oct = s:match("^[0-3][0-7][0-7]", i + 1)
+      if not oct then
+        return nil
+      end
+      out[#out + 1] = string.char(tonumber(oct, 8))
+      i = i + 4
+    end
+  end
+  return nil
+end
+
+--- The path of a diff header line that git C-quoted (`--- "a/we\"ird.txt"`, `rename from "caf\303\251.txt"`).
+---@param l string
+---@param start string   pattern of what precedes the path
+---@param prefix string  "a/" | "b/" | "" (inside the quotes)
+---@return string?
+local function quoted_path(l, start, prefix)
+  local _, e = l:find(start)
+  if not e then
+    return nil
+  end
+  local v, q = c_unquote(l, e + 1)
+  -- (after a name with a space git adds a TAB, see redact_diff())
+  if v and (q == #l or (q == #l - 1 and l:sub(-1) == "\t")) and v:sub(1, #prefix) == prefix then
+    return v:sub(#prefix + 1)
+  end
+  return nil
+end
+
+--- The old and the new path of a "diff --git" line, without their a/ and b/ prefixes; nil when it is none. A path
+--- that git C-quoted (either side, the prefix is inside the quotes) is unquoted:
+--- `diff --git "a/caf\303\251.txt" "b/caf\303\251.txt"` gives "café.txt" twice. Unquoted paths are split at the
+--- first " b/" (a path that contains " b/" cannot be told apart: see redact_diff()'s `opts.path`).
+---@param l string
+---@return string? old, string? new
+function M.diff_paths(l)
+  local rest = l:match("^diff %-%-git (.+)$")
+  if not rest then
+    return nil
+  end
+  local a, b
+  if rest:sub(1, 1) == '"' then
+    local e
+    a, e = c_unquote(rest, 1)
+    if a and rest:sub(e + 1, e + 1) == " " then
+      local tail = rest:sub(e + 2)
+      if tail:sub(1, 1) == '"' then
+        local v, q = c_unquote(tail, 1)
+        b = v and q == #tail and v or nil
+      else
+        b = tail
+      end
+    end
+  else
+    -- (an unquoted name has no quote in it: git would have quoted it)
+    local q = rest:find(' "', 1, true)
+    local v, e = c_unquote(rest, q and q + 1 or 0)
+    if v and e == #rest then
+      a, b = rest:sub(1, q - 1), v
+    end
+  end
+  if a and b and a:sub(1, 2) == "a/" and b:sub(1, 2) == "b/" then
+    return a:sub(3), b:sub(3)
+  end
+  return l:match("^diff %-%-git a/(.-) b/(.+)$")
+end
+
 --- Redact a unified git diff: sections of blocked files are omitted entirely (for renames/copies when EITHER side
 --- is blocked: the "-" lines hold the old file's content), other content lines are redacted with that file's
 --- providers. Each hunk is redacted as a whole (old side = context + "-" lines with the old path's rules, new side =
---- context + "+" lines), so multi-line rules such as PEM key bodies apply inside diffs.
+--- context + "+" lines), so multi-line rules such as PEM key bodies apply inside diffs. Hunk headers lose the text
+--- after their closing "@@": git puts a line of the file there (the nearest "function" line), which no rule sees.
+--- Paths that git C-quoted in the headers are unquoted (see diff_paths()); the header lines stay as they are.
 --- `opts.root`: the directory the diff's paths are relative to (a repository's top level). With it, each path is
 --- also matched as an absolute path: absolute and `~/` globs apply, and so do the rules of a symlink's target.
+--- `opts.path`: the one file the whole diff is of (a diff made in memory, e.g. vim.text.diff() of two states of a
+--- buffer). It is used for every section instead of what the headers say (a path with " b/" in it cannot be told
+--- from a "diff --git a/… b/…" line), and for hunks that come without any header.
 ---@param diff string
----@param opts? {root?: string}
+---@param opts? {root?: string, path?: string}
 ---@return string diff, integer n
 function M.redact_diff(diff, opts)
   ensure()
   -- (a table only: callers pass on multiple results, e.g. redact_diff(sanitize_diff(d)) gives a count here)
   local root = type(opts) == "table" and type(opts.root) == "string" and opts.root ~= "" and vim.fs.normalize(opts.root)
     or nil
+  local fixed = type(opts) == "table" and type(opts.path) == "string" and opts.path ~= "" and opts.path or nil
   --- The path rules see: absolute below `root` (the diff header keeps the relative one).
   ---@param p string?  nil: a hunk before any file header
   ---@return string?
@@ -678,8 +999,15 @@ function M.redact_diff(diff, opts)
   local function blocked(p)
     return M.is_blocked(p) or M.is_blocked(full(p))
   end
+  --- The note left in place of a section (an unquoted path may hold control characters).
+  local function omitted(p)
+    return ("[slop: diff of %s omitted]"):format((p:gsub("%c", "?")))
+  end
+  if fixed and blocked(fixed) then
+    return omitted(fixed), 1
+  end
   local out, n = {}, 0
-  local path, old_path, skipping, in_hunk = nil, nil, false, false
+  local path, old_path, skipping, in_hunk = fixed, fixed, false, false
   local hunk = {} ---@type {sign: string, body: string}[]
   local ph = M.placeholder()
   local function count(str, needle)
@@ -719,6 +1047,9 @@ function M.redact_diff(diff, opts)
     for i, e in ipairs(hunk) do
       if e.sign then
         local red = (e.sign == "-" and old[i]) or new[i]
+        if e.sign == " " and red == e.body then
+          red = old[i] -- an unchanged line of a renamed file: secret when either name's rules say so
+        end
         if red ~= e.body then
           n = n + math.max(count(red, ph) - count(e.body, ph), 1)
         end
@@ -731,39 +1062,54 @@ function M.redact_diff(diff, opts)
   end
 
   for _, l in ipairs(vim.split(diff, "\n", { plain = true })) do
-    local a, b = l:match("^diff %-%-git a/(.-) b/(.+)$")
+    local a, b = M.diff_paths(l)
     if b then
       flush()
+      if fixed then
+        a, b = fixed, fixed
+      end
       path, old_path, in_hunk = b, a, false
       local omit = blocked(b) and b or (a ~= b and blocked(a) and a)
       skipping = omit ~= false
       out[#out + 1] = l
       if skipping then
-        out[#out + 1] = ("[slop: diff of %s omitted]"):format(omit)
+        out[#out + 1] = omitted(omit)
         n = n + 1
       end
     elseif not skipping then
       if l:match("^@@") then
         flush()
         in_hunk = true
-        out[#out + 1] = l
+        -- "@@ -8,5 +8,5 @@ Authorization: Bearer …": only the ranges are kept
+        out[#out + 1] = l:match("^@@+ [%-+,%d ]+ @@+") or l:match("^@+")
       elseif not in_hunk then
         -- the old side of a rename/copy holds the OLD file's content: honour its block globs and rules too
-        local pa = l:match("^%-%-%- a/(.+)$") or l:match("^rename from (.+)$") or l:match("^copy from (.+)$")
+        -- (git ends the ---/+++ names with a TAB when they contain a space; a name with a TAB in it is quoted)
+        local pa = not fixed
+          and (
+            quoted_path(l, "^%-%-%- ", "a/")
+            or quoted_path(l, "^rename from ", "")
+            or quoted_path(l, "^copy from ", "")
+            or l:match("^%-%-%- a/([^\t]+)")
+            or l:match("^rename from (.+)$")
+            or l:match("^copy from (.+)$")
+          )
         if pa then
           old_path = pa
         end
         if pa and pa ~= path and blocked(pa) then
           skipping = true
-          out[#out + 1] = ("[slop: diff of %s omitted]"):format(pa)
+          out[#out + 1] = omitted(pa)
           n = n + 1
         end
-        local pb = not skipping and l:match("^%+%+%+ b/(.+)$")
+        local pb = not skipping
+          and not fixed
+          and (quoted_path(l, "^%+%+%+ ", "b/") or l:match("^%+%+%+ b/([^\t]+)"))
         if pb and pb ~= path then
           path = pb
           skipping = blocked(pb)
           if skipping then
-            out[#out + 1] = ("[slop: diff of %s omitted]"):format(pb)
+            out[#out + 1] = omitted(pb)
             n = n + 1
           end
         end
@@ -785,7 +1131,8 @@ function M.redact_diff(diff, opts)
 end
 
 --- Is any part of `range` in `buf` secret? range = { srow, scol, erow, ecol } (0-based, ecol exclusive);
---- nil = whole buffer. Blocked buffers are always cloaked.
+--- nil = whole buffer. Blocked buffers are always cloaked. A private-key block that begins above the range (up to
+--- M.KEY_LOOKBACK rows) covers it.
 ---@param buf integer
 ---@param range? slop.Range
 ---@return boolean
@@ -800,16 +1147,16 @@ function M.is_cloaked(buf, range)
   if range then
     srow, scol, erow, ecol = range[1], range[2], range[3], range[4]
   end
-  -- Look back a little so multi-line rules (PEM bodies) whose start lies before the range still apply.
-  local from = math.max(0, srow - M.LOOKBACK)
-  local lines = vim.api.nvim_buf_get_lines(buf, from, erow + 1, false)
-  local by_row = collect(path, lines, from)
+  srow = math.max(srow, 0)
+  -- (the rows of the range only: collect() looks back for a key block that is open at its first row)
+  local lines = vim.api.nvim_buf_get_lines(buf, srow, erow + 1, false)
+  local by_row = collect(path, lines, srow, false, buf)
   for i, spans in pairs(by_row) do
-    local row = from + i - 1
+    local row = srow + i - 1
     for _, s in ipairs(spans) do
       local lo = row == srow and scol or 0
       local hi = row == erow and ecol or math.huge
-      if row >= srow and s[2] > lo and s[1] < hi then
+      if s[2] > lo and s[1] < hi then
         return true
       end
     end
