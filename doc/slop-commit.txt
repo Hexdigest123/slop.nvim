@@ -20,9 +20,10 @@ CONTENTS                                                *slop-commit-contents*
 
 When a commit message buffer (`COMMIT_EDITMSG`) opens with an empty message,
 the `commit` module asks an AI chat provider (default `chat`) for a
-commit message and shows it as ghost text on line 1. Press `<C-y>` (the
-completion accept key) to insert it, `<C-e>` to dismiss it, `<C-n>`/`<C-p>` to
-cycle variants and `<leader>ac` to regenerate.
+commit message and shows it as ghost text on the first empty line of the
+message (line 1 in the buffer git writes). Press `<C-y>` (the completion
+accept key) to insert it, `<C-e>` to dismiss it, `<C-n>`/`<C-p>` to cycle
+variants and `<leader>ac` to regenerate.
 
 Tag annotations (`TAG_EDITMSG`), notes (`NOTES_EDITMSG`) and branch
 descriptions (`EDIT_DESCRIPTION`) have the `gitcommit` filetype too. They are
@@ -42,22 +43,31 @@ Recommended: >sh
 <
 With a verbose commit, git writes the exact diff that will be committed
 below the scissors line, so slop sees exactly that diff, whatever you ran
-(`-a`, pathspecs, `--amend`, fugitive).
+(`-a`, pathspecs, `--amend`, fugitive). The one exception: files with a
+textconv diff filter (|slop-commit-flow|).
 
 ==============================================================================
 2. HOW IT WORKS                                             *slop-commit-flow*
 
 1. On |FileType| `gitcommit` the buffer is attached. The message area
-   counts as empty when it holds only comment lines and blank lines. The
-   comment character is git's: the scissors line's, else `core.commentChar`
-   or `core.commentString` (`auto` included); nothing is decided before git
-   answered. The scissors section is ignored. If `auto` is set and the
-   message of `COMMIT_EDITMSG` is empty, a message is generated. Buffers that
-   already have a message are left alone; use `<leader>ac` there. Examples
-   are `--amend`, merge, reword and squash.
+   counts as empty when it holds only comment lines, blank lines and the
+   sign-off trailers git or a hook wrote before the editor opened
+   (`Signed-off-by:` and other `…-by:` lines of `git commit -s`,
+   `Change-Id:`). The comment character is git's: the scissors line's, else
+   `core.commentChar` or `core.commentString` (`auto` included); nothing is
+   decided before git answered. The scissors section is ignored. If `auto`
+   is set and the message of `COMMIT_EDITMSG` is empty, a message is
+   generated. Buffers that already have a message are left alone; use
+   `<leader>ac` there. Examples are `--amend`, merge, reword and squash.
+   When the file is read into the loaded buffer again (|:checktime|,
+   'autoread': git wrote it for the next commit), everything starts over.
 2. The context is gathered in parallel, without blocking:
    - the diff:
-     - the verbose section below the scissors line, if there is one;
+     - the verbose section below the scissors line, if there is one and no
+       textconv diff filter applies to its files. git runs such filters for
+       that section (with the sops / ansible-vault recipe it holds decrypted
+       text); slop's own diff never does (`--no-textconv`), so it is used
+       then;
      - else `git diff --cached`, which honours a `GIT_INDEX_FILE` exported
        by `git commit -a` or `git commit <paths>`. An editor that did not
        inherit it (nvr, flatten.nvim, `--remote-wait`, fugitive's
@@ -68,34 +78,59 @@ below the scissors line, so slop sees exactly that diff, whatever you ran
        the index git exports is exactly what gets committed, so an empty
        commit (`--allow-empty`) is not described with changes it does not
        contain.
+     If nothing is left to describe (nothing staged), no request is sent.
    - the branch name,
    - the last `recent` subjects of your own commits (`user.email`) and of the
      repository, used to match the style (the signature lines of signed
      commits are not part of them),
    - `<root>/.nvim/commit.md` (|slop-commit-conventions|) and `instructions`.
+   The commit buffer of a bare repository whose work tree is not known (the
+   editor did not inherit `GIT_DIR` / `GIT_WORK_TREE`) is described from that
+   repository's own index, with git running in its git dir; never from the
+   repository of the current directory.
 3. Amend is detected from:
    - the verbose diff (already exact),
-   - the parent `git commit --amend` process (Linux),
-   - or a pre-filled message that equals HEAD's.
+   - the command line of the parent `git commit` process (Linux): `--amend`
+     or not, whatever the message is (`git commit -c HEAD` is no amend),
+   - else (no such process: macOS, fugitive, remote editors) a pre-filled
+     message that equals HEAD's. There `git commit -c HEAD` cannot be told
+     from an amend.
    The amend diff is taken against the amended commit's parent, and the old
-   message is sent as a reference.
+   message is sent as a reference. In a shallow clone that lacks the parent
+   only what is staged on top of the commit is shown.
 4. The diff is redacted (|slop-commit-privacy|) and fitted into
-   `max_diff_chars`:
+   `max_diff_chars`, a hard limit:
    - lock files and generated files (`summarize`) are reduced to a
      `+added -removed` summary;
    - the remaining budget is shared per file: small files are kept whole,
      big ones are truncated, and tiny shares become summaries;
-   - a changed-files list is added whenever something was cut.
-5. The reply is streamed into the ghost text at line 1, column 0:
+   - when even the summaries do not fit (thousands of files), those of the
+     files with the fewest changed lines are folded into one note that names
+     their directories;
+   - a changed-files list is added whenever something was cut. It has a
+     budget of its own (a sixth of `max_diff_chars`) and ends with
+     `… and N more files`.
+   Bytes that are not valid UTF-8 (a Latin-1 source file) are sent as U+FFFD.
+5. The reply is streamed into the ghost text on the first empty line of the
+   message area, column 0: line 1 in the buffer git writes, the line after a
+   comment-only `commit.template`. Without such a line it goes above line 1.
    - the ```` ```text ```` block is extracted;
    - comment lines are dropped, because git would strip them;
    - the body is wrapped at 'textwidth' (default 72) when `wrap` is set.
 6. If you type a message while a request is running, the request is cancelled
    and its result discarded; a suggestion already shown is dropped too, also
-   when an accept key follows right away. Accepting inserts the text above
+   when an accept key follows right away. An edit that leaves the message
+   empty (deleting the empty line, typing a comment) only moves the
+   suggestion to where it belongs then. Accepting inserts the text above
    git's comment block as one undo step. If a request fails (e.g. a timeout
    while streaming), its partial text is removed; the previous variant, if
-   any, is shown again.
+   any, is shown again. The failure of a request you asked for (a key, a
+   command) is reported as a warning. The failure of the automatic one is
+   written to the log (`:Slop log`), and a few words at the end of line 1
+   say so until the buffer changes, for example
+   `slop: no suggestion (no API key), see :Slop log`.
+   No message is shown for it: at every `git commit` without a key or a
+   network it would stop Neovim at a hit-enter prompt.
 
 ==============================================================================
 3. KEYMAPS                                               *slop-commit-keymaps*
@@ -104,8 +139,11 @@ All keys are buffer-local in `gitcommit` buffers. Set any of them to `false`
 under `commit.keymaps` to disable it. The defaults are the same as the
 `complete` module's keys. These keys only act on a commit suggestion; with no
 suggestion visible they fall through to the previous mapping or the native
-key (for example scrolling, or insert-mode completion). While the popup menu
-is shown they always belong to it.
+key (for example scrolling, or insert-mode completion). While a request is
+running and nothing of it is shown yet, `next` and `prev` do nothing instead:
+a second `<C-n>` pressed before the first token would complete a keyword in
+Insert mode, and that word would cancel the request. While the popup menu is
+shown the keys always belong to it.
 
   Mode  Key           Name        Action ~
   n,i   `<C-y>`         accept      insert the suggestion (one undo step)
@@ -114,8 +152,10 @@ is shown they always belong to it.
   n,i   `<C-p>`         prev        previous variant (wraps)
   n     `<leader>ac`    regenerate  new variant; replaces a typed message
 
-Replacing a message drops only the message lines: git's comment block and the
-scissors section stay. Regenerating raises the temperature on each attempt,
+Replacing a message drops only the message lines: git's comment block, the
+scissors section and the sign-off trailers that close the message
+(`git commit -s`) stay. If nothing can be generated then (nothing staged),
+the message is put back. Regenerating raises the temperature on each attempt,
 as VS Code does:
 `min(temperature * (1 + attempt), max_temperature)`. Variants are kept for
 the buffer and the ghost text shows `(i/n)`.
@@ -134,7 +174,8 @@ or map the Lua API (|slop-commit-api|) yourself in an
         Generate a message for the current gitcommit buffer (not for tag,
         notes or branch-description buffers). Without `!`, an existing
         message is kept. With `!`, it is replaced (one undo step; comment
-        lines and the scissors section stay).
+        lines, the scissors section and sign-off trailers stay).
+        `:Slop! commit` is the same.
 
 :Slop commit regenerate                              *:Slop-commit-regenerate*
         Same as `<leader>ac`.
@@ -160,7 +201,7 @@ Defaults: >lua
         branch = true,              -- send the branch name
         conventions = "commit.md",  -- <root>/.nvim/<file>, false = off
         instructions = "",          -- extra prompt instructions
-        max_diff_chars = 24000,     -- diff budget (characters)
+        max_diff_chars = 24000,     -- diff budget (bytes), a hard limit
         summarize = { "*.lock", "package-lock.json", "npm-shrinkwrap.json",
                       "pnpm-lock.yaml", "yarn.lock", "go.sum",
                       "*.min.js", "*.min.css", "*.map" },
@@ -214,8 +255,18 @@ Everything sent to the provider goes through |slop-secrets| first:
   rules) are replaced by `[slop: diff of <path> omitted]`;
 - secret spans in other files are replaced by `<redacted>`, including PEM
   private-key blocks inside a hunk;
-- diff sections whose file path cannot be parsed (quoted names,
-  `diff.noprefix`) are dropped;
+- the text git appends to a hunk header after the closing `@@` (the nearest
+  line above the hunk that starts with a letter) is removed: it is a line of
+  the file that no rule looked at;
+- file names that git quotes (`"a/we\"ird.txt"`, a tab or a line break in
+  the name) are read unquoted, so the block globs and rules above apply to
+  them as to any other file;
+- a diff section whose header cannot be parsed at all is dropped. (slop's
+  own diffs always carry `a/` `b/` prefixes; a verbose section written with
+  `diff.noprefix` is not used, slop runs its own diff then.)
+- the output of textconv diff filters is never sent: slop's own diff runs
+  with `--no-textconv`, and the verbose section of the buffer is not used
+  when such a filter applies to one of its files (|slop-commit-flow|);
 - the branch, the recent subjects and `commit.md` are redacted too; the
   signature lines of signed commits (`log.showSignature`) are never part of
   the recent subjects (`git log --no-show-signature`).
@@ -229,14 +280,18 @@ Nothing else is read: only the diff is sent, never whole files.
 commit.generate({buf}, {opts})                        *slop-commit.generate()*
         Start a request. Returns `true` when started. {opts}:
         `force` (replace a typed message), `amend` (override detection),
-        `fresh` (re-gather the context instead of reusing it).
+        `fresh` (re-gather the context instead of reusing it), `explicit`
+        (somebody asked for it: failures are reported as warnings instead
+        of the log and the note in the buffer).
 
 commit.regenerate({buf})                            *slop-commit.regenerate()*
 commit.accept({buf})                                    *slop-commit.accept()*
 commit.dismiss({buf})                                  *slop-commit.dismiss()*
 commit.next({buf})                                        *slop-commit.next()*
 commit.prev({buf})                                        *slop-commit.prev()*
-        Return `false` when there is no commit suggestion to act on.
+        Return `false` when there is no commit suggestion to act on
+        (`next` / `prev`: and no request running). `regenerate` and a
+        `next` past the last variant count as asked for (`explicit`).
 
 commit.is_visible({buf})                            *slop-commit.is_visible()*
 commit.state({buf})                                      *slop-commit.state()*
@@ -248,7 +303,8 @@ commit.state({buf})                                      *slop-commit.state()*
 ==============================================================================
 9. HIGHLIGHTS AND EVENTS                              *slop-commit-highlights*
 
-`SlopCommitStatus`  "generating…" hint at the end of line 1 (-> `Comment`).
+`SlopCommitStatus`  "generating…" / "no suggestion (…)" text at the end of
+                    line 1 (-> `Comment`).
 The suggestion itself uses `SlopGhost` and `SlopGhostCounter` (core.ui.ghost).
 
 Events (|User| autocmds, see |slop-events|):
@@ -267,17 +323,27 @@ slop never competes with git for the index lock.
 
   git.run(args, {cwd?, env?, stdin?, timeout?}, cb(res))
   git.root(path|buf?)  git.git_dir(path|buf?)        sync, no process spawned
+                  root() is nil for a file inside a git dir whose work tree
+                  is not known (a bare repository without `GIT_DIR` /
+                  `GIT_WORK_TREE` in the environment): run git in git_dir()
   git.staged_diff({cwd?, amend?, worktree?, env?, context?, paths?},
                   cb(diff?, err?))
+                  amend: against HEAD~1; the empty tree for a root commit;
+                  HEAD when a shallow clone lacks the parent (an error when
+                  nothing is staged then)
   git.commit_index(cwd?) -> the index lock of a `git commit` in progress that
                   this Neovim did not inherit as `GIT_INDEX_FILE`, else nil
   git.branch({cwd?}, cb(name?))
   git.log({cwd?, n?, author?}, cb(subjects?))
   git.config_get(key, {cwd?}, cb(value?))   git.head_message({cwd?}, cb(msg?))
   git.recent_commits({cwd?, n?}, cb({user, repo}))
-  git.parent_amend() -> boolean
-  git.parse_commit_buffer(lines, {comment_char?}) -> { message, empty,
-      comment_char, first_comment?, scissors?, diff?, diff_error? }
+  git.parent_amend() -> amend, found   found: a `git commit` parent process
+                  exists (Linux), so `amend` is its command line's answer
+  git.uses_textconv(paths, {cwd?, bare?}, cb(yes))   a textconv diff filter
+                  applies to one of the paths (also when it cannot be told)
+  git.parse_commit_buffer(lines, {comment_char?, diff?}) -> { message, empty,
+      comment_char, first_comment?, first_blank?, trailers?, only_trailers,
+      scissors?, diff?, diff_error? }   (`diff = false`: message only)
   git.split_diff(diff) -> { path, old_path?, text, added, removed, binary }[]
 
 Diffs always use `a/` and `b/` prefixes, and their output is NOT redacted:

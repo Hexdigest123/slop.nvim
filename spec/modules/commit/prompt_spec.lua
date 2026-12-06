@@ -76,6 +76,41 @@ describe("commit.prompt", function()
       assert.matches("%- big%.txt %(%+900 %-3%) %[truncated%]", u)
     end)
 
+    it("bounds the changed-files list", function()
+      local files = {}
+      for i = 1, 3000 do
+        files[i] = { path = ("src/components/feature_%d/index.ts"):format(i), added = 2, removed = 1, note = "omitted" }
+      end
+      local u = prompt.build({ repo = "r", diff = "d", cut = true, files = files, max_files_chars = 1000 })[2].content
+      local list = u:match("<changed%-files>\n(.-)\n</changed%-files>")
+      assert.truthy(#list < 1200, #list)
+      assert.matches("%- src/components/feature_1/index%.ts %(%+2 %-1%) %[omitted%]", list)
+      local more, added, removed = list:match("%- … and (%d+) more files %(%+(%d+) %-(%d+)%)$")
+      local shown = select(2, list:gsub("\n%- src/", ""))
+      assert.equal(3000, shown + tonumber(more))
+      assert.equal(2 * tonumber(more), tonumber(added))
+      assert.equal(tonumber(more), tonumber(removed))
+      -- (the default budget applies when the caller gives none)
+      assert.truthy(#prompt.build({ repo = "r", diff = "d", cut = true, files = files })[2].content < 6000)
+    end)
+
+    it("sends valid UTF-8 whatever bytes the diff holds", function()
+      -- a Latin-1 source file: "grüße" is 67 72 FC DF 65
+      local diff = section("legacy.c", 0) .. "+// gr\252\223e aus M\252nchen\n+// caf\195\169 \226\156\147\n"
+      local u = prompt.build({ repo = "r", branch = "f\252r", diff = diff })[2].content
+      assert.equal(u, prompt.utf8(u))
+      assert.truthy(u:find("+// gr\239\191\189\239\191\189e aus M\239\191\189nchen", 1, true))
+      assert.truthy(u:find("+// caf\195\169 \226\156\147", 1, true), "valid sequences are left alone")
+      assert.truthy(u:find("Branch name: f\239\191\189r", 1, true))
+      assert.equal("abc", prompt.utf8("abc"))
+      -- truncated sequence (one mark per stray byte), overlong form, surrogate, lone continuation byte
+      assert.equal("a\239\191\189\239\191\189", prompt.utf8("a\226\156"))
+      assert.equal("\239\191\189\239\191\189", prompt.utf8("\192\175"))
+      assert.equal("\239\191\189\239\191\189\239\191\189", prompt.utf8("\237\160\128"))
+      assert.equal("\239\191\189x", prompt.utf8("\128x"))
+      assert.equal("\240\159\152\128", prompt.utf8("\240\159\152\128"))
+    end)
+
     it("uses a longer fence when the diff itself contains ```", function()
       local u = prompt.build({ repo = "r", diff = section("README.md", 0) .. "+```lua\n" })[2].content
       assert.matches("````diff\n", u)
@@ -128,12 +163,44 @@ describe("commit.prompt", function()
 
   describe("sanitize_diff / budget_diff", function()
     it("drops sections with unreadable headers and leading noise", function()
-      local d, n = prompt.sanitize_diff('noise\ndiff --git "a/x\\ty" "b/x\\ty"\n+secret\n' .. section("ok.txt", 1))
-      assert.equal(1, n)
+      -- no a/ b/ prefixes (diff.noprefix), a quote that never closes
+      local d, n = prompt.sanitize_diff(
+        "noise\ndiff --git x.txt x.txt\n+secret\n" .. section("ok.txt", 1) .. 'diff --git "a/broken b/y\n+secret\n'
+      )
+      assert.equal(2, n)
       assert.falsy(d:find("secret", 1, true))
       assert.falsy(d:find("noise", 1, true))
       assert.matches("unreadable path omitted", d)
       assert.matches("diff %-%-git a/ok%.txt", d)
+    end)
+
+    it("keeps sections whose names git C-quoted (a quote, a tab, non-ASCII bytes with core.quotePath)", function()
+      local quoted = table.concat({
+        'diff --git "a/we\\"ird.txt" "b/we\\"ird.txt"',
+        "new file mode 100644",
+        "--- /dev/null",
+        '+++ "b/we\\"ird.txt"',
+        "@@ -0,0 +1 @@",
+        "+quoted content",
+        'diff --git "a/caf\\303\\251.txt" "b/tab\\there.txt"',
+        "similarity index 90%",
+        'rename from "caf\\303\\251.txt"',
+        'rename to "tab\\there.txt"',
+        "",
+      }, "\n")
+      local d, n = prompt.sanitize_diff(quoted .. section("ok.txt", 1))
+      assert.equal(0, n)
+      assert.equal(quoted .. section("ok.txt", 1), d)
+      -- the summaries keep git's own header line (a name with a line break in it must not break the diff apart)
+      local out, files = prompt.budget_diff(d, { max_chars = 10000, summarize = { "we*.txt", "tab*" } })
+      assert.equal('we"ird.txt', files[1].path)
+      assert.equal("tab\there.txt", files[2].path)
+      local header = 'diff --git "a/we\\"ird.txt" "b/we\\"ird.txt"\n'
+      assert.truthy(out:find(header .. "[slop: diff omitted (generated", 1, true), out)
+      assert.truthy(out:find('"b/tab\\there.txt"\n[slop: diff omitted (generated or lock file): +0 -0 lines]', 1, true))
+      -- the changed-files list shows the names, control characters replaced
+      local u = prompt.build({ repo = "r", diff = out, cut = true, files = files })[2].content
+      assert.truthy(u:find('- we"ird.txt (+1 -0) [summarized]\n- tab?here.txt (+0 -0) [summarized]', 1, true), u)
     end)
 
     it("keeps small diffs untouched", function()
@@ -154,6 +221,33 @@ describe("commit.prompt", function()
       assert.matches("package%-lock%.json\n%[slop: diff omitted %(generated or lock file%): %+300 %-0 lines%]", out)
       assert.equal("truncated", files[2].note)
       assert.equal("summarized", files[3].note)
+    end)
+
+    it("max_chars is a hard limit: with thousands of files the summaries are folded into one note", function()
+      local diff = ""
+      for i = 1, 3000 do
+        diff = diff .. section(("src/components/feature_%d/component_%d/index.ts"):format(i % 40, i), 1)
+      end
+      diff = diff .. section("docs/big.md", 500) .. section("yarn.lock", 900)
+      local out, files, cut = prompt.budget_diff(diff, { max_chars = 8000, summarize = { "yarn.lock" } })
+      assert.is_true(cut)
+      assert.truthy(#out <= 8000, #out)
+      assert.equal(3002, #files, "every file is still reported")
+      local note = "%[slop: (%d+) more files not shown: %+(%d+) %-0 lines; in src/components/ %(%d+%)%]\n$"
+      local n, added = out:match(note)
+      assert.not_nil(n, out:sub(-300))
+      local folded = 0
+      for _, f in ipairs(files) do
+        folded = folded + (f.folded and 1 or 0)
+      end
+      assert.equal(tonumber(n), folded)
+      assert.equal(tonumber(n), tonumber(added), "one added line per folded file")
+      -- the files with the most changed lines keep their own summary, small ones stay whole while there is room
+      assert.matches("yarn%.lock\n%[slop: diff omitted %(generated or lock file%): %+900 %-0 lines%]", out)
+      assert.is_nil(files[3001].folded)
+      assert.is_nil(files[3002].folded)
+      assert.truthy(out:find("+new line number 1\n", 1, true), "some real diffs are still there")
+      assert.truthy(#files - folded > 10)
     end)
 
     it("summarises files whose share is too small to be useful", function()
@@ -188,6 +282,61 @@ describe("commit.prompt", function()
       assert.matches("\n%+after\n", out)
       assert.matches("No newline at end of file$", out)
       assert.matches("^diff %-%-git a/k%.txt b/k%.txt\n%-%-%- /dev/null\n%+%+%+ b/k%.txt\n@@", out)
+    end)
+  end)
+
+  describe("redact_hunks", function()
+    it("drops the function context git appends to hunk headers (a line of the file that no rule saw)", function()
+      local diff = table.concat({
+        "diff --git a/settings.py b/settings.py",
+        "index 00741f7..ffcc132 100644",
+        "--- a/settings.py",
+        "+++ b/settings.py",
+        '@@ -3,5 +3,5 @@ OPENAI_API_KEY = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd"',
+        " TIME_ZONE = 1",
+        "-USE_TZ = True",
+        "+USE_TZ = False",
+        "@@ -40 +40 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7",
+        "-a",
+        "+b",
+        "@@@ -1,2 -1,2 +1,3 @@@ combined()",
+        "  x",
+      }, "\n")
+      local out = prompt.redact_hunks(diff)
+      assert.falsy(out:find("sk-proj", 1, true))
+      assert.falsy(out:find("MIIEvQ", 1, true))
+      assert.falsy(out:find("combined", 1, true))
+      assert.truthy(out:find("\n@@ -3,5 +3,5 @@\n TIME_ZONE = 1\n", 1, true))
+      assert.truthy(out:find("\n@@ -40 +40 @@\n-a\n", 1, true))
+      assert.truthy(out:find("\n@@@ -1,2 -1,2 +1,3 @@@\n", 1, true))
+    end)
+
+    it("looks a file's rules up by its unquoted name", function()
+      require("slop.core.secrets").register({
+        name = "commit_spec_quoted",
+        match_path = function(path)
+          return path:find('/repo/we"ird.txt', 1, true) ~= nil
+        end,
+        spans = function(_, lines, first)
+          local out = {}
+          for i, l in ipairs(lines) do
+            local s, e = l:find("tok_%w+")
+            if s then
+              out[#out + 1] = { row = first + i - 1, col = s - 1, end_col = e }
+            end
+          end
+          return out
+        end,
+      })
+      local function hunk(header, plus)
+        return table.concat({ header, "--- /dev/null", plus, "@@ -0,0 +1 @@", "+key = tok_abc123", "" }, "\n")
+      end
+      local diff = hunk('diff --git "a/we\\"ird.txt" "b/we\\"ird.txt"', '+++ "b/we\\"ird.txt"')
+        .. hunk("diff --git a/other.txt b/other.txt", "+++ b/other.txt")
+      local out, n = prompt.redact_hunks(diff, "/repo")
+      assert.equal(1, n)
+      assert.truthy(out:find('+++ "b/we\\"ird.txt"\n@@ -0,0 +1 @@\n+key = <redacted>\n', 1, true), out)
+      assert.truthy(out:find("+++ b/other.txt\n@@ -0,0 +1 @@\n+key = tok_abc123\n", 1, true), "another file's rule")
     end)
   end)
 

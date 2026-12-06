@@ -542,4 +542,398 @@ describe("commit module", function()
     assert.is_nil(commit.state(buf))
     assert.same({}, vim.api.nvim_get_autocmds({ group = "slop.commit", buffer = buf }))
   end)
+
+  local function log_has(text)
+    for _, e in ipairs(require("slop.core.log").entries({ scope = "commit" })) do
+      if e.msg:find(text, 1, true) then
+        return true
+      end
+    end
+    return false
+  end
+
+  local function status_marks(buf)
+    local ns = require("slop.core.util").ns("commit")
+    return vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+  end
+
+  it("does not send the function context of hunk headers (a secret four lines above the change)", function()
+    local function settings(tz)
+      return table.concat({
+        "DEBUG = True",
+        'OPENAI_API_KEY = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd"',
+        "ALLOWED_HOSTS = []",
+        'LANGUAGE_CODE = "en-us"',
+        'TIME_ZONE = "UTC"',
+        "USE_TZ = " .. tz,
+        'STATIC_URL = "static/"',
+      }, "\n") .. "\n"
+    end
+    h.write(dir .. "/settings.py", settings("True"))
+    sh(dir, { "add", "settings.py" })
+    sh(dir, { "commit", "-q", "-m", "chore: settings" })
+    h.write(dir .. "/settings.py", settings("False"))
+    sh(dir, { "add", "settings.py" })
+    assert.matches("@@ %-3,5 %+3,5 @@ OPENAI_API_KEY", sh(dir, { "diff", "--cached" }), "precondition: git prints it")
+    open()
+    wait(function()
+      return #calls == 1
+    end)
+    local user = calls[1].req.messages[2].content
+    assert.falsy(user:find("sk-proj", 1, true), user)
+    assert.truthy(user:find("\n@@ -3,5 +3,5 @@\n", 1, true), user)
+    assert.matches("%+USE_TZ = False", user)
+  end)
+
+  it("accepting after the empty first line was deleted inserts above git's comment, not into it", function()
+    h.write(dir .. "/a.txt", "dd\n")
+    sh(dir, { "add", "a.txt" })
+    local buf = open()
+    wait(function()
+      return #calls == 1
+    end)
+    calls[1].done("```text\nfeat: ghost\n\nBody.\n```")
+    -- `dd` on line 1 and the accept key in one burst: Vim fires no TextChanged in between
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, {})
+    assert.is_true(commit.accept(buf))
+    assert.same({ "feat: ghost", "", "Body.", TEMPLATE[2], TEMPLATE[3] }, vim.list_slice(lines(buf), 1, 5))
+
+    -- with a TextChanged in between the suggestion is placed again right away
+    vim.cmd("silent! %bwipeout!")
+    buf = open()
+    wait(function()
+      return #calls == 2
+    end)
+    calls[2].done("```text\nfeat: ghost\n```")
+    assert.same({ "feat: ghost" }, ghost.get(buf).lines)
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, {})
+    vim.api.nvim_exec_autocmds("TextChanged", { buf = buf })
+    assert.same({ "feat: ghost", "" }, ghost.get(buf).lines, "a line break of its own above the comment")
+    assert.equal(0, ghost.get(buf).row)
+    assert.equal("done", commit.state(buf).status)
+    -- a comment typed in front of it (the mark moved along): still above that line
+    vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "# note " })
+    vim.api.nvim_exec_autocmds("TextChangedI", { buf = buf })
+    assert.equal(0, ghost.get(buf).col)
+    assert.is_true(commit.accept(buf))
+    assert.same({ "feat: ghost", "# note " .. TEMPLATE[2], TEMPLATE[3] }, vim.list_slice(lines(buf), 1, 3))
+  end)
+
+  it("shows the suggestion on the empty line after a comment-only commit.template", function()
+    h.write(dir .. "/a.txt", "tpl\n")
+    sh(dir, { "add", "a.txt" })
+    -- what git writes: the template, an empty line, its own comment block
+    local template = { "# <type>(<scope>): <subject>", "#", "# Explain why", "", TEMPLATE[2], TEMPLATE[3] }
+    local buf = open(template)
+    wait(function()
+      return #calls == 1
+    end)
+    calls[1].chunk("```text\nfeat: tpl")
+    local g = ghost.get(buf)
+    assert.equal(3, g.row, "not glued to the comment on line 1")
+    assert.equal(0, g.col)
+    assert.same({ "feat: tpl" }, g.lines)
+    calls[1].done("```text\nfeat: tpl\n\nBody.\n```")
+    assert.same({ "feat: tpl", "", "Body." }, ghost.get(buf).lines)
+    assert.is_true(commit.accept(buf))
+    assert.same({
+      "# <type>(<scope>): <subject>",
+      "#",
+      "# Explain why",
+      "feat: tpl",
+      "",
+      "Body.",
+      TEMPLATE[2],
+      TEMPLATE[3],
+    }, lines(buf))
+  end)
+
+  it("a bare repository's commit buffer never gets the diff of the cwd's repository", function()
+    -- the cwd is a project with staged and unstaged work
+    h.write(dir .. "/a.txt", "one\nPROJECT staged\n")
+    sh(dir, { "add", "a.txt" })
+    h.write(dir .. "/a.txt", "one\nPROJECT staged\nPROJECT unstaged\n")
+    -- `git --git-dir=cfg.git --work-tree=home commit`, edited in an Nvim that did not inherit git's environment
+    local base = h.tmpdir("dotfiles")
+    local gd, home = base .. "/cfg.git", base .. "/home"
+    vim.fn.mkdir(home, "p")
+    sh(base, { "init", "-q", "--bare", "-b", "main", gd })
+    h.write(home .. "/.vimrc", "set nu\n")
+    sh(home, { "add", ".vimrc" }, { GIT_DIR = gd, GIT_WORK_TREE = home })
+    h.write(gd .. "/COMMIT_EDITMSG", table.concat(TEMPLATE, "\n") .. "\n")
+    vim.cmd.edit(gd .. "/COMMIT_EDITMSG")
+    local buf = vim.api.nvim_get_current_buf()
+    vim.bo[buf].filetype = "gitcommit"
+    wait(function()
+      return #calls == 1
+    end, "no request for the bare repository")
+    local user = calls[1].req.messages[2].content
+    assert.matches("%+set nu", user)
+    assert.falsy(user:find("PROJECT", 1, true), user)
+    assert.matches("Repository name: cfg\n", user)
+    assert.equal("index", commit.state(buf).source)
+  end)
+
+  it("does not take the verbose diff when a textconv filter applies to it (it may hold decrypted text)", function()
+    sh(dir, { "config", "diff.vault.textconv", "cat" })
+    h.write(dir .. "/.gitattributes", "*.enc diff=vault\n")
+    h.write(dir .. "/prod.enc", "STORED-CIPHERTEXT\n")
+    sh(dir, { "add", ".gitattributes", "prod.enc" })
+    local content = vim.list_extend(vim.deepcopy(TEMPLATE), {
+      "# ------------------------ >8 ------------------------",
+      "# Do not modify or remove the line above.",
+      "# Everything below it will be ignored.",
+      "diff --git a/prod.enc b/prod.enc",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/prod.enc",
+      "@@ -0,0 +1 @@",
+      "+db_password: CLEARTEXT-FROM-TEXTCONV",
+    })
+    local buf = open(content)
+    wait(function()
+      return #calls == 1
+    end)
+    local user = calls[1].req.messages[2].content
+    assert.falsy(user:find("CLEARTEXT", 1, true), user)
+    assert.matches("%+STORED%-CIPHERTEXT", user)
+    assert.equal("index", commit.state(buf).source)
+  end)
+
+  it("a failed automatic request is logged and noted in the buffer; one that was asked for is reported", function()
+    h.write(dir .. "/a.txt", "auto\n")
+    sh(dir, { "add", "a.txt" })
+    local notes, notify = {}, vim.notify
+    vim.notify = function(msg)
+      notes[#notes + 1] = msg
+    end
+    local ok, err = pcall(function()
+      local buf = open()
+      wait(function()
+        return #calls == 1
+      end)
+      calls[1].done(nil, { kind = "config", message = "provider chat: $MISTRAL_API_KEY is not set" })
+      vim.wait(50)
+      -- (a message of this length wraps at 80 columns: `git commit` would stop at a hit-enter prompt every time)
+      assert.same({}, notes)
+      assert.equal("error", commit.state(buf).status)
+      assert.is_true(log_has("MISTRAL_API_KEY"))
+      local marks = status_marks(buf)
+      assert.equal(1, #marks)
+      assert.equal("slop: no suggestion (no API key), see :Slop log", marks[1][4].virt_text[1][1])
+      -- the note goes away with the next change
+      vim.api.nvim_buf_set_lines(buf, 1, 1, false, { "# one more comment" })
+      vim.api.nvim_exec_autocmds("TextChanged", { buf = buf })
+      assert.same({}, status_marks(buf))
+      assert.same({}, notes)
+      -- asked for: the error itself is shown
+      assert.is_true(commit.regenerate(buf))
+      calls[2].done(nil, { kind = "http", code = 500, message = "HTTP 500" })
+      vim.wait(50)
+      assert.equal(1, #notes)
+      assert.matches("commit message generation failed: HTTP 500", notes[1])
+      assert.same({}, status_marks(buf))
+    end)
+    vim.notify = notify
+    assert(ok, err)
+  end)
+
+  it("wiping the buffer while the context is gathered raises nothing", function()
+    h.write(dir .. "/a.txt", "wipe\n")
+    sh(dir, { "add", "a.txt" })
+    -- (keep the gathering going for a while: git answers within milliseconds here)
+    local g = require("slop.core.git")
+    local recent = g.recent_commits
+    g.recent_commits = function(o, cb)
+      vim.defer_fn(function()
+        recent(o, cb)
+      end, 150)
+    end
+    local buf = open()
+    wait(function()
+      local st = commit.state(buf)
+      return st ~= nil and st.status == "gathering"
+    end, "never gathering")
+    vim.cmd.enew()
+    vim.cmd("bwipeout! " .. buf)
+    vim.wait(500) -- (an error in the scheduled callback fails this file: the runner reads stderr)
+    g.recent_commits = recent
+    assert.equal(0, #calls)
+    assert.is_nil(commit.state(buf))
+  end)
+
+  it("next / prev pressed again before the first token wait for the variant instead of falling through", function()
+    h.write(dir .. "/a.txt", "next\n")
+    sh(dir, { "add", "a.txt" })
+    local buf = open()
+    wait(function()
+      return #calls == 1
+    end)
+    calls[1].done("```text\nfeat: one\n```")
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    -- the 1st <C-n> asks for a variant; natively the 2nd one and <C-p> complete a keyword of the comment block
+    h.feed("i<C-n><C-n><C-p><Esc>")
+    assert.equal(2, #calls)
+    assert.equal("", lines(buf)[1])
+    assert.is_false(calls[2].cancelled)
+    assert.equal("streaming", commit.state(buf).status)
+    assert.is_true(commit.next(buf))
+    assert.is_true(commit.prev(buf))
+    assert.equal(2, #calls)
+    calls[2].done("```text\nfeat: two\n```")
+    assert.same({ "feat: two" }, ghost.get(buf).lines)
+    -- nothing on its way and nothing shown: the keys are the native ones again
+    assert.is_true(commit.dismiss(buf))
+    assert.is_false(commit.next(buf))
+    assert.is_false(commit.prev(buf))
+  end)
+
+  it("amend by message: HEAD's message is read with the buffer's comment character", function()
+    sh(dir, { "config", "core.commentChar", ";" })
+    h.write(dir .. "/a.txt", "one\ntwo\n")
+    sh(dir, { "commit", "-q", "-am", "fix: login\n\n#123 is the ticket" })
+    local buf = open({ "fix: login", "", "#123 is the ticket", "", "; Please enter the commit message" })
+    vim.wait(200)
+    assert.equal(0, #calls)
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls == 1
+    end, "the amend was not recognised: nothing to describe")
+    assert.is_true(commit.state(buf).amend)
+    assert.matches("%+two", calls[1].req.messages[2].content)
+  end)
+
+  it("the command line of a `git commit` parent process decides about amend, not the message", function()
+    require("slop.core.git").parent_amend = function()
+      return false, true -- `git commit -c HEAD`: HEAD's message for a new commit
+    end
+    h.write(dir .. "/a.txt", "one\nnew commit\n")
+    sh(dir, { "add", "a.txt" })
+    local buf = open({ "feat(core): first commit", "", "# Please enter the commit message" })
+    vim.wait(100)
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls == 1
+    end)
+    assert.falsy(commit.state(buf).amend)
+    assert.equal("index", commit.state(buf).source)
+    local user = calls[1].req.messages[2].content
+    assert.matches("%+new commit", user)
+    assert.falsy(user:find("<amended-commit>", 1, true))
+  end)
+
+  it("regenerate puts the message back when there is nothing to describe", function()
+    vim.env.GIT_INDEX_FILE = dir .. "/.git/index" -- git's editor: an empty index is an empty commit
+    local buf = open({ "my own message", "", "# comment" })
+    vim.wait(200)
+    assert.is_true(commit.regenerate(buf))
+    assert.equal("", lines(buf)[1], "removed for the suggestion")
+    wait(function()
+      return commit.state(buf).status == "idle"
+    end)
+    vim.env.GIT_INDEX_FILE = nil
+    assert.equal(0, #calls)
+    assert.is_true(log_has("no staged changes"))
+    assert.same({ "my own message", "", "# comment" }, lines(buf))
+  end)
+
+  it("describes files whose names git quotes, with the rules of their real names", function()
+    -- a quote and a tab are quoted in every diff; "café ü.txt" only with core.quotePath (slop turns it off)
+    h.write(dir .. '/we"ird.txt', "quoted name\n")
+    h.write(dir .. "/tab\there.txt", "tab in the name\n")
+    h.write(dir .. "/café ü.txt", "non-ASCII name\n")
+    h.write(dir .. '/we"ird.pem', "-----BEGIN CERTIFICATE-----\nNOTFORTHEMODEL\n")
+    h.write(dir .. '/we"ird.lock', "locked 1\nlocked 2\n")
+    sh(dir, { "add", "." })
+    assert.matches('diff %-%-git "a/we\\"ird%.txt" "b/we\\"ird%.txt"', sh(dir, { "diff", "--cached" }), "precondition")
+    local buf = open()
+    wait(function()
+      return #calls == 1
+    end, "no request: the quoted sections were dropped")
+    local user = calls[1].req.messages[2].content
+    assert.truthy(user:find('diff --git "a/we\\"ird.txt" "b/we\\"ird.txt"', 1, true), user)
+    assert.matches("%+quoted name", user)
+    assert.matches("%+tab in the name", user)
+    assert.truthy(user:find("diff --git a/café ü.txt b/café ü.txt", 1, true), user)
+    assert.matches("%+non%-ASCII name", user)
+    -- block globs and the summarize list see the unquoted names
+    assert.falsy(user:find("NOTFORTHEMODEL", 1, true), user)
+    assert.truthy(user:find('[slop: diff of we"ird.pem omitted]', 1, true), user)
+    assert.falsy(user:find("+locked", 1, true), user)
+    assert.truthy(user:find('"b/we\\"ird.lock"\n[slop: diff omitted (generated or lock file): +2 -0 lines]', 1, true))
+    assert.truthy(user:find('- we"ird.lock (+2 -0) [summarized]', 1, true), user)
+    assert.equal("index", commit.state(buf).source)
+  end)
+
+  it("sends nothing when no file header of the diff can be read", function()
+    -- (git never prints this for slop's own diff: prefixes are forced. A diff without them must not go out as it is)
+    require("slop.core.git").staged_diff = function(_, cb)
+      cb("diff --git x.txt x.txt\n--- x.txt\n+++ x.txt\n@@ -0,0 +1 @@\n+whose file is this\n")
+    end
+    local buf = open()
+    wait(function()
+      return log_has("cannot be read")
+    end, "no reason logged")
+    assert.equal(0, #calls, "an empty diff makes the model invent a message")
+    assert.equal("idle", commit.state(buf).status)
+  end)
+
+  it("`git commit -s`: generates although the sign-off is there, and regenerate keeps it", function()
+    h.write(dir .. "/a.txt", "signed\n")
+    sh(dir, { "add", "a.txt" })
+    local signoff = "Signed-off-by: Me <me@example.com>"
+    local buf = open({ "", "", signoff, "", TEMPLATE[2], TEMPLATE[3] })
+    wait(function()
+      return #calls == 1
+    end, "no automatic request with a sign-off trailer")
+    calls[1].done("```text\nfeat: signed\n\nBody.\n```")
+    assert.equal(0, ghost.get(buf).row)
+    assert.is_true(commit.accept(buf))
+    assert.same({ "feat: signed", "", "Body.", "", signoff, "", TEMPLATE[2], TEMPLATE[3] }, lines(buf))
+    assert.is_true(commit.regenerate(buf))
+    assert.same({ "", "", signoff, TEMPLATE[2], TEMPLATE[3] }, lines(buf), "only the message is dropped")
+    assert.equal(2, #calls)
+    -- text next to the trailer is a message like any other
+    calls[2].chunk("```text\nfeat: again")
+    assert.is_true(commit.is_visible(buf))
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "my own" })
+    vim.api.nvim_exec_autocmds("TextChanged", { buf = buf })
+    assert.equal("stale", commit.state(buf).status)
+    assert.is_false(ghost.is_visible(buf))
+  end)
+
+  it("starts over when the file is read into the loaded buffer again (the next commit)", function()
+    local autoread = vim.o.autoread
+    vim.o.autoread = true
+    local ok, err = pcall(function()
+      h.write(dir .. "/a.txt", "one\nFIRST\n")
+      sh(dir, { "add", "a.txt" })
+      local buf = open()
+      wait(function()
+        return #calls == 1
+      end)
+      calls[1].done("```text\nfeat: first\n```")
+      assert.is_true(commit.accept(buf))
+      vim.cmd("silent write")
+      sh(dir, { "commit", "-q", "-m", "feat: first" })
+      h.write(dir .. "/b.txt", "SECOND\n")
+      sh(dir, { "add", "b.txt" })
+      -- git writes the message file of the next commit while the buffer of the last one is still loaded
+      local path = dir .. "/.git/COMMIT_EDITMSG"
+      h.write(path, table.concat(TEMPLATE, "\n") .. "\n")
+      local later = os.time() + 10
+      vim.uv.fs_utime(path, later, later)
+      vim.cmd("silent! checktime")
+      wait(function()
+        return #calls == 2
+      end, "no fresh request after the reload")
+      assert.equal("", lines(buf)[1])
+      local user = calls[2].req.messages[2].content
+      assert.matches("%+SECOND", user)
+      assert.falsy(user:find("FIRST", 1, true), "not the diff of the previous commit")
+      assert.same({}, commit.state(buf).variants)
+    end)
+    vim.o.autoread = autoread
+    assert(ok, err)
+  end)
 end)

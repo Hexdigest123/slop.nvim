@@ -70,16 +70,18 @@ end
 
 -- Diff sanitising / budgeting -------------------------------------------------------------------
 
---- Drop every diff section whose header slop cannot read (quoted / prefix-less paths) and any text before the
---- first section, so core.secrets.redact_diff always knows which file a line belongs to.
+--- Drop every diff section whose header core.secrets.diff_paths() cannot read (no a/ b/ prefixes, a broken quote)
+--- and any text before the first section, so core.secrets.redact_diff always knows which file a line belongs to.
+--- Names that git C-quoted (`"a/we\"ird.txt"`) are read like the others.
 ---@param diff string
 ---@return string diff, integer dropped
 function M.sanitize_diff(diff)
+  local paths = require("slop.core.secrets").diff_paths
   local out, keep, dropped, started = {}, false, 0, false
   for _, l in ipairs(vim.split(diff or "", "\n", { plain = true })) do
     if vim.startswith(l, "diff --git ") then
       started = true
-      keep = l:match("^diff %-%-git a/.- b/.+$") ~= nil and not l:find('"', 1, true)
+      keep = paths(l) ~= nil
       if not keep then
         dropped = dropped + 1
         out[#out + 1] = "[slop: diff of a file with an unreadable path omitted]"
@@ -92,8 +94,18 @@ function M.sanitize_diff(diff)
   return table.concat(out, "\n"), dropped
 end
 
+--- A hunk header without what git appends after the closing "@@": the nearest line above the hunk that starts with
+--- a letter (the "function context"). It is a line of the file, outside the hunk, and no redaction rule ever saw
+--- it: an API key or a line of a private key four lines above a change would be sent as it is.
+---@param line string  "@@ -a,b +c,d @@ context"
+---@return string
+local function hunk_header(line)
+  return line:match("^(@@+ [-+%d, ]+ @@+)") or "@@"
+end
+
 --- Defence in depth after core.secrets.redact_diff (which works line by line): re-run the secret rules over each
---- hunk's content as a whole, so multi-line rules (PEM private-key blocks) also apply inside diffs.
+--- hunk's content as a whole, so multi-line rules (PEM private-key blocks) also apply inside diffs, and drop the
+--- function context of the hunk headers (see hunk_header).
 ---@param diff string  a/ b/ headers (see sanitize_diff)
 ---@param root? string  the repository the paths are relative to (their rules are looked up by absolute path)
 ---@return string diff, integer n
@@ -113,16 +125,19 @@ function M.redact_hunks(diff, root)
   end
   local in_hunk = false
   for _, l in ipairs(vim.split(diff, "\n", { plain = true })) do
-    local b = l:match("^diff %-%-git a/.- b/(.+)$")
     local sign, body = l:match("^([+%- ])(.*)$")
-    if in_hunk and sign and not b then
+    if in_hunk and sign then
       signs[#signs + 1], bodies[#bodies + 1] = sign, body
     else
       flush()
-      if b then
-        path, in_hunk = (root and not vim.startswith(b, "/")) and vim.fs.joinpath(root, b) or b, false
+      if vim.startswith(l, "diff --git ") then
+        -- (the new path, unquoted where git quoted it; a header that cannot be read has no file's rules)
+        local _, b = secrets.diff_paths(l)
+        path = b and ((root and not vim.startswith(b, "/")) and vim.fs.joinpath(root, b) or b) or nil
+        in_hunk = false
       elseif vim.startswith(l, "@@") then
         in_hunk = true
+        l = hunk_header(l)
       elseif not sign and l ~= "" and not vim.startswith(l, "\\") then
         in_hunk = false
       end
@@ -134,13 +149,8 @@ function M.redact_hunks(diff, root)
 end
 
 local function summary(f, why)
-  return ("diff --git a/%s b/%s\n[slop: diff omitted (%s): +%d -%d lines]\n"):format(
-    f.old_path or f.path,
-    f.path,
-    why,
-    f.added,
-    f.removed
-  )
+  -- (under the section's own header line: git quoted the names in it where they need it)
+  return ("%s\n[slop: diff omitted (%s): +%d -%d lines]\n"):format(f.text:match("^[^\n]*"), why, f.added, f.removed)
 end
 
 local function truncate(f, limit)
@@ -157,6 +167,45 @@ local function truncate(f, limit)
   return table.concat(out, "\n") .. "\n" .. note
 end
 
+-- room kept for fold_note() (it is shorter: six directory names of at most 40 bytes)
+local FOLD_RESERVE = 500
+
+--- One note for the files whose summaries no longer fit: how many, their changed lines and where most of them are.
+---@param files slop.git.FileDiff[]
+---@return string
+local function fold_note(files)
+  local added, removed, count, dirs = 0, 0, {}, {}
+  for _, f in ipairs(files) do
+    added, removed = added + f.added, removed + f.removed
+    local dir = f.path:gsub("%c", "?"):match("^(.*)/[^/]*$") or "." -- (an unquoted name may hold a line break)
+    dir = dir:match("^([^/]+/[^/]+)") or dir -- two levels say enough
+    if not count[dir] then
+      count[dir] = 0
+      dirs[#dirs + 1] = dir
+    end
+    count[dir] = count[dir] + 1
+  end
+  table.sort(dirs, function(a, b)
+    if count[a] ~= count[b] then
+      return count[a] > count[b]
+    end
+    return a < b
+  end)
+  local top = {}
+  for i = 1, math.min(#dirs, 6) do
+    local d = dirs[i]
+    local name = d == "." and "the top level" or ((#d > 40 and d:sub(1, 40) .. "…" or d) .. "/")
+    top[i] = ("%s (%d)"):format(name, count[d])
+  end
+  return ("[slop: %d more files not shown: +%d -%d lines; in %s%s]\n"):format(
+    #files,
+    added,
+    removed,
+    table.concat(top, ", "),
+    #dirs > 6 and ", …" or ""
+  )
+end
+
 ---@class slop.commit.BudgetOpts
 ---@field max_chars integer
 ---@field summarize? string[]   globs (core.secrets.match_glob) of files only summarised (lock/generated files)
@@ -167,9 +216,11 @@ end
 ---@field added integer
 ---@field removed integer
 ---@field note? "summarized"|"truncated"|"omitted"
+---@field folded? boolean  not even its summary is in the diff (it is part of the "more files" note)
 
 --- Fit a (redacted) diff into `max_chars`: lock/generated files are summarised; when the rest is still too big
---- the budget is shared per file (small files kept whole, big ones truncated, tiny shares summarised).
+--- the budget is shared per file (small files kept whole, big ones truncated, tiny shares summarised). `max_chars`
+--- is a hard limit: summaries that do not fit either are folded into one note.
 ---@param diff string
 ---@param opts slop.commit.BudgetOpts
 ---@return string diff, slop.commit.FileInfo[] files, boolean cut
@@ -194,9 +245,10 @@ function M.budget_diff(diff, opts)
   for _, it in ipairs(items) do
     total = total + #it.text
   end
+  local note
   if total > opts.max_chars then
     cut = true
-    local budget = opts.max_chars
+    local budget = opts.max_chars - FOLD_RESERVE
     local flex = {}
     for i, it in ipairs(items) do
       if it.fixed then
@@ -210,10 +262,12 @@ function M.budget_diff(diff, opts)
     end)
     local n = #flex
     local min = opts.min_file_chars or 400
+    local room = math.floor(opts.max_chars / 4) -- left for the summaries of the files that do not fit
     for _, i in ipairs(flex) do
       local it = items[i]
       local share = math.floor(math.max(budget, 0) / n)
-      if #it.text > share then
+      -- (a file smaller than `min` stays whole while there is room: its summary would be about as long)
+      if #it.text > share and not (#it.text <= min and budget - #it.text >= room) then
         if share >= min then
           it.text, infos[i].note = truncate(it.f, share), "truncated"
         else
@@ -223,12 +277,88 @@ function M.budget_diff(diff, opts)
       budget = budget - #it.text
       n = n - 1
     end
+    -- Every file still costs a summary line, and those were not shared out: with thousands of files (the first
+    -- commit of a project, vendored code, a mass rename) they alone exceed the budget many times. The summaries of
+    -- the files with the fewest changed lines are folded into one note.
+    local size, rest = 0, {}
+    for i, it in ipairs(items) do
+      size = size + #it.text
+      if infos[i].note == "summarized" or infos[i].note == "omitted" then
+        rest[#rest + 1] = i
+      end
+    end
+    table.sort(rest, function(a, b)
+      local ca, cb = items[a].f.added + items[a].f.removed, items[b].f.added + items[b].f.removed
+      if ca ~= cb then
+        return ca < cb
+      end
+      return a > b
+    end)
+    local folded = {}
+    for _, i in ipairs(rest) do
+      if size + FOLD_RESERVE <= opts.max_chars then
+        break
+      end
+      size = size - #items[i].text
+      items[i].text, infos[i].folded = "", true
+      folded[#folded + 1] = items[i].f
+    end
+    note = #folded > 0 and fold_note(folded) or nil
   end
   local out = {}
   for _, it in ipairs(items) do
     out[#out + 1] = it.text
   end
+  out[#out + 1] = note
   return table.concat(out), infos, cut
+end
+
+--- `s` as valid UTF-8: every byte that is not part of a well-formed sequence becomes U+FFFD. A diff holds the bytes
+--- of the files (a Latin-1 source file, a name in a legacy encoding), and the request body has to be valid JSON.
+---@param s string
+---@return string
+function M.utf8(s)
+  if not s:find("[\128-\255]") then
+    return s
+  end
+  local out, i, n = {}, 1, #s
+  while i <= n do
+    local j = s:find("[\128-\255]", i)
+    if not j then
+      out[#out + 1] = s:sub(i)
+      break
+    end
+    if j > i then
+      out[#out + 1] = s:sub(i, j - 1)
+    end
+    local c = s:byte(j)
+    local len = 0
+    if c >= 0xC2 and c <= 0xDF then
+      len = 2
+    elseif c >= 0xE0 and c <= 0xEF then
+      len = 3
+    elseif c >= 0xF0 and c <= 0xF4 then
+      len = 4
+    end
+    local ok = len > 0 and j + len - 1 <= n
+    for k = j + 1, ok and j + len - 1 or j do
+      local b = s:byte(k)
+      ok = ok and b >= 0x80 and b <= 0xBF
+    end
+    if ok and len > 2 then
+      -- overlong forms, surrogates and code points above U+10FFFF
+      local b = s:byte(j + 1)
+      ok = not (
+        (c == 0xE0 and b < 0xA0)
+        or (c == 0xED and b > 0x9F)
+        or (c == 0xF0 and b < 0x90)
+        or (c == 0xF4 and b > 0x8F)
+      )
+    end
+    out[#out + 1] = ok and s:sub(j, j + len - 1) or "\239\191\189"
+    i = ok and j + len or j + 1
+  end
+  return table.concat(out)
 end
 
 -- Prompt -----------------------------------------------------------------------------------------
@@ -240,6 +370,7 @@ end
 ---@field repo_commits? string[]
 ---@field diff string              redacted + budgeted
 ---@field files? slop.commit.FileInfo[]
+---@field max_files_chars? integer budget of the changed-files list (default 4000)
 ---@field cut? boolean             the diff was summarised/truncated
 ---@field previous? string[]       message of the commit being amended
 ---@field conventions? string      <root>/.nvim/commit.md (redacted)
@@ -284,14 +415,25 @@ function M.build(ctx)
   end
   local changes = {}
   if ctx.cut and ctx.files and #ctx.files > 0 then
-    local list = {}
+    -- the list has a budget of its own: with thousands of files it would dwarf the diff it explains
+    local list, size, limit = {}, 0, ctx.max_files_chars or 4000
+    local more, madded, mremoved = 0, 0, 0
     for _, f in ipairs(ctx.files) do
-      list[#list + 1] = ("- %s (+%d -%d)%s"):format(
-        f.path,
+      local entry = ("- %s (+%d -%d)%s"):format(
+        (f.path:gsub("%c", "?")), -- (unquoted: a name may hold a tab or a line break)
         f.added,
         f.removed,
         f.note and (" [" .. f.note .. "]") or ""
       )
+      if more == 0 and size + #entry + 1 <= limit then
+        list[#list + 1] = entry
+        size = size + #entry + 1
+      else
+        more, madded, mremoved = more + 1, madded + f.added, mremoved + f.removed
+      end
+    end
+    if more > 0 then
+      list[#list + 1] = ("- … and %d more files (+%d -%d)"):format(more, madded, mremoved)
     end
     changes[#changes + 1] =
       tag("changed-files", "# CHANGED FILES (the diff below is shortened):\n" .. table.concat(list, "\n"))
@@ -320,7 +462,8 @@ function M.build(ctx)
   )
   return {
     { role = "system", content = M.SYSTEM },
-    { role = "user", content = table.concat(parts, "\n") },
+    -- (everything above is text from files, git and the buffer: none of it is known to be UTF-8)
+    { role = "user", content = M.utf8(table.concat(parts, "\n")) },
   }
 end
 

@@ -128,6 +128,27 @@ describe("core.git", function()
       end
     )
 
+    it("a file in a bare git dir has no work tree, whatever repository the cwd is in", function()
+      local project = repo("project")
+      local base = h.tmpdir("dotfiles")
+      local gd = base .. "/cfg.git"
+      sh(base, { "init", "-q", "--bare", gd })
+      h.write(gd .. "/COMMIT_EDITMSG", "\n# comment\n")
+      local cwd = vim.fn.getcwd()
+      vim.cmd.cd(project)
+      local ok, err = pcall(function()
+        -- (an editor that did not inherit GIT_DIR / GIT_WORK_TREE: nvr, flatten.nvim)
+        assert.is_nil(git.root(gd .. "/COMMIT_EDITMSG"), "not the repository of the cwd")
+        assert.equal(gd, git.git_dir(gd .. "/COMMIT_EDITMSG"))
+        vim.cmd.edit(gd .. "/COMMIT_EDITMSG")
+        assert.is_nil(git.root(0))
+        -- a file outside every repository still maps to the cwd's (scratch gitcommit buffers)
+        assert.equal(project, git.root(base .. "/notes.txt"))
+      end)
+      vim.cmd.cd(cwd)
+      assert(ok, err)
+    end)
+
     it("does not throw when the cwd was deleted", function()
       local cwd = vim.fn.getcwd()
       local gone = h.tmpdir("gone")
@@ -256,6 +277,30 @@ describe("core.git", function()
       os.remove(lock)
     end)
 
+    it("amend in a shallow clone whose parent is missing shows what is staged, not the whole repository", function()
+      for i = 1, 4 do
+        h.write(dir .. "/file" .. i .. ".txt", "content " .. i .. "\n")
+      end
+      sh(dir, { "add", "." })
+      sh(dir, { "commit", "-q", "-m", "feat: many files" })
+      commit(dir, "a.txt", "one\nsmall fix\n", "fix: small")
+      local clone = h.tmpdir("shallow") .. "/clone"
+      sh(dir, { "clone", "-q", "--depth", "1", "file://" .. dir, clone })
+      sh(clone, { "config", "user.email", "me@example.com" })
+      sh(clone, { "config", "user.name", "Me" })
+      -- nothing staged: the changes of the amended commit itself cannot be known
+      local diff, err = await(git.staged_diff, { cwd = clone, amend = true })
+      assert.is_nil(diff)
+      assert.matches("shallow clone", err)
+      h.write(clone .. "/a.txt", "one\nsmall fix\ntypo\n")
+      sh(clone, { "add", "a.txt" })
+      diff, err = await(git.staged_diff, { cwd = clone, amend = true })
+      assert.is_nil(err)
+      assert.matches("%+typo", diff)
+      assert.falsy(diff:find("file1.txt", 1, true), "the rest of the repository is not new")
+      assert.falsy(diff:find("new file mode", 1, true))
+    end)
+
     it("amend of a root commit in a SHA-256 repository uses that format's empty tree", function()
       local d = h.tmpdir("sha256")
       local init = vim.system({ "git", "init", "-q", "-b", "main", "--object-format=sha256", d }):wait()
@@ -342,6 +387,21 @@ describe("core.git", function()
       assert.equal("fix: two\n\nbody", vim.trim(await(git.head_message, { cwd = dir })))
     end)
 
+    it("uses_textconv: only a path whose diff driver has a textconv filter", function()
+      local dir = repo()
+      commit(dir, "a.txt", "a\n", "init")
+      assert.is_false((await(git.uses_textconv, { "a.txt", "prod.enc" }, { cwd = dir })), "no driver configured")
+      sh(dir, { "config", "diff.vault.textconv", "cat" })
+      assert.is_false((await(git.uses_textconv, { "a.txt", "prod.enc" }, { cwd = dir })), "no path uses the driver")
+      h.write(dir .. "/.gitattributes", "*.enc diff=vault\n*.lua diff=lua\n")
+      assert.is_true((await(git.uses_textconv, { "a.txt", "prod.enc" }, { cwd = dir })))
+      assert.is_false((await(git.uses_textconv, { "a.txt", "x.lua" }, { cwd = dir })), "a driver without textconv")
+      -- no work tree to read .gitattributes from (git runs in a bare git dir): any driver counts
+      assert.is_true((await(git.uses_textconv, { "a.txt" }, { cwd = dir, bare = true })))
+      sh(dir, { "config", "--unset", "diff.vault.textconv" })
+      assert.is_false((await(git.uses_textconv, { "prod.enc" }, { cwd = dir, bare = true })))
+    end)
+
     it("head_message returns HEAD's full message", function()
       local dir = repo()
       assert.is_nil((await(git.head_message, { cwd = dir })))
@@ -379,6 +439,21 @@ describe("core.git", function()
       assert.is_false(git.parent_amend(q.pid))
       q:kill(9)
       assert.is_false(git.parent_amend())
+    end)
+
+    it("also tells whether a `git commit` process was found at all (its command line is the answer then)", function()
+      if not vim.uv.fs_stat("/proc/self") then
+        return
+      end
+      local p = vim.system({ "bash", "-c", "exec -a git sh -c 'sleep 5; :' x commit --amend" })
+      -- `git commit -c HEAD` reuses HEAD's message for a NEW commit
+      local q = vim.system({ "bash", "-c", "exec -a git sh -c 'sleep 5; :' x commit -c HEAD" })
+      vim.wait(100)
+      assert.same({ true, true }, { git.parent_amend(p.pid) })
+      assert.same({ false, true }, { git.parent_amend(q.pid) })
+      p:kill(9)
+      q:kill(9)
+      assert.same({ false, false }, { git.parent_amend() }, "no git commit ancestor: nothing is known")
     end)
   end)
 
@@ -471,6 +546,85 @@ describe("core.git", function()
       r = git.parse_commit_buffer({ "# a real line", "; comment" }, { comment_char = ";" })
       assert.same({ "# a real line" }, r.message)
     end)
+
+    it("core.commentChar=@: a hunk header is no comment (the verbose diff is not cut there)", function()
+      local lines = {
+        "",
+        "@ Please enter the commit message",
+        "@ ------------------------ >8 ------------------------",
+        "@ Do not modify or remove the line above.",
+        "diff --git c/a.txt i/a.txt",
+        "--- c/a.txt",
+        "+++ i/a.txt",
+        "@@ -1 +1,2 @@",
+        " one",
+        "+two",
+        "diff --git c/n.txt i/n.txt",
+        "--- /dev/null",
+        "+++ i/n.txt",
+        "@@ -0,0 +1 @@",
+        "+new",
+        "@ --------------------------------------------------",
+        "@ Changes not staged for commit:",
+        "diff --git i/b.txt w/b.txt",
+        "+unstaged",
+      }
+      local r = git.parse_commit_buffer(lines)
+      assert.equal("@", r.comment_char)
+      assert.is_true(r.empty)
+      assert.equal(
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n one\n+two\n"
+          .. "diff --git a/n.txt b/n.txt\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+new\n",
+        r.diff
+      )
+    end)
+
+    it("diff = false leaves the scissors section alone", function()
+      local r = git.parse_commit_buffer({ "msg", SC, "diff --git a/a.txt b/a.txt", "+x" }, { diff = false })
+      assert.same({ "msg" }, r.message)
+      assert.equal(2, r.scissors)
+      assert.is_nil(r.diff)
+    end)
+
+    it("finds the first empty line and the sign-off trailers that close the message", function()
+      -- `git commit -s`
+      local r = git.parse_commit_buffer({ "", "", "Signed-off-by: Me <me@example.com>", "", "# Please enter" })
+      assert.is_false(r.empty)
+      assert.is_true(r.only_trailers)
+      assert.same({ 3, 3 }, r.trailers)
+      assert.equal(1, r.first_blank)
+      -- a message with trailers
+      r = git.parse_commit_buffer({
+        "feat: x",
+        "",
+        "Body.",
+        "",
+        "Co-authored-by: A <a@example.com>",
+        "# a comment between",
+        "signed-off-by: Me <me@example.com>",
+        "",
+        "# Please enter",
+      })
+      assert.is_false(r.only_trailers)
+      assert.same({ 5, 7 }, r.trailers)
+      assert.equal(2, r.first_blank)
+      -- a subject has the same shape as a trailer: only sign-off style tokens count
+      r = git.parse_commit_buffer({ "fix: typo", "", "# Please enter" })
+      assert.is_false(r.only_trailers)
+      assert.is_nil(r.trailers)
+      r = git.parse_commit_buffer({ "Change-Id: I0123456789abcdef", "# Please enter" })
+      assert.is_true(r.only_trailers)
+      assert.is_nil(r.first_blank, "no empty line above the trailers")
+      -- trailers glued to text are part of that paragraph
+      r = git.parse_commit_buffer({ "feat: x", "Signed-off-by: Me <me@example.com>" })
+      assert.is_nil(r.trailers)
+      -- comment-only template: the empty line git puts after it
+      r = git.parse_commit_buffer({ "# <type>: <subject>", "#", "", "# Please enter", SC, "", "diff --git a/x b/x" })
+      assert.is_true(r.empty)
+      assert.equal(3, r.first_blank)
+      r = git.parse_commit_buffer({ "# only", "# comments", SC, "", "diff --git a/x b/x" })
+      assert.is_nil(r.first_blank, "empty lines below the scissors do not count")
+    end)
   end)
 
   describe("split_diff", function()
@@ -501,6 +655,34 @@ describe("core.git", function()
       assert.equal("old.txt", files[2].old_path)
       assert.is_true(files[3].binary)
       assert.equal(diff, files[1].text .. files[2].text .. files[3].text)
+    end)
+
+    it("reads the names git C-quoted in the headers", function()
+      local diff = table.concat({
+        'diff --git "a/we\\"ird.txt" "b/we\\"ird.txt"',
+        "--- /dev/null",
+        '+++ "b/we\\"ird.txt"',
+        "@@ -0,0 +1 @@",
+        "+x",
+        'diff --git "a/caf\\303\\251 \\303\\274.txt" "b/tab\\there.txt"',
+        "similarity index 100%",
+        'rename from "caf\\303\\251 \\303\\274.txt"',
+        'rename to "tab\\there.txt"',
+        "diff --git a/plain.txt b/plain.txt",
+        "@@ -1 +1 @@",
+        "-a",
+        "+b",
+        "",
+      }, "\n")
+      local files = git.split_diff(diff)
+      assert.equal(3, #files)
+      assert.equal('we"ird.txt', files[1].path)
+      assert.is_nil(files[1].old_path)
+      assert.equal(1, files[1].added)
+      assert.equal("tab\there.txt", files[2].path)
+      assert.equal("café ü.txt", files[2].old_path)
+      assert.equal("plain.txt", files[3].path)
+      assert.equal(diff, files[1].text .. files[2].text .. files[3].text, "the sections keep git's lines")
     end)
   end)
 end)

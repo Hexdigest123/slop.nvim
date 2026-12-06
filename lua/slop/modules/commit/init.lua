@@ -2,7 +2,8 @@
 ---
 --- On `FileType gitcommit` in COMMIT_EDITMSG with an empty message area, the staged diff (verbose scissors section,
 --- else `git diff --cached` honouring GIT_INDEX_FILE / --amend), branch, recent commits and <root>/.nvim/commit.md
---- are redacted (core.secrets), sent to services.ai.chat and streamed as ghost text at line 1 (core.ui.ghost).
+--- are redacted (core.secrets), sent to services.ai.chat and streamed as ghost text on the first empty line of the
+--- message, line 1 in the buffer git writes (core.ui.ghost).
 --- Tag annotations, notes and branch descriptions (also filetype gitcommit) are left alone.
 --- The heavy parts live in session.lua / prompt.lua and are required lazily.
 local function session()
@@ -11,15 +12,16 @@ end
 
 local api = {}
 
---- Generate a message for `buf` (default current). A non-empty message is only replaced with `force`.
+--- Generate a message for `buf` (default current). A non-empty message is only replaced with `force`. With
+--- `explicit` (somebody asked for it) a failure is reported as a warning, else in the log and the buffer.
 ---@param buf? integer
----@param opts? {amend?: boolean, force?: boolean, fresh?: boolean}
+---@param opts? {amend?: boolean, force?: boolean, fresh?: boolean, explicit?: boolean}
 ---@return boolean started
 function api.generate(buf, opts)
   return session().generate(buf, opts)
 end
 
---- New variant (higher temperature); clears a typed message first (one undo step).
+--- New variant (higher temperature); clears a typed message first (one undo step; sign-off trailers stay).
 ---@param buf? integer
 ---@return boolean
 function api.regenerate(buf)
@@ -38,7 +40,7 @@ function api.dismiss(buf)
   return session().dismiss(buf)
 end
 
---- Next variant; past the last one a new variant is generated.
+--- Next variant; past the last one a new variant is generated. true (nothing done) while a request is running.
 ---@param buf? integer
 ---@return boolean
 function api.next(buf)
@@ -291,7 +293,7 @@ return {
     )
     h.info(
       "tip: `git config --global commit.verbose true` lets slop read the exact diff from the buffer "
-        .. "(covers -a, pathspecs, --amend and fugitive)"
+        .. "(covers -a, pathspecs, --amend and fugitive; not used for files with a textconv diff filter)"
     )
   end,
   api = api,

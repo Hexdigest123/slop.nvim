@@ -148,6 +148,23 @@ local function source(src)
     nil
 end
 
+--- The git dir an absolute `path` lies in (".git/COMMIT_EDITMSG", a worktree's or submodule's git dir, a bare
+--- repository), or nil for a path of a work tree.
+---@param path string
+---@return string?
+local function enclosing_git_dir(path)
+  local dir = is_dir(path) and path or vim.fs.dirname(path)
+  for d in vim.fs.parents(dir .. "/x") do
+    if looks_like_git_dir(d) then
+      return d
+    end
+    if vim.fs.basename(d) == ".git" then
+      break
+    end
+  end
+  return nil
+end
+
 --- Git dir for a path/buffer (sync, cheap). Handles b:git_dir (fugitive), fugitive:// names, files inside a
 --- git dir (COMMIT_EDITMSG), linked worktrees (".git" file) and plain repos.
 ---@param src? string|integer  path or buffer (default current)
@@ -170,15 +187,9 @@ function M.git_dir(src)
   if not path then
     return nil -- no path and the cwd was deleted
   end
-  -- inside a git dir?
-  local dir = is_dir(path) and path or vim.fs.dirname(path)
-  for d in vim.fs.parents(dir .. "/x") do
-    if looks_like_git_dir(d) then
-      return d
-    end
-    if vim.fs.basename(d) == ".git" then
-      break
-    end
+  local inside = enclosing_git_dir(path)
+  if inside then
+    return inside
   end
   local root = vim.fs.root(path, ".git")
   if not root then
@@ -194,7 +205,9 @@ function M.git_dir(src)
 end
 
 --- Git work-tree root of a path/buffer (nil outside a repo). Sync, cheap (no process spawned).
---- A buffer editing `.git/COMMIT_EDITMSG` (or a worktree/submodule git dir file) maps to its work tree.
+--- A buffer editing `.git/COMMIT_EDITMSG` (or a worktree/submodule git dir file) maps to its work tree. A file
+--- inside a git dir whose work tree is not known (a bare repository, GIT_DIR / GIT_WORK_TREE not inherited) has
+--- none: nil, never the repository around that git dir or the one of the cwd (run git in `git_dir()` then).
 ---@param src? string|integer
 ---@return string?
 function M.root(src)
@@ -225,6 +238,11 @@ function M.root(src)
   end
   local apath = path and not path:match("^%a[%w+.-]*://") and abs(path)
   if apath then
+    if enclosing_git_dir(apath) then
+      -- the commit message of a bare repository, opened in an editor that did not inherit git's environment (nvr,
+      -- flatten.nvim): the fallbacks below would name another repository, whose diff would then be described
+      return nil
+    end
     local r = vim.fs.root(apath, ".git")
     if r then
       return vim.fs.normalize(r)
@@ -241,7 +259,8 @@ local DIFF_ARGS = { "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--src
 
 ---@class slop.git.DiffOpts
 ---@field cwd? string
----@field amend? boolean           diff the index against HEAD~1 (the amended commit's parent)
+---@field amend? boolean           diff the index against HEAD~1 (the amended commit's parent); the empty tree for a
+---                                root commit, HEAD when a shallow clone lacks the parent (error if that is empty)
 ---@field worktree? boolean        unstaged tracked changes (`git diff HEAD`) instead of the index
 ---@field env? table<string, string>
 ---@field context? integer         -U lines (default 3)
@@ -331,9 +350,31 @@ function M.staged_diff(opts, cb)
         return go(sha)
       end
       -- root commit / unborn branch: the empty tree of this repository's object format (SHA-1 or SHA-256)
-      M.run({ "hash-object", "-t", "tree", "--stdin" }, { cwd = opts.cwd, env = opts.env, stdin = "" }, function(r)
-        local tree = r.code == 0 and vim.trim(r.stdout) or ""
-        go(tree ~= "" and tree or M.EMPTY_TREE)
+      local function empty_tree()
+        M.run({ "hash-object", "-t", "tree", "--stdin" }, { cwd = opts.cwd, env = opts.env, stdin = "" }, function(r)
+          local tree = r.code == 0 and vim.trim(r.stdout) or ""
+          go(tree ~= "" and tree or M.EMPTY_TREE)
+        end)
+      end
+      if not opts.amend then
+        return empty_tree()
+      end
+      -- No parent to diff against. A root commit has none; in a shallow clone the commit names one that is not
+      -- there (the raw object still does, `git log` hides it): against the empty tree the whole repository would
+      -- look newly added, so only what is staged on top of the commit can be shown.
+      M.run({ "cat-file", "commit", "HEAD" }, ro, function(r)
+        local header = r.code == 0 and (r.stdout:match("^(.-)\n\n") or r.stdout) or ""
+        if not ("\n" .. header):find("\nparent %x+") then
+          return empty_tree()
+        end
+        local report = cb
+        cb = function(diff, err)
+          if diff and vim.trim(diff) == "" then
+            return report(nil, "the parent of the amended commit is not in this shallow clone: its changes are unknown")
+          end
+          report(diff, err)
+        end
+        go("HEAD")
       end)
     end)
   else
@@ -448,17 +489,19 @@ function M.head_message(opts, cb)
 end
 
 --- Was nvim started by `git commit ... --amend`? Walks the parent process chain (Linux /proc, <= 4 levels:
---- git may run $EDITOR through `sh -c`). Always false elsewhere.
+--- git may run $EDITOR through `sh -c`). Always false elsewhere. The second value tells whether a `git commit`
+--- process was found at all: then the answer is git's own command line (`git commit -c HEAD` is no amend), else
+--- nothing is known (no /proc, an editor that was already running).
 ---@param pid? integer  start pid (default: nvim's parent)
----@return boolean
+---@return boolean amend, boolean found
 function M.parent_amend(pid)
   pid = pid or uv.os_getppid()
   if not is_dir("/proc/self") then
-    return false
+    return false, false
   end
   for _ = 1, 4 do
     if not pid or pid <= 1 then
-      return false
+      return false, false
     end
     local cmdline = read("/proc/" .. pid .. "/cmdline")
     if cmdline then
@@ -475,17 +518,57 @@ function M.parent_amend(pid)
           for i = 2, #argv do
             local a = argv[i]
             if #a >= 4 and vim.startswith("--amend", a) then
-              return true
+              return true, true
             end
           end
-          return false
+          return false, true
         end
       end
     end
     local stat = read("/proc/" .. pid .. "/stat")
     pid = stat and tonumber(stat:match("^%d+ %b() %S+ (%d+)")) or nil
   end
-  return false
+  return false, false
+end
+
+--- Does git run a textconv filter when it diffs one of `paths` (a `diff=<driver>` attribute whose driver has
+--- `diff.<driver>.textconv`)? It does so for the diff of a verbose commit buffer (`git commit -v`), whatever slop
+--- passes to its own diffs: with the sops / ansible-vault recipe that section holds decrypted text.
+--- cb(true) also when it cannot be told (fail closed): git fails, or `bare` (git runs in a git dir whose work tree,
+--- and with it the .gitattributes, is not known) and some driver has a filter.
+---@param paths string[]  repository-relative
+---@param opts? {cwd?: string, bare?: boolean}
+---@param cb fun(yes: boolean)
+function M.uses_textconv(paths, opts, cb)
+  opts = opts or {}
+  M.run({ "config", "--get-regexp", [[^diff\..*\.textconv$]] }, { cwd = opts.cwd }, function(res)
+    if res.code == 1 then
+      return cb(false) -- no driver has one
+    elseif res.code ~= 0 or #paths == 0 or opts.bare then
+      return cb(true)
+    end
+    local drivers = {}
+    for line in res.stdout:gmatch("[^\n]+") do
+      local name = line:match("^diff%.(.+)%.textconv ") or line:match("^diff%.(.+)%.textconv$")
+      if name then
+        drivers[name] = true
+      end
+    end
+    local stdin = table.concat(paths, "\0") .. "\0"
+    M.run({ "check-attr", "--stdin", "-z", "diff" }, { cwd = opts.cwd, stdin = stdin }, function(r)
+      if r.code ~= 0 then
+        return cb(true)
+      end
+      -- <path> NUL <attribute> NUL <value> NUL ...
+      local fields = vim.split(r.stdout, "\0", { plain = true })
+      for i = 3, #fields, 3 do
+        if drivers[fields[i]] then
+          return cb(true)
+        end
+      end
+      cb(false)
+    end)
+  end)
 end
 
 -- Parsing (pure) ---------------------------------------------------------------------------------
@@ -495,9 +578,21 @@ end
 ---@field empty boolean             no message text at all (comments / scissors section don't count)
 ---@field comment_char string
 ---@field first_comment? integer    1-based line of the first comment line above the scissors
+---@field first_blank? integer      1-based line of the first empty line above the scissors (and above `trailers`)
+---@field trailers? {[1]: integer, [2]: integer}  1-based first / last line of the sign-off trailers closing the message
+---@field only_trailers boolean     the message is nothing but those trailers (`git commit -s`: nothing written yet)
 ---@field scissors? integer         1-based line of the scissors line
 ---@field diff? string              verbose (`commit -v`) staged diff below the scissors, a/ b/ prefixes
 ---@field diff_error? string        a verbose diff was present but could not be parsed safely
+
+--- A trailer git or a hook writes into the message before the editor opens (`git commit -s`, Gerrit's Change-Id):
+--- nothing the user wrote. Narrow on purpose: `fix: typo` has the same `Token: value` shape.
+---@param line string
+---@return boolean
+local function is_trailer(line)
+  local l = line:lower()
+  return l:match("^%a[%w%-]*%-by: %S") ~= nil or l:match("^change%-id: %S") ~= nil
+end
 
 local function scissors_prefix(line)
   return line:match(
@@ -542,8 +637,9 @@ local function normalise_diff(lines)
 end
 
 --- Split a COMMIT_EDITMSG buffer into message / comments / verbose diff.
+--- `diff = false` leaves the section below the scissors alone (cheap: callers that only ask about the message).
 ---@param lines string[]
----@param opts? {comment_char?: string}
+---@param opts? {comment_char?: string, diff?: boolean}
 ---@return slop.git.CommitBuffer
 function M.parse_commit_buffer(lines, opts)
   opts = opts or {}
@@ -558,26 +654,43 @@ function M.parse_commit_buffer(lines, opts)
   end
   cc = (cc and cc ~= "") and cc or "#"
   ---@type slop.git.CommitBuffer
-  local res = { message = {}, empty = true, comment_char = cc, scissors = scissors }
+  local res = { message = {}, empty = true, only_trailers = false, comment_char = cc, scissors = scissors }
   local last = scissors and scissors - 1 or #lines
-  local msg = {}
+  local msg, at = {}, {} -- at[i]: the buffer line of msg[i]
   for i = 1, last do
     local l = lines[i]
     if vim.startswith(l, cc) then
       res.first_comment = res.first_comment or i
     else
       msg[#msg + 1] = (l:gsub("%s+$", ""))
+      at[#at + 1] = i
     end
   end
-  while #msg > 0 and msg[1] == "" do
-    table.remove(msg, 1)
+  local from, to = 1, #msg
+  while from <= to and msg[from] == "" do
+    from = from + 1
   end
-  while #msg > 0 and msg[#msg] == "" do
-    table.remove(msg)
+  while to >= from and msg[to] == "" do
+    to = to - 1
   end
-  res.message = msg
-  res.empty = #msg == 0
-  if scissors then
+  res.message = vim.list_slice(msg, from, to)
+  res.empty = to < from
+  -- the block of sign-off trailers that closes the message (after a blank line, or the whole message)
+  local t = to + 1
+  while t > from and is_trailer(msg[t - 1]) do
+    t = t - 1
+  end
+  if t <= to and (t == from or msg[t - 1] == "") then
+    res.trailers = { at[t], at[to] }
+    res.only_trailers = t == from
+  end
+  for i = 1, res.trailers and res.trailers[1] - 1 or last do
+    if lines[i] == "" then
+      res.first_blank = i
+      break
+    end
+  end
+  if scissors and opts.diff ~= false then
     local start
     for i = scissors + 1, #lines do
       if vim.startswith(lines[i], "diff --git ") then
@@ -589,8 +702,10 @@ function M.parse_commit_buffer(lines, opts)
       local body = {}
       for i = start, #lines do
         local l = lines[i]
-        if vim.startswith(l, cc) then
-          break -- `commit -vv`: the unstaged section starts with a comment header
+        -- `commit -vv`: the unstaged section starts with comment lines. A comment is the comment string followed by
+        -- a blank or nothing: with core.commentChar=@ the hunk header "@@ -1 +1 @@" is none.
+        if vim.startswith(l, cc) and l:sub(#cc + 1, #cc + 1):match("^[ \t]?$") then
+          break
         end
         body[#body + 1] = l
       end
@@ -604,17 +719,19 @@ function M.parse_commit_buffer(lines, opts)
 end
 
 ---@class slop.git.FileDiff
----@field path string               b/ path (new name for renames)
+---@field path string               b/ path (new name for renames), unquoted where git C-quoted the header
 ---@field old_path? string          a/ path when it differs (rename/copy)
 ---@field text string               the section, newline-terminated
 ---@field added integer
 ---@field removed integer
 ---@field binary boolean
 
---- Split a unified diff into per-file sections (pure). Text before the first "diff --git" is dropped.
+--- Split a unified diff into per-file sections (pure). Text before the first "diff --git" is dropped. Headers are
+--- read by core.secrets.diff_paths(), as redact_diff() reads them (`"a/we\"ird.txt"` is the path `we"ird.txt`).
 ---@param diff string
 ---@return slop.git.FileDiff[]
 function M.split_diff(diff)
+  local paths = require("slop.core.secrets").diff_paths
   local files, cur, buf, in_hunk = {}, nil, nil, false
   local function close()
     if cur then
@@ -625,7 +742,7 @@ function M.split_diff(diff)
   for _, l in ipairs(vim.split(diff or "", "\n", { plain = true })) do
     if vim.startswith(l, "diff --git ") then
       close()
-      local a, b = l:match("^diff %-%-git a/(.-) b/(.+)$")
+      local a, b = paths(l)
       cur = { path = b or l:sub(12), old_path = (a and a ~= b) and a or nil, added = 0, removed = 0, binary = false }
       buf, in_hunk = { l }, false
     elseif cur then

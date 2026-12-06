@@ -43,35 +43,57 @@ vim.api.nvim_create_autocmd("User", {
 vim.defer_fn(function() vim.cmd("cquit") end, 8000)
 ]]
 
+--- A repository with one commit and an unstaged change of a.txt.
+local function repo()
+  local dir = h.tmpdir("e2e")
+  sh(dir, { "init", "-q", "-b", "main" })
+  sh(dir, { "config", "user.email", "me@example.com" })
+  sh(dir, { "config", "user.name", "Me" })
+  h.write(dir .. "/a.txt", "one\n")
+  sh(dir, { "add", "a.txt" })
+  sh(dir, { "commit", "-q", "-m", "feat(core): first" })
+  h.write(dir .. "/a.txt", "one\nonly via commit -a\n") -- NOT staged: only GIT_INDEX_FILE shows it
+  return dir
+end
+
+--- Run `git <args>` in `dir` with the headless editor of INIT; returns the prompt it sent.
+local function git_with_editor(dir, args)
+  local out = h.tmpdir("out")
+  local init = out .. "/init.lua"
+  h.write(init, INIT:format(h.root, out, "```text\nfeat: e2e message\n\nBody line.\n```"))
+  local editor = ("%s --headless --clean -u %s"):format(vim.v.progpath, init)
+  local cmd = { "git" }
+  vim.list_extend(cmd, args)
+  local res = vim.system(cmd, { cwd = dir, env = { GIT_EDITOR = editor }, text = true, timeout = 20000 }):wait(25000)
+  assert.equal(0, res.code, (res.stderr or "") .. (res.stdout or ""))
+  return assert(h.read(out .. "/prompt.txt"))
+end
+
 describe("commit e2e", function()
   it("git commit -a -> ghost text -> <C-y> -> committed message", function()
-    local dir = h.tmpdir("e2e")
-    sh(dir, { "init", "-q", "-b", "main" })
-    sh(dir, { "config", "user.email", "me@example.com" })
-    sh(dir, { "config", "user.name", "Me" })
-    h.write(dir .. "/a.txt", "one\n")
-    sh(dir, { "add", "a.txt" })
-    sh(dir, { "commit", "-q", "-m", "feat(core): first" })
-    h.write(dir .. "/a.txt", "one\nonly via commit -a\n") -- NOT staged: only GIT_INDEX_FILE shows it
-
-    local out = h.tmpdir("out")
-    local init = out .. "/init.lua"
-    h.write(init, INIT:format(h.root, out, "```text\nfeat: e2e message\n\nBody line.\n```"))
-    local editor = ("%s --headless --clean -u %s"):format(vim.v.progpath, init)
-    local res = vim
-      .system({ "git", "commit", "-a" }, {
-        cwd = dir,
-        env = { GIT_EDITOR = editor },
-        text = true,
-        timeout = 20000,
-      })
-      :wait(25000)
-    assert.equal(0, res.code, (res.stderr or "") .. (res.stdout or ""))
+    local dir = repo()
+    local prompt = git_with_editor(dir, { "commit", "-a" })
     assert.equal("feat: e2e message\n\nBody line.", vim.trim(sh(dir, { "log", "-1", "--format=%B" })))
-    local prompt = assert(h.read(out .. "/prompt.txt"))
     assert.matches("%+only via commit %-a", prompt)
     assert.matches("Branch name: main", prompt)
     assert.matches("%- feat%(core%): first", prompt)
     assert.matches("Conventional Commits", prompt)
+  end)
+
+  it("git commit -s: the sign-off git wrote does not count as a message, and it stays", function()
+    local dir = repo()
+    git_with_editor(dir, { "commit", "-a", "-s" })
+    assert.equal(
+      "feat: e2e message\n\nBody line.\n\nSigned-off-by: Me <me@example.com>",
+      vim.trim(sh(dir, { "log", "-1", "--format=%B" }))
+    )
+  end)
+
+  it("a comment-only commit.template: the message goes on the empty line git leaves after it", function()
+    local dir = repo()
+    h.write(dir .. "/.git/template.txt", "# <type>(<scope>): <subject>\n#\n# Explain why\n")
+    sh(dir, { "config", "commit.template", dir .. "/.git/template.txt" })
+    git_with_editor(dir, { "commit", "-a" })
+    assert.equal("feat: e2e message\n\nBody line.", vim.trim(sh(dir, { "log", "-1", "--format=%B" })))
   end)
 end)
