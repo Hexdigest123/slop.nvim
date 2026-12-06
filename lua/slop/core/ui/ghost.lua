@@ -3,11 +3,15 @@
 ---
 --- Rendering: one extmark per buffer in namespace "slop.ghost": the first line is `inline` virt_text at
 --- (row, col), lines 2.. are virt_lines below; hl_mode = "combine"; tabs are expanded for display. An optional
---- counter ("(i/n)") / loading marker is appended to the last displayed line in SlopGhostCounter.
+--- counter ("(i/n)") / loading marker is appended to the last displayed line in SlopGhostCounter. With
+--- `above = true` every line is a virtual line above `row` and nothing is inline (an anchor line that has text
+--- stays as it is); accepting inserts at (row, col) all the same.
 ---
 --- Accepting inserts with nvim_buf_set_text after an undo break (one undo step) and moves the cursor to the end of
 --- the inserted text when the buffer is shown in the current window. Partial accepts keep the remainder visible at
---- the new position. The accept-word pattern is ported from zbirenbaum/copilot.lua (MIT, (c) Zach Birenbaum).
+--- the new position. Under textlock (called from an <expr> mapping) the accept is done right after the mapping.
+--- A suggestion that cannot be inserted stays. The accept-word pattern is ported from zbirenbaum/copilot.lua (MIT,
+--- (c) Zach Birenbaum).
 ---@class slop.ui.ghost
 local M = {}
 
@@ -21,6 +25,7 @@ local api = vim.api
 ---@field counter? {[1]: integer, [2]: integer}|string  "(i/n)" shown when n > 1; a string is shown verbatim
 ---@field loading? boolean                 append " …"
 ---@field priority? integer
+---@field above? boolean                   draw every line above `row` (virt_lines_above), nothing inline
 
 ---@class slop.ghost.State
 ---@field buf integer
@@ -111,6 +116,45 @@ local function empty(lines)
   return #lines == 0 or (#lines == 1 and lines[1] == "")
 end
 
+--- Virtual lines above the first buffer line are filler lines above a window's top line: a window that shows
+--- line 1 at its top draws them only when its 'topfill' (winsaveview()) says so.
+---@param buf integer
+---@param n integer  virtual lines
+local function fill_above(buf, n)
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    pcall(api.nvim_win_call, win, function()
+      local view = vim.fn.winsaveview()
+      if view.topline == 1 and view.topfill < n then
+        vim.fn.winrestview({ topfill = n })
+      end
+    end)
+  end
+end
+
+local fill_watch = false
+
+--- Scrolling (`gg` back to the top) resets 'topfill', and a window may show the buffer later: fill again.
+local function watch_fill()
+  if fill_watch then
+    return
+  end
+  fill_watch = true
+  api.nvim_create_autocmd({ "WinScrolled", "BufWinEnter" }, {
+    group = require("slop.core.util").augroup("ghost", true),
+    desc = "slop: keep ghost text above the first line drawn",
+    callback = function()
+      for buf, st in pairs(states) do
+        if st.opts.above and api.nvim_buf_is_valid(buf) then
+          local pos = api.nvim_buf_get_extmark_by_id(buf, ns(), st.mark, {})
+          if pos[1] == 0 then
+            fill_above(buf, #st.lines)
+          end
+        end
+      end
+    end,
+  })
+end
+
 local function render(buf, row, col, lines, opts, mark)
   ensure_hl()
   local hl = opts.hl or "SlopGhost"
@@ -126,6 +170,23 @@ local function render(buf, row, col, lines, opts, mark)
     undo_restore = false,
     invalidate = false,
   }
+  if opts.above then
+    local vl = {}
+    for i, l in ipairs(lines) do
+      local chunks = { { display(l, buf), hl } }
+      if i == #lines and extra ~= "" then
+        chunks[#chunks + 1] = { extra, "SlopGhostCounter" }
+      end
+      vl[i] = chunks
+    end
+    o.virt_lines, o.virt_lines_above = vl, true
+    local id = api.nvim_buf_set_extmark(buf, ns(), row, col, o)
+    if row == 0 then
+      fill_above(buf, #lines)
+      watch_fill()
+    end
+    return id
+  end
   -- the first line continues the buffer line at `col`: its tabs stop where they will once inserted there
   local _, start = display(line:sub(1, col), buf)
   local first = display(lines[1] or "", buf, start)
@@ -318,11 +379,33 @@ local function insert(buf, row, col, part)
   return erow, ecol
 end
 
+local DEFERRED = "<Plug>(slop-ghost-accept)"
+local deferred ---@type fun()?  an accept that met textlock: run by DEFERRED
+local deferred_map = false
+
+--- Run `again` right after the mapping that is being evaluated, in front of the keys typed since.
+---@param again fun()
+local function defer(again)
+  if not deferred_map then
+    deferred_map = true
+    vim.keymap.set({ "n", "i", "x", "s" }, DEFERRED, function()
+      local fn = deferred
+      deferred = nil
+      if fn then
+        fn()
+      end
+    end, { desc = "slop: accept the suggestion (after an <expr> mapping)" })
+  end
+  deferred = again
+  api.nvim_feedkeys(vim.keycode(DEFERRED), "mi", false)
+end
+
 ---@param buf integer
 ---@param len integer
 ---@param kind string
+---@param again? fun()                     the same accept, for when the text cannot be changed right now (textlock)
 ---@return boolean
-local function accept_len(buf, len, kind)
+local function accept_len(buf, len, kind, again)
   local st = M.get(buf)
   if not st then
     return false
@@ -335,20 +418,29 @@ local function accept_len(buf, len, kind)
   local part, rest = text:sub(1, len), text:sub(len + 1)
   local opts = st.opts
   local raw = states[buf]
-  -- remove the mark first so it does not get in the way of the insertion
-  states[buf] = nil
-  pcall(api.nvim_buf_del_extmark, buf, ns(), raw.mark)
-  if api.nvim_get_mode().mode:match("^[iR]") and vim.fn.pumvisible() == 1 then
-    pcall(vim.fn.complete, vim.fn.col("."), {})
-  end
+  -- the native popup menu is closed with an empty completion
+  local menu = api.nvim_get_mode().mode:match("^[iR]") ~= nil
+    and vim.fn.pumvisible() == 1
+    and pcall(vim.fn.complete, vim.fn.col("."), {})
+  -- (the mark moves behind the inserted text: it is replaced below)
   local ok, erow, ecol = pcall(insert, buf, st.row, st.col, part)
+  if menu then
+    -- That empty completion is still active (mode "ic"), from in front of the accepted text: its <C-e>, <C-n> and
+    -- <C-p> would go back to "the typed text" and delete what was accepted. i_CTRL-X_CTRL-Z ends it and keeps
+    -- the text, before the next typed key.
+    api.nvim_feedkeys(vim.keycode("<C-x><C-z>"), "ni", false)
+  end
   if not ok then
-    require("slop.core.log").error("ghost: accept failed: %s", erow)
-    if opts.on_clear then
-      pcall(opts.on_clear, "clear")
+    -- nothing was inserted: the suggestion stays
+    if again and tostring(erow):find("E565", 1, true) then
+      defer(again) -- textlock (the caller is an <expr> mapping)
+    else
+      require("slop.core.log").error("ghost: accept failed: %s", erow)
     end
     return true
   end
+  states[buf] = nil
+  pcall(api.nvim_buf_del_extmark, buf, ns(), raw.mark)
   if rest ~= "" then
     local id = render(buf, erow, ecol, vim.split(rest, "\n", { plain = true }), opts, nil)
     states[buf] = { mark = id, lines = vim.split(rest, "\n", { plain = true }), opts = opts }
@@ -370,7 +462,10 @@ end
 function M.accept(buf)
   buf = resolve(buf)
   local st = M.get(buf)
-  return st ~= nil and accept_len(buf, #st.text, "all")
+  return st ~= nil and accept_len(buf, #st.text, "all", function()
+    local now = M.get(buf)
+    return now ~= nil and accept_len(buf, #now.text, "all")
+  end)
 end
 
 ---@param buf? integer
@@ -378,25 +473,32 @@ end
 function M.accept_word(buf)
   buf = resolve(buf)
   local st = M.get(buf)
-  return st ~= nil and accept_len(buf, M.split_len(st.text, "word"), "word")
+  return st ~= nil and accept_len(buf, M.split_len(st.text, "word"), "word", function()
+    local now = M.get(buf)
+    return now ~= nil and accept_len(buf, M.split_len(now.text, "word"), "word")
+  end)
 end
 
 --- Accept the current line (or, when the suggestion starts with a line break, the next line).
 ---@param buf? integer
 ---@return boolean
 function M.accept_line(buf)
-  buf = resolve(buf)
-  local st = M.get(buf)
-  return st ~= nil and accept_len(buf, M.split_len(st.text, "lines", 1), "line")
+  return M.accept_n_lines(1, buf, "line")
 end
 
 ---@param n? integer                       default vim.v.count1 (never prompts)
 ---@param buf? integer
+---@param kind? "line"|"lines"             reported to on_accept (default "lines")
 ---@return boolean
-function M.accept_n_lines(n, buf)
+function M.accept_n_lines(n, buf, kind)
   buf = resolve(buf)
+  n = n or vim.v.count1
+  kind = kind or "lines"
   local st = M.get(buf)
-  return st ~= nil and accept_len(buf, M.split_len(st.text, "lines", n or vim.v.count1), "lines")
+  return st ~= nil and accept_len(buf, M.split_len(st.text, "lines", n), kind, function()
+    local now = M.get(buf)
+    return now ~= nil and accept_len(buf, M.split_len(now.text, "lines", n), kind)
+  end)
 end
 
 --- Accept the first `n` bytes of the suggestion.
@@ -405,7 +507,9 @@ end
 ---@return boolean
 function M.accept_text(buf, n)
   buf = resolve(buf)
-  return accept_len(buf, n, "chars")
+  return accept_len(buf, n, "chars", function()
+    return accept_len(buf, n, "chars")
+  end)
 end
 
 return M

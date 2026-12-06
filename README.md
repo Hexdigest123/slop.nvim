@@ -75,7 +75,7 @@ return {
 
 ### nvim-cmp users
 
-nvim-cmp owns `<C-y>`, `<C-n>`, `<C-p>` and `<C-e>` while its menu is active. To let slop's ghost text go first, wrap your cmp mappings:
+nvim-cmp maps its keys over slop's: a key both map (`<C-y>`, `<C-n>`, `<C-p>`, `<C-e>`) runs cmp's mapping first and reaches slop only when cmp passes it on (with cmp's preset: `<C-y>` and `<C-e>` while the menu is closed, `<C-n>` and `<C-p>` never). To let slop's ghost text go first, wrap your cmp mappings:
 
 ```lua
 local slop = require("slop").complete

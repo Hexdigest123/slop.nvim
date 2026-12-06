@@ -19,7 +19,8 @@ local api = vim.api
 ---@field after string
 ---@field items string[]
 ---@field index integer
----@field text string                      streamed (partially processed) text of the first candidate
+---@field raw string                       streamed text of the first candidate, cut where generation may stop
+---@field text string                      the same as it is shown: processed like a finished candidate
 ---@field loading boolean
 ---@field fetching boolean
 ---@field exhausted boolean
@@ -78,9 +79,10 @@ local function get_cache()
   return cache
 end
 
+-- Insert mode only. Not Replace mode: an accept inserts, where typing overwrites, and the characters <BS>
+-- brings back there would land in the accepted text.
 local function in_insert()
-  local m = api.nvim_get_mode().mode
-  return m:sub(1, 1) == "i" or m:sub(1, 1) == "R"
+  return api.nvim_get_mode().mode:sub(1, 1) == "i"
 end
 
 local function cursor()
@@ -140,6 +142,34 @@ local function menu_visible()
     return ok and v == true
   end
   return false
+end
+
+local cmp_watch ---@type {cmp: table, fn: fun()}?  subscription to nvim-cmp's menu events
+
+--- show_with_cmp_menu = false: the suggestion is hidden while nvim-cmp's menu is open and has to come back when it
+--- closes; no autocmd tells (the native popup menu has CompleteChanged / CompleteDone, see attach()).
+local function watch_cmp()
+  local cmp = package.loaded["cmp"]
+  if cmp_watch or type(cmp) ~= "table" or type(cmp.event) ~= "table" or type(cmp.event.on) ~= "function" then
+    return
+  end
+  local function fn()
+    vim.schedule(function()
+      M.render(api.nvim_get_current_buf())
+    end)
+  end
+  if pcall(cmp.event.on, cmp.event, "menu_opened", fn) and pcall(cmp.event.on, cmp.event, "menu_closed", fn) then
+    cmp_watch = { cmp = cmp, fn = fn }
+  end
+end
+
+local function unwatch_cmp()
+  local w = cmp_watch
+  cmp_watch = nil
+  if w and type(w.cmp.event.off) == "function" then
+    pcall(w.cmp.event.off, w.cmp.event, "menu_opened", w.fn)
+    pcall(w.cmp.event.off, w.cmp.event, "menu_closed", w.fn)
+  end
 end
 
 local function close_menu()
@@ -329,10 +359,11 @@ local function report_error(err)
   local msg = ("%s: %s"):format(c.provider, err.message or tostring(err))
   if err.kind == "config" then
     throttled_notify("config:" .. msg, msg, vim.log.levels.WARN)
-  elseif err.kind == "http" or err.kind == "curl" or err.kind == "spawn" then
+  elseif err.kind == "http" or err.kind == "curl" or err.kind == "spawn" or err.kind == "decode" then
+    -- (decode: the answer is no completion at all, e.g. a login page with HTTP 200: a wrong url, said once)
     throttled_notify(err.kind .. ":" .. tostring(err.code), msg, vim.log.levels.WARN)
   else
-    log().debug("%s", msg) -- timeouts, decode errors: not worth a notification while typing
+    log().debug("%s", msg) -- timeouts: not worth a notification while typing
   end
 end
 
@@ -374,8 +405,11 @@ function M.request(buf, req, first, on_more)
       if not current(buf, req) or req.stopped then
         return
       end
-      local display, done = pp().partial(text, req.pctx)
-      req.text = display
+      local raw, done = pp().partial(text, req.pctx)
+      req.raw = raw
+      -- shown as it would be if the reply ended here: accepting early must not insert what the finished
+      -- suggestion drops (the rest of the line again, a chat model's repeat of the typed word, ...)
+      req.text = pp().preview(raw, req.pctx)
       if done then
         req.stopped = true
         handle:cancel()
@@ -387,7 +421,7 @@ function M.request(buf, req, first, on_more)
         return
       end
       if req.stopped then
-        items, err = { req.text }, nil
+        items, err = { req.raw }, nil
       end
       if err and err.kind == "cancelled" then
         return
@@ -395,7 +429,7 @@ function M.request(buf, req, first, on_more)
       local ms = (vim.uv.hrtime() - t0) / 1e6
       if first then
         req.loading = false
-        req.text = "" -- the processed candidates supersede the raw streamed preview (rejected ones must vanish)
+        req.raw, req.text = "", "" -- the processed candidates supersede the streamed preview
       else
         req.fetching = false
       end
@@ -530,6 +564,7 @@ function M.trigger(buf, opts)
     after = after,
     items = {},
     index = 1,
+    raw = "",
     text = "",
     loading = true,
     fetching = false,
@@ -553,18 +588,18 @@ function M.trigger(buf, opts)
   }
   st.req = req
   st.suppress_tick = nil
-  if c.cache then
-    local hit = get_cache():get(req.keys.prefix, req.keys.suffix)
-    if hit then
-      req.items = hit
-      req.loading = false
-      if req.on_items then
-        local cb = req.on_items
-        req.on_items = nil
-        cb(vim.deepcopy(hit))
-      end
-      M.render(buf)
-      return true
+  local hit = c.cache and get_cache():get(req.keys.prefix, req.keys.suffix) or nil
+  if hit then
+    req.items = hit
+    req.loading = false
+    if req.on_items then
+      local cb = req.on_items
+      req.on_items = nil
+      cb(vim.deepcopy(hit))
+    end
+    M.render(buf)
+    if req.no_render then
+      return true -- (the nvim-cmp source asks for no alternatives)
     end
   end
   local cctx = c.context
@@ -577,11 +612,16 @@ function M.trigger(buf, opts)
     budget = cctx.budget,
   })
   if ctx.blocked then
+    if hit then
+      return true
+    end
     st.req = nil
     return nothing()
   end
-  req.ctx = ctx
-  M.request(buf, req, true)
+  req.ctx = ctx -- (also after a cache hit: the next key fetches alternatives with it)
+  if not hit then
+    M.request(buf, req, true)
+  end
   return true
 end
 
@@ -630,12 +670,6 @@ function M.render(buf)
     end
     return
   end
-  if not c.show_with_cmp_menu and menu_visible() then
-    if M.visible(buf) then
-      ghost().clear(buf)
-    end
-    return
-  end
   local typed = M.typed(buf, req)
   if typed == nil then
     M.reset(buf)
@@ -669,7 +703,13 @@ function M.render(buf)
     M.schedule(buf)
     return
   end
-  if not text or text == "" then
+  local hidden = false
+  if not c.show_with_cmp_menu then
+    -- only the drawing waits for the menu to close (attach(), watch_cmp()): the request follows the typing
+    watch_cmp()
+    hidden = menu_visible()
+  end
+  if not text or text == "" or hidden then
     if M.visible(buf) then
       ghost().clear(buf)
     end
@@ -896,6 +936,7 @@ function M.teardown()
   M.cfg = nil
   cache = nil
   notified = {}
+  unwatch_cmp()
 end
 
 -- Autocmds ---------------------------------------------------------------------------------------
@@ -903,7 +944,8 @@ end
 --- Create the engine autocmds in augroup "slop.complete".
 function M.attach()
   local group = util().augroup("complete")
-  api.nvim_create_autocmd("InsertEnter", {
+  -- (InsertChange: <Insert> switched from Replace mode, where nothing is suggested, to Insert mode)
+  api.nvim_create_autocmd({ "InsertEnter", "InsertChange" }, {
     group = group,
     desc = "slop: complete schedule",
     callback = function(ev)
@@ -928,13 +970,26 @@ function M.attach()
       M.reset(ev.buf)
     end,
   })
-  -- i_CTRL-C leaves Insert mode without InsertLeave: the ghost would stay in Normal mode, the request running
+  -- i_CTRL-C leaves Insert mode without InsertLeave: the ghost would stay in Normal mode, the request running.
+  -- (<Insert> switches to Replace mode: no suggestions there either, see in_insert())
   api.nvim_create_autocmd("ModeChanged", {
     group = group,
-    pattern = "[iR]*:[^iR]*",
+    pattern = "i*:[^i]*",
     desc = "slop: complete clear (Insert mode left)",
     callback = function(ev)
       M.reset(ev.buf)
+    end,
+  })
+  -- show_with_cmp_menu = false: the native popup menu opened over the suggestion, or closed
+  api.nvim_create_autocmd({ "CompleteChanged", "CompleteDone" }, {
+    group = group,
+    desc = "slop: complete hide / show with the popup menu",
+    callback = function(ev)
+      if cfg().show_with_cmp_menu == false then
+        vim.schedule(function()
+          M.render(ev.buf)
+        end)
+      end
     end,
   })
   api.nvim_create_autocmd({ "BufUnload", "BufWipeout" }, {
@@ -957,6 +1012,12 @@ function M.attach()
         if c.frontend ~= "virtualtext" then
           require("slop.modules.complete.cmp").ensure() -- (the source is only registered for a cmp frontend)
         end
+        -- changed keys are mapped right away too (the registry applies keymaps only when a module loads)
+        local skip = {}
+        for name in pairs((require("slop.manifest").complete or {}).keys or {}) do
+          skip[name] = true -- (plugin/slop.lua maps these)
+        end
+        require("slop.core.keymaps").refresh("complete", require("slop.modules.complete"), c, { skip_lhs = skip })
       end
     end,
   })

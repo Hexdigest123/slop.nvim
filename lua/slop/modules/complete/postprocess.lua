@@ -162,16 +162,20 @@ function M.trim_block(text, pctx)
   return text, false
 end
 
---- Remove trailing completion lines that only close brackets and duplicate the next document lines.
+--- Remove trailing completion lines that only close brackets and duplicate the next document lines: the same
+--- closer at the same indentation. A closer indented differently closes another block: the `end` of the `if` a
+--- suggestion opens is no duplicate of the enclosing function's `end` on the next line.
 ---@param text string
 ---@param next_lines string[]
+---@param tabstop? integer                  width of a tab when comparing indentation (default 8)
 ---@return string
-function M.snip_closers(text, next_lines)
+function M.snip_closers(text, next_lines, tabstop)
+  local ts = tabstop or 8
   local lines = vim.split(text, "\n", { plain = true })
   local doc = {}
   for _, l in ipairs(next_lines or {}) do
     if l:match("%S") then
-      doc[#doc + 1] = vim.trim(l)
+      doc[#doc + 1] = l
     end
     if #doc >= 8 then
       break
@@ -195,14 +199,15 @@ function M.snip_closers(text, next_lines)
   local closers = {}
   for i = first_closer, #lines do
     if lines[i]:match("%S") then
-      closers[#closers + 1] = vim.trim(lines[i])
+      closers[#closers + 1] = lines[i]
     end
   end
   -- does the document continue with the same closers?
   local matched = 0
-  for i, c in ipairs(closers) do
-    local d = doc[i]
-    if d and (d == c or vim.startswith(d, c) or vim.startswith(c, d)) then
+  for i, line in ipairs(closers) do
+    local c, d = vim.trim(line), doc[i] and vim.trim(doc[i])
+    local same = d and (d == c or vim.startswith(d, c) or vim.startswith(c, d))
+    if same and indent_width(line, ts) == indent_width(doc[i], ts) then
       matched = i
     else
       break
@@ -215,15 +220,85 @@ function M.snip_closers(text, next_lines)
   return text
 end
 
---- Mid-line: if the completion ends with the existing rest of the line, drop that ending (no duplicates on accept).
+local OPENS = { ["("] = true, ["["] = true, ["{"] = true, ["<"] = true }
+local OPENER_OF = { [")"] = "(", ["]"] = "[", ["}"] = "{", [">"] = "<" }
+
+--- Bracket closers in `s` without an opener before them, and the quote `s` ends inside of (if any). Brackets inside
+--- strings do not count. `quotes`: the characters that delimit strings; `angle`: `<` `>` are brackets too (but not
+--- in ` < `, `<=`, `->`, `=>`, ` > `).
+---@param s string
+---@param quotes table<string, boolean>
+---@param angle boolean
+---@return integer unmatched, string? quote
+local function scan(s, quotes, angle)
+  local depth = { ["("] = 0, ["["] = 0, ["{"] = 0, ["<"] = 0 }
+  local unmatched, quote = 0, nil
+  local i, n = 1, #s
+  while i <= n do
+    local c = s:sub(i, i)
+    if c == "\\" then
+      i = i + 1 -- an escaped character
+    elseif c == "\n" then
+      quote = nil -- a string ends with its line (an apostrophe in a comment must not hide the lines below)
+    elseif quote then
+      if c == quote then
+        quote = nil
+      end
+    elseif quotes[c] then
+      quote = c
+    elseif OPENS[c] then
+      if c ~= "<" or (angle and not s:sub(i + 1, i + 1):match("[%s=]")) then
+        depth[c] = depth[c] + 1
+      end
+    elseif OPENER_OF[c] and (c ~= ">" or (angle and not s:sub(i - 1, i - 1):match("[%s=-]"))) then
+      local o = OPENER_OF[c]
+      if depth[o] > 0 then
+        depth[o] = depth[o] - 1
+      else
+        unmatched = unmatched + 1
+      end
+    end
+    i = i + 1
+  end
+  return unmatched, quote
+end
+
+--- Does `rest` at the end of `text` repeat the rest of the line the document already has? Without closers in it
+--- (`then`, `;`): yes. With closers the suggestion's own one looks just the same (`print(|)` + `len(x)`): only when
+--- it leaves the line with a closer too many, or inside a string.
+---@param before string
 ---@param text string
 ---@param after string
+---@param rest string
+---@return boolean
+local function repeats_rest(before, text, after, rest)
+  if not rest:find("[%)%]}>\"'`]") then
+    return true
+  end
+  local angle = rest:find(">", 1, true) ~= nil
+  local quotes = { ['"'] = true, ["'"] = true, ["`"] = true }
+  local base, open = scan(before .. after, quotes, angle)
+  while open do
+    -- the line itself leaves this quote open (an apostrophe in a comment): it delimits no string here
+    quotes[open] = nil
+    base, open = scan(before .. after, quotes, angle)
+  end
+  local unmatched, quote = scan(before .. text .. after, quotes, angle)
+  return unmatched > base or quote ~= nil
+end
+
+--- Mid-line: if the completion ends with the existing rest of the line, drop that ending (no duplicates on accept).
+--- A closer that belongs to the completion itself stays (see repeats_rest()).
+---@param text string
+---@param after string
+---@param before? string                    the line up to the cursor (to match brackets and quotes)
 ---@return string
-function M.trim_rest_of_line(text, after)
+function M.trim_rest_of_line(text, after, before)
   local rest = vim.trim(after or "")
   if rest == "" then
     return text
   end
+  before = before or ""
   local function strip(s)
     s = s:sub(1, #s - #rest)
     if after:match("^%s") then
@@ -232,12 +307,12 @@ function M.trim_rest_of_line(text, after)
     return s
   end
   local stripped = text:gsub("%s+$", "")
-  if #stripped > #rest and stripped:sub(-#rest) == rest then
+  if #stripped >= #rest and stripped:sub(-#rest) == rest and repeats_rest(before, stripped, after, rest) then
     return strip(stripped)
   end
   -- the rest of the line at the end of the FIRST line of a multi-line completion
   local first, more = text:match("^([^\n]*)(\n.*)$")
-  if first and #first > #rest and first:sub(-#rest) == rest then
+  if first and #first >= #rest and first:sub(-#rest) == rest and repeats_rest(before, first, after, rest) then
     return strip(first) .. more
   end
   return text
@@ -268,10 +343,30 @@ end
 local function first_doc_line(next_lines)
   for _, l in ipairs(next_lines or {}) do
     if l:match("%S") then
-      return vim.trim(l)
+      return l
     end
   end
   return nil
+end
+
+--- Is the (one-line) candidate the next non-blank line of the document again? A closer only at the same
+--- indentation: the `end` of an inner block in front of the enclosing block's `end` is not a duplicate.
+---@param text string
+---@param pctx slop.complete.PPContext
+---@return boolean
+local function in_document(text, pctx)
+  local nxt = first_doc_line(pctx.next_lines)
+  local t = vim.trim(text)
+  if not nxt or t ~= vim.trim(nxt) then
+    return false
+  end
+  if not M.is_closer(t) then
+    return true
+  end
+  -- the buffer line the candidate ends up in: the cursor line, or its own after a line break
+  local line = (text:find("\n", 1, true) and "" or (pctx.before or "")) .. text:match("[^\n]*$")
+  local ts = pctx.tabstop or 8
+  return indent_width(line, ts) == indent_width(nxt, ts)
 end
 
 --- Processing applied while streaming: returns the text to display and whether generation can stop now.
@@ -301,6 +396,23 @@ function M.partial(text, pctx)
     end
   end
   return text, false
+end
+
+--- The streamed text as it is shown (and can be accepted) before the reply is complete: processed like a finished
+--- candidate, so that accepting early inserts nothing the finished suggestion would have dropped (a chat model's
+--- repeat of the typed word, the rest of the line, a closer or a line the document already has).
+---@param text string                      as cut by partial()
+---@param pctx slop.complete.PPContext
+---@return string
+function M.preview(text, pctx)
+  if pctx.chat then
+    local before = pctx.before or ""
+    local lead = before:match("^%s+$") and before or before:match("(%S+)$")
+    if lead and #text < #lead and vim.startswith(lead, text) then
+      return "" -- may still turn out to repeat what was typed: nothing to show yet
+    end
+  end
+  return M.process(text, pctx)
 end
 
 --- Full processing of a final candidate. Returns "" when the candidate should be dropped.
@@ -333,9 +445,9 @@ function M.process(text, pctx)
       text = table.concat(vim.list_slice(lines, 1, max), "\n")
     end
     text = (M.trim_block(text, pctx))
-    text = M.snip_closers(text, pctx.next_lines or {})
+    text = M.snip_closers(text, pctx.next_lines or {}, pctx.tabstop)
   end
-  text = M.trim_rest_of_line(text, pctx.after or "")
+  text = M.trim_rest_of_line(text, pctx.after or "", pctx.before or "")
   if (pctx.after or ""):match("%S") then
     text = text:gsub("\n%s*$", "") -- text follows on this line: keep trailing spaces
   else
@@ -344,9 +456,7 @@ function M.process(text, pctx)
   if not text:match("%S") then
     return ""
   end
-  -- already in the document
-  local nxt = first_doc_line(pctx.next_lines)
-  if nxt and vim.trim(text) == nxt then
+  if in_document(text, pctx) then
     return ""
   end
   if M.is_repetitive(text) then

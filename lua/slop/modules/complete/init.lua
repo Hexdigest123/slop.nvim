@@ -175,14 +175,11 @@ end
 -- the ghost text are often visible together; a slop key bound to one of them yields to the menu meanwhile.
 local MENU_KEYS = { "<C-n>", "<C-p>", "<C-y>", "<C-e>" }
 
----@param fn string                         action name (also the keymaps config key)
+---@param lhs? string                       the slop key that was pressed (nil: the action came through its <Plug>)
+---@param fn string                         action name
 ---@return boolean
-local function menu_owns(fn)
-  if vim.fn.pumvisible() ~= 1 then
-    return false
-  end
-  local lhs = vim.tbl_get(require("slop.config").get("complete"), "keymaps", fn)
-  if type(lhs) ~= "string" or lhs == "" then
+local function menu_owns(lhs, fn)
+  if not lhs or vim.fn.pumvisible() ~= 1 then
     return false
   end
   local key = vim.keycode(lhs)
@@ -195,9 +192,10 @@ local function menu_owns(fn)
   return false
 end
 
+--- rhs of a fall-through key: core.keymaps passes the key that was pressed.
 local function fallthrough(fn)
-  return function()
-    if menu_owns(fn) then
+  return function(lhs)
+    if menu_owns(lhs, fn) then
       return false
     end
     return engine()[fn]()
@@ -337,7 +335,7 @@ return {
     local e = engine()
     e.configure(cfg)
     e.attach()
-    require("slop.services.ai.context").track()
+    require("slop.services.ai.context").track("complete")
     if cfg.frontend ~= "virtualtext" then
       require("slop.modules.complete.cmp").ensure()
     end
@@ -346,6 +344,8 @@ return {
   teardown = function()
     engine().teardown()
     pcall(vim.api.nvim_del_augroup_by_name, "slop.complete")
+    -- (a disabled module stops tracking through SlopModuleDisabled; this is for a setup that failed)
+    require("slop.services.ai.context").untrack("complete")
     -- a disabled module must not keep answering nvim-cmp (it would still send buffer text to the provider)
     local cmp = package.loaded["slop.modules.complete.cmp"]
     if cmp then
@@ -379,12 +379,7 @@ return {
       mode = "i",
       fallthrough = true,
       desc = "accept n suggestion lines",
-      rhs = function()
-        if menu_owns("accept_n_lines") then
-          return false
-        end
-        return engine().accept_n_lines()
-      end,
+      rhs = fallthrough("accept_n_lines"),
     },
     accept_word = { mode = "i", fallthrough = true, desc = "accept suggestion word", rhs = fallthrough("accept_word") },
     next = { mode = "i", fallthrough = true, desc = "next suggestion", rhs = fallthrough("next") },

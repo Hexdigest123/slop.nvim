@@ -183,6 +183,95 @@ describe("core.ui.ghost", function()
     assert.equal(-1, vim.bo[buf].undolevels)
   end)
 
+  it("accepting with the popup menu open ends its completion: <C-e>, <C-n>, <C-p> keep the accepted text", function()
+    local saved = vim.o.completeopt
+    vim.o.completeopt = "menu,noselect"
+    for _, key in ipairs({ "<C-e>", "<C-n>", "<C-p>" }) do
+      api.nvim_buf_set_lines(buf, 0, -1, false, { "x = " })
+      local modes = {}
+      vim.keymap.set("i", "<F6>", function()
+        ghost.show(buf, 0, 4, "foo(bar)")
+        vim.fn.complete(vim.fn.col("."), { "alpha", "beta" }) -- the menu, nothing selected
+      end)
+      vim.keymap.set("i", "<F7>", function()
+        modes[#modes + 1] = api.nvim_get_mode().mode .. vim.fn.pumvisible()
+      end)
+      -- (the empty completion that closes the menu stayed active: the next menu key went back to "x = ")
+      h.feed("A<F6><F7><F2><F7>" .. key .. "<Esc>")
+      assert.are.same({ "x = foo(bar)" }, lines(), key)
+      assert.are.same({ "ic1", "i0" }, modes, key)
+    end
+    vim.o.completeopt = saved
+  end)
+
+  it("accept under textlock (an <expr> mapping) inserts right after it, before the keys typed since", function()
+    api.nvim_buf_set_lines(buf, 0, -1, false, { "x = " })
+    local ret, accepted
+    vim.keymap.set("i", "<F6>", function()
+      ghost.show(buf, 0, 4, "foo(bar)\nmore", {
+        on_accept = function(text, kind)
+          accepted = { text, kind }
+        end,
+      })
+    end)
+    vim.keymap.set("i", "<F7>", function()
+      ret = ghost.accept_line() -- E565 here: the text cannot be changed while the mapping is evaluated
+      return ""
+    end, { expr = true })
+    h.feed("A<F6><F7>;<Esc>")
+    assert.is_true(ret)
+    assert.are.same({ "x = foo(bar);" }, lines())
+    assert.are.same({ "foo(bar)", "line" }, accepted)
+    assert.equal("\nmore", ghost.get(buf).text)
+  end)
+
+  it("a suggestion that cannot be inserted stays", function()
+    api.nvim_buf_set_lines(buf, 0, -1, false, { "x = " })
+    ghost.show(buf, 0, 4, "1")
+    vim.bo[buf].modifiable = false
+    assert.is_true(ghost.accept(buf)) -- (the error is logged)
+    assert.are.same({ "x = " }, lines())
+    assert.equal("1", ghost.get(buf).text)
+    assert.equal(1, #marks())
+    vim.bo[buf].modifiable = true
+    assert.is_true(ghost.accept(buf))
+    assert.are.same({ "x = 1" }, lines())
+    assert.is_false(ghost.is_visible(buf))
+  end)
+
+  it("above = true draws every line above the row, nothing inline, and inserts at (row, col) all the same", function()
+    api.nvim_buf_set_lines(buf, 0, -1, false, { "old subject", "# comment" })
+    ghost.show(buf, 0, 0, { "feat: x", "", "\tbody" }, { above = true, counter = { 1, 2 }, id = "c" })
+    local m = marks()
+    assert.equal(1, #m)
+    assert.are.same({ 0, 0 }, { m[1][2], m[1][3] })
+    local d = m[1][4]
+    assert.is_true(d.virt_lines_above)
+    assert.is_nil(d.virt_text)
+    assert.equal(3, #d.virt_lines)
+    assert.equal("feat: x", d.virt_lines[1][1][1])
+    assert.equal(string.rep(" ", vim.bo[buf].tabstop) .. "body", d.virt_lines[3][1][1])
+    assert.equal(" (1/2)", d.virt_lines[3][2][1])
+    -- lines above the first buffer line are filler lines: a window with line 1 at its top needs 'topfill' for them
+    assert.equal(3, vim.fn.winsaveview().topfill)
+    assert.equal("feat: x\n\n\tbody", ghost.get(buf).text)
+    -- partial accept: the first line goes to (row, col), the rest stays above
+    assert.is_true(ghost.accept_line(buf))
+    assert.are.same({ "feat: xold subject", "# comment" }, lines())
+    assert.equal("\n\n\tbody", ghost.get(buf).text)
+    assert.is_true(marks()[1][4].virt_lines_above)
+    assert.is_true(ghost.accept(buf))
+    assert.are.same({ "feat: x", "", "\tbodyold subject", "# comment" }, lines())
+    assert.equal(0, #marks())
+    -- not at the first line: no 'topfill' is needed (nor set)
+    api.nvim_buf_set_lines(buf, 0, -1, false, { "one", "two" })
+    vim.fn.winrestview({ topline = 1, topfill = 0 })
+    ghost.show(buf, 1, 0, "above two", { above = true })
+    assert.is_true(marks()[1][4].virt_lines_above)
+    assert.equal(1, marks()[1][2])
+    assert.equal(0, vim.fn.winsaveview().topfill)
+  end)
+
   it("empty text clears; invalid buffers are ignored", function()
     api.nvim_buf_set_lines(buf, 0, -1, false, { "x" })
     ghost.show(buf, 0, 1, "y")

@@ -28,7 +28,9 @@ inline, further lines below it. It replaces minuet-ai.nvim.
   Each buffer has its own request, and a new keystroke cancels the old one.
   Leaving Insert mode (also with <C-c>) or the buffer cancels it too.
 - Responses are streamed: the ghost text grows as tokens arrive, and
-  generation stops early at the end of the block or after `max_lines`.
+  generation stops early at the end of the block or after `max_lines`. What
+  is shown meanwhile is post-processed like the finished suggestion, so it
+  can be accepted before the reply is complete.
 - Typing what the suggestion shows keeps it (no new request), and so does a
   partial accept. A prefix cache serves positions of the same file you
   return to, even after backspacing.
@@ -38,6 +40,7 @@ inline, further lines below it. It replaces minuet-ai.nvim.
   in cloaked lines, in buffers with `vim.b.completion = false` (set by cloak),
   in special buffer types, or in files that are too large. All context passes
   through core.secrets before it is sent.
+- Insert mode only: nothing is suggested in Replace mode (|R|, <Insert>).
 - <Tab> is never mapped.
 
 Quick start (default `fim` provider, key in $MISTRAL_API_KEY by default): >lua
@@ -49,7 +52,10 @@ Quick start (default `fim` provider, key in $MISTRAL_API_KEY by default): >lua
 2. KEYS                                                   *slop-complete-keys*
 
 Insert-mode keys. When no suggestion is visible, each key falls through to
-the mapping it replaced (for example nvim-cmp's) or to the native key.
+the mapping it replaced (yours, or a plugin's) or to the native key. For the
+<M-...> keys the native key is what Neovim does with an unmapped ALT chord:
+<Esc> followed by the key (|i_META|), so <M-w> leaves Insert mode and moves a
+word on.
 
   key       action                                   config name ~
   <C-y>     accept the whole suggestion              keymaps.accept
@@ -77,15 +83,20 @@ suggestion is not inserted twice, and a suggestion that no longer matches is
 not accepted (the key then does its own job).
 
 The Insert-mode keys above wrap a mapping that already exists on the same
-key: slop acts while a suggestion is visible, otherwise your mapping (or the
-native key) runs. `trigger` and `toggle` are not mapped at all when the key is
-already taken.
+key (also an |:map-<expr>| one): slop acts while a suggestion is visible,
+otherwise your mapping runs exactly as it did before (or the native key).
+The wrapped mapping stays behind the key when the module is disabled and
+enabled again. A mapping you define on one of these keys later replaces
+slop's. `trigger` and `toggle` are not mapped at all when the key is already
+taken.
 
 While the native popup menu is visible (|ins-completion-menu|: 0.12
 'autocomplete', |i_CTRL-N|, an omnifunc or LSP), the menu keeps its own keys:
 <C-n>, <C-p> and <C-e> go to the menu, and so does <C-y> when a menu item is
 selected (with nothing selected, <C-y> accepts the suggestion). This applies
-to the slop keys that are set to one of these four keys.
+to the slop keys that are set to one of these four keys (an action behind a
+`<Plug>` you mapped yourself always acts on the suggestion). Accepting a
+suggestion closes the menu.
 
 Every action is also a `<Plug>` mapping for your own keys:
 `<Plug>(slop-complete-accept)`, `-accept-word`, `-accept-line`,
@@ -100,10 +111,16 @@ the `keymaps` option instead: `keymaps = { accept = "<Tab>" }` falls through
 to a normal <Tab>. Set the matching `keymaps` entry to `false` when you map a
 `<Plug>` to that same key yourself.
 
-The ghost text also shows while the nvim-cmp menu is open
-(`show_with_cmp_menu`). nvim-cmp maps its keys per buffer, so those
-mappings win over the global ones above while cmp is active. To give slop
-priority inside your cmp mappings, use |slop-complete-cmp_map()|.
+The ghost text also shows while the nvim-cmp menu is open; with
+`show_with_cmp_menu = false` it is hidden while a completion menu (cmp's or
+the native one) is open and comes back when the menu closes.
+
+nvim-cmp maps its keys when Insert mode is entered, over the mappings it
+finds there. A key that cmp and slop both map therefore runs cmp's mapping
+first, and slop's only when cmp passes the key on (its `fallback()`): with
+`cmp.mapping.preset.insert()`, <C-y> and <C-e> reach slop while the cmp menu
+is closed, <C-n> and <C-p> never do. To give slop priority inside your cmp
+mappings, use |slop-complete-cmp_map()|.
 
 ==============================================================================
 3. CONFIGURATION                                        *slop-complete-config*
@@ -139,7 +156,8 @@ Defaults (`opts.complete`): >lua
       max_filesize = 512 * 1024,  -- bytes on disk
       max_lines = 5000,
     },
-    show_with_cmp_menu = true,
+    show_with_cmp_menu = true,    -- false: hidden while a completion menu
+                                  -- (nvim-cmp's or the native one) is open
     context = { scope = true, neighbors = true, recent_edits = true,
                 ring = true, diagnostics = true, budget = "auto" },
     keymaps = { accept = "<C-y>", accept_line = "<M-l>",
@@ -154,10 +172,12 @@ tokens. Use a smaller value, such as 4000, for local models.
 Per buffer: `vim.b.slop_complete = false` turns automatic suggestions off for
 that buffer. Manual requests (<M-\>) still work.
 
-Calling |slop.setup()| again applies new `complete` options right away. If
-they are invalid, the error is reported and the previous options stay in
-use. With `complete = false` (or `enabled = false`) nothing is sent anymore,
-not even on request.
+Calling |slop.setup()| again applies new `complete` options right away,
+changed `keymaps` included: the old keys are unmapped (a mapping they wrapped
+is back in place) and the new ones mapped. If the options are invalid, the
+error is reported and the previous options stay in use. With
+`complete = false` (or `enabled = false`) nothing is sent anymore, not even
+on request.
 
 ==============================================================================
 4. PROVIDERS (ai service)                            *slop-complete-providers*
@@ -182,7 +202,10 @@ reasoning models that inline their thinking) is dropped, never suggested.
                  e.g. MISTRAL_API_KEY. Literal keys are rejected (and never
                  printed by messages or |:checkhealth|). A function is called
                  once and its key kept for 5 minutes, so a password-manager
-                 call does not run on every keystroke.
+                 call does not run on every keystroke. White space around
+                 the key is dropped (the line end a command prints); a value
+                 with white space inside (several lines, a whole password
+                 entry) is refused and nothing of it is sent.
   format         dialect override: "mistral" | "openai" | "anthropic" |
                  "gemini" | "llamacpp" (default derived from `service`;
                  unknown services use "openai")
@@ -264,13 +287,22 @@ is the suffix. The budget is split 35% prefix, 15% suffix, 35% stable context
 and 15% volatile context. Unused shares go to the prefix, then to the suffix.
 Cuts land on line boundaries.
 
+In a git commit message buffer (COMMIT_EDITMSG, ...) only the message is
+context: nothing from the scissors line on (the diff `git commit -v` puts
+there) and none of git's comment lines is sent, and such a buffer is no
+source of snippets, recent edits or ring entries for other buffers.
+
 Single or multiple lines: in "auto" mode, completion is single-line when text
 follows the cursor, and multi-line otherwise. Generation stops when the block
 the cursor is in ends.
 
 Post-processing, ported from Copilot (MIT):
-- remove what already follows the cursor on the line, and closing brackets
-  that are already in the document;
+- remove what already follows the cursor on the line. A closing bracket or
+  quote that the suggestion needs itself stays: inside `print(|)` the
+  suggestion `len(x)` keeps its `)`, `a, b)` loses it;
+- remove trailing closing lines (`end`, `}`) that the document already has
+  next, at the same indentation. The `end` of a block the suggestion opens
+  is no duplicate of the enclosing function's `end`;
 - drop suggestions that duplicate the next line, and repetitive output;
 - normalise indentation to 'expandtab' / 'tabstop'.
 
@@ -304,12 +336,20 @@ c.items(buf?) -> string[]          candidates at the cursor
 c.set_provider(name)
 
 All actions return false when nothing is visible, so they compose with other
-mappings.
+mappings, also inside an |:map-<expr>| mapping: there the buffer cannot be
+changed, so an accept returns true and inserts right after the mapping (in
+front of the keys typed since): >lua
+  vim.keymap.set("i", "<Tab>", function()
+    local c = require("slop").complete
+    return c.is_visible() and c.accept() and "" or "<Tab>"
+  end, { expr = true })
+<
 
                                                      *slop-complete-cmp_map()*
 c.cmp_map(action, otherwise?) -> fun(fallback)
     Helper for nvim-cmp mappings: run slop's {action} when a suggestion is
-    visible, else `otherwise(fallback)` (or `fallback()`). >lua
+    visible, else `otherwise(fallback)` (or `fallback()`, which ends at the
+    native key when slop maps the same key). >lua
       mapping = {
         ["<C-y>"] = require("slop").complete.cmp_map("accept",
                       cmp.mapping.confirm({ select = true })),
@@ -365,6 +405,7 @@ core.http ~                                                    *slop-http*
     timeout?, stream? = "sse"|"ndjson"|"raw", on_chunk?, on_done,
     follow_redirects?, cookie_jar?, http_version?, proxy?, extra_args? })
     -> handle { cancel(), is_active() }
+  `timeout` is in ms for the whole request (default 30000); 0 means no limit.
   curl runs through |vim.system()|. The body goes over stdin, never argv.
   Metadata comes from `-w %{json}`. on_done(res, err) is called exactly once,
   on the main loop. err.kind is one of: timeout, cancelled, curl, http
@@ -377,6 +418,8 @@ core.ui.ghost ~                                               *slop-ghost*
     on_accept?, on_clear? }), ghost.get(buf) -> { row, col, text, id, ... },
   ghost.clear(buf), ghost.accept/accept_word/accept_line/accept_n_lines.
   Each accept is one undo step, and partial accepts keep the rest visible.
+  A suggestion that cannot be inserted stays; under textlock (an <expr>
+  mapping) the accept runs right after the mapping.
 
 core.ts ~                                                        *slop-ts*
   ts.scope(buf, {row, col}?) -> { kind, name, range, header }  (or nil)
@@ -396,10 +439,16 @@ services.ai.context ~                                    *slop-ai-context*
     meta }  (redacted)
   context.files(root?)  context.file(path, opts?)
   context.rules(root?, names, { from? })
+  context.track(owner?)  context.untrack(owner?)
   `files()` never blocks for long: git runs in the background, the first
   call for a root waits at most 500 ms (else it returns a time-boxed
   directory walk), later calls return the cached list while git refreshes
-  it. `file()` reads a loaded buffer only when its name is exactly the path.
+  it. In a very large repository the first call returns the part of the
+  list that was filtered by then; the rest follows. `file()` reads a loaded
+  buffer only when its name is exactly the path.
+  `track()` starts recording recent edits and ring snippets for `owner`
+  (default: the calling slop module); it goes on until every owner called
+  `untrack()` or was disabled, then what was recorded is dropped.
 
 ==============================================================================
 11. CREDITS                                            *slop-complete-credits*

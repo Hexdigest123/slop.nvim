@@ -111,12 +111,15 @@ function M.register()
   if type(cmp) ~= "table" or type(cmp.register_source) ~= "function" then
     return false
   end
+  -- set first: cmp.register_source() fires `User CmpRegisterSource` before it returns, and ensure()'s autocmd
+  -- (every User event) would come back here and register the source again, and again from in there
+  registered = true
   local ok, res = pcall(cmp.register_source, "slop", source.new())
   if not ok then
+    registered = false
     require("slop.core.log").scope("complete").debug("cmp.register_source failed: %s", res)
     return false
   end
-  registered = true
   source_id = type(res) == "number" and res or nil
   return true
 end

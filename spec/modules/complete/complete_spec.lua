@@ -25,6 +25,8 @@ describe("complete module", function()
       local r = table.remove(mine, 1) or { "" }
       if r.status then
         res.json(r.status, { message = "boom" })
+      elseif r.html then
+        res.send(200, "<html><body>Sign in</body></html>", { ["Content-Type"] = "text/html" })
       elseif body.stream then
         res.stream(200, sse_fim(r), { delay = r.delay or 2 })
       else
@@ -606,6 +608,275 @@ describe("complete module", function()
       assert.are.same({ { line = "x = ghost_text()", pum = 0 } }, probes)
       assert.are.same({ "accept" }, calls)
     end)
+
+    it("a suggestion accepted with the menu open is not taken back by the next <C-e>", function()
+      prepare()
+      vim.o.completeopt = "menu,noselect"
+      insert(function()
+        engine.sync(buf)
+        wait_ghost("ghost_text()")
+        vim.fn.complete(vim.fn.col("."), { "alpha", "beta" })
+        -- (the completion that closed the menu was still active: its <C-e> restored "x = ")
+        api.nvim_feedkeys(vim.keycode("<C-y><F10><C-e><F10>"), "mti", false)
+      end)
+      assert.are.same({ { line = "x = ghost_text()", pum = 0 }, { line = "x = ghost_text()", pum = 0 } }, probes)
+    end)
+
+    it("an action behind a <Plug> on another key is not the menu's, whatever key the config names", function()
+      prepare()
+      vim.o.completeopt = "menu,noselect"
+      vim.keymap.set("i", "<F9>", "<Plug>(slop-complete-dismiss)", { remap = true })
+      insert(function()
+        engine.sync(buf)
+        wait_ghost("ghost_text()")
+        vim.fn.complete(vim.fn.col("."), { "alpha", "beta" })
+        api.nvim_feedkeys(vim.keycode("<F9><F10>"), "mti", false) -- (keymaps.dismiss is still <C-e>, a menu key)
+      end)
+      assert.are.same({ "dismiss" }, calls)
+      assert.equal(1, probes[1].pum)
+    end)
+  end)
+
+  it("a suggestion served by the prefix cache still fetches alternatives on next", function()
+    responses = { { "one" }, { "two" } }
+    setup()
+    open({ "v = " })
+    insert(function()
+      engine.sync(buf)
+      wait_ghost("one", true)
+    end)
+    insert(function() -- Insert mode again at the same place: served by the cache
+      engine.sync(buf)
+      wait_ghost("one", true)
+      assert.equal(1, #srv.requests)
+      assert.is_true(engine.next())
+      wait_ghost("two")
+    end)
+    assert.equal(2, #srv.requests)
+  end)
+
+  it("the streamed preview is post-processed: accepted before the reply is complete it inserts no repeat", function()
+    -- a chat model that repeats the typed word; the finished suggestion is ".bar(1, 2)"
+    responses = { { "foo", ".bar(", "1, 2", ")", delay = 150 }, { "" }, { "" } }
+    setup({ ai = { providers = { mock = { kind = "chat" } } }, complete = { cache = false } })
+    open({ "local y = foo" })
+    insert(function()
+      engine.sync(buf)
+      wait_ghost(".bar(")
+      assert.equal("loading", engine.status(buf).state)
+      assert.is_true(engine.accept())
+      assert.are.same({ "local y = foo.bar(" }, lines())
+      wait_ghost("1, 2)", true) -- the rest of the same suggestion goes on
+      assert.is_true(engine.accept())
+    end)
+    assert.are.same({ "local y = foo.bar(1, 2)" }, lines())
+  end)
+
+  it("a streamed duplicate of the next line is never shown, not even while it streams", function()
+    responses = { { "\n", "return x", "", "", "", delay = 60 } }
+    setup({ complete = { cache = false, stop = {} } })
+    open({ "local x = 1", "return x" })
+    api.nvim_win_set_cursor(0, { 1, 0 })
+    local seen = {}
+    insert(function()
+      engine.sync(buf)
+      vim.wait(1500, function()
+        seen[#seen + 1] = text()
+        return #srv.requests == 1 and engine.status(buf).state == "idle"
+      end, 5)
+      vim.wait(30)
+      assert.is_false(engine.accept())
+    end)
+    assert.are.same({}, seen)
+    assert.are.same({ "local x = 1", "return x" }, lines())
+  end)
+
+  it("nothing is suggested in Replace mode; <Insert> from Insert mode takes the suggestion away", function()
+    responses = { { "xyz" } }
+    setup({ complete = { cache = false } })
+    open({ "a = " })
+    insert(function()
+      assert.equal("R", api.nvim_get_mode().mode)
+      engine.sync(buf)
+      vim.wait(80)
+      assert.is_false(engine.trigger(buf, { manual = true }))
+    end, "$R")
+    assert.equal(0, #srv.requests)
+    local seen
+    vim.keymap.set("i", "<F12>", function()
+      engine.sync(buf)
+      wait_ghost("xyz", true)
+    end)
+    vim.keymap.set("i", "<F11>", function()
+      seen = { mode = api.nvim_get_mode().mode, ghost = text() }
+    end)
+    h.feed("A<F12><Insert><F11><Esc>")
+    assert.are.same({ mode = "R" }, seen)
+  end)
+
+  it("a key nvim-cmp maps over slop's falls back through slop to the native key, once", function()
+    setup()
+    open({ "", "below" })
+    api.nvim_win_set_cursor(0, { 1, 0 })
+    -- cmp.utils.keymap.listen(): a global mapping over the one found, which is its fallback
+    local n = 0
+    local inner = vim.fn.maparg("<C-e>", "i", false, true).callback
+    vim.keymap.set("i", "<C-e>", function()
+      n = n + 1
+      inner()
+    end, { desc = "cmp.utils.keymap.set_map" })
+    h.feed("i<C-e><Esc>") -- (was: E5108 stack overflow)
+    assert.equal(1, n)
+    assert.are.same({ "b", "below" }, lines())
+    vim.keymap.del("i", "<C-e>")
+  end)
+
+  it("<M-w> with nothing to accept is the unmapped key again (<Esc>w), not a typed w", function()
+    setup()
+    open({ "one two" })
+    api.nvim_win_set_cursor(0, { 1, 0 })
+    h.feed("i<M-w>")
+    assert.equal("n", api.nvim_get_mode().mode)
+    assert.are.same({ "one two" }, lines())
+    assert.are.same({ 1, 4 }, api.nvim_win_get_cursor(0))
+  end)
+
+  it("the user's mapping on a slop key stays behind it when the module is disabled and enabled again", function()
+    vim.keymap.set("i", "<C-e>", "<End>")
+    setup()
+    local registry = require("slop.core.registry")
+    local function col_after()
+      open({ "abc def" })
+      api.nvim_win_set_cursor(0, { 1, 0 })
+      local col
+      vim.keymap.set("i", "<F11>", function()
+        col = vim.fn.col(".")
+      end)
+      h.feed("i<C-e><F11><Esc>")
+      return col
+    end
+    assert.equal(8, col_after())
+    registry.disable("complete")
+    assert.equal(8, col_after())
+    registry.enable("complete")
+    engine = require("slop.modules.complete.engine")
+    assert.equal(8, col_after())
+    registry.enable("complete") -- (already loaded, as `:Slop modules enable complete`: keymaps are applied again)
+    assert.equal(8, col_after())
+    vim.keymap.del("i", "<C-e>")
+  end)
+
+  it("setup() run again with other keymaps maps the new key and gives the old one back", function()
+    vim.keymap.set("i", "<C-y>", "USER")
+    responses = { { "first()" }, { "" } }
+    setup({ complete = { cache = false } })
+    local providers = { mock = { kind = "fim", service = "mistral", url = srv.url, model = "m", api_key = false } }
+    require("slop").setup({
+      ai = { providers = providers },
+      complete = {
+        provider = "mock",
+        debounce = 10,
+        cache = false,
+        keymaps = { accept = "<C-l>", dismiss = false },
+        context = { neighbors = false, recent_edits = false, ring = false, diagnostics = false },
+      },
+    })
+    assert.equal("slop: accept suggestion", vim.fn.maparg("<C-l>", "i", false, true).desc)
+    assert.equal("USER", vim.fn.maparg("<C-y>", "i"))
+    assert.equal("", vim.fn.maparg("<C-e>", "i"))
+    open({ "x = " })
+    vim.keymap.set("i", "<F11>", function()
+      engine.sync(buf)
+      wait_ghost("first()", true)
+    end)
+    h.feed("A<F11><C-l><Esc>")
+    assert.are.same({ "x = first()" }, lines())
+    vim.keymap.del("i", "<C-y>")
+  end)
+
+  it("show_with_cmp_menu = false: requests follow the typing; the ghost is back when the menu closes", function()
+    responses = { { "" }, { "second()" } }
+    local visible, handlers = true, {}
+    package.loaded["cmp"] = {
+      visible = function()
+        return visible
+      end,
+      close = function() end,
+      event = {
+        on = function(_, name, fn)
+          handlers[name] = fn
+        end,
+        off = function(_, name)
+          handlers[name] = nil
+        end,
+      },
+    }
+    setup({ complete = { show_with_cmp_menu = false, cache = false } })
+    open({ "local x = " })
+    insert(function()
+      engine.sync(buf)
+      wait_settled(1)
+      type_text("f") -- typed on with the menu open (was: no request for the new text)
+      vim.wait(2000, function()
+        return #srv.requests == 2 and engine.status(buf).state ~= "loading"
+      end, 5)
+      assert.equal(2, #srv.requests)
+      assert.is_nil(text(), "hidden while the menu is open")
+      assert.is_false(engine.accept())
+      visible = false
+      handlers.menu_closed()
+      vim.wait(500, function()
+        return text() ~= nil
+      end, 5)
+      assert.equal("second()", text())
+      visible = true
+      handlers.menu_opened()
+      vim.wait(500, function()
+        return text() == nil
+      end, 5)
+      assert.is_nil(text())
+    end)
+    engine.teardown()
+    assert.are.same({}, handlers)
+  end)
+
+  it("the nvim-cmp source is registered once when cmp is loaded after the module", function()
+    setup({ complete = { frontend = "both" } }) -- nvim-cmp is not loaded yet: the module waits for it
+    local n, unregistered = 0, {}
+    package.loaded["cmp"] = {
+      register_source = function()
+        n = n + 1
+        -- like the real one: the event fires before register_source() returns (was: registered 10 times, E218)
+        api.nvim_exec_autocmds("User", { pattern = "CmpRegisterSource", modeline = false })
+        return n
+      end,
+      unregister_source = function(id)
+        unregistered[#unregistered + 1] = id
+      end,
+    }
+    api.nvim_exec_autocmds("User", { pattern = "CmpReady", modeline = false })
+    assert.equal(1, n)
+    assert.is_true(require("slop.modules.complete.cmp").is_registered())
+    require("slop.core.registry").disable("complete")
+    assert.are.same({ 1 }, unregistered)
+  end)
+
+  it("an answer that is no completion at all (a web page, HTTP 200) is said, once", function()
+    responses = { { html = true }, { html = true } }
+    setup({ complete = { cache = false } })
+    local notes = {}
+    vim.notify = function(msg)
+      notes[#notes + 1] = msg
+    end
+    open({ "k = " })
+    insert(function()
+      engine.trigger(buf, { manual = true })
+      wait_settled(1)
+      engine.trigger(buf, { manual = true })
+      wait_settled(2)
+    end)
+    assert.equal(1, #notes, vim.inspect(notes))
+    assert.matches("complete: mock: ", notes[1]) -- (the ai service's words for it follow)
   end)
 
   it("disabling the module unregisters the nvim-cmp source", function()

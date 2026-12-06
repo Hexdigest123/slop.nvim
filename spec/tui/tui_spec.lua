@@ -252,4 +252,65 @@ describe("tui", function()
       assert.equal(1, count(s, "LOCALSTL"), "a statusline was drawn inside the context float:\n" .. s)
     end)
   end)
+  it("complete: <M-w> without a suggestion is the unmapped ALT key (<Esc>w), no letter is typed", function()
+    local dir = h.tmpdir("tui-alt")
+    h.write(dir .. "/a.txt", "one two three\n")
+    with_tui(dir, function(t)
+      -- complete is on, but never asks a provider (`condition`): only its Insert-mode keys matter here
+      t:lua([[
+        require("slop").setup({
+          complete = { condition = function() return false end },
+          commit = false, edit = false, doc = false, rest = false,
+        })
+        vim.cmd("edit a.txt")
+      ]])
+      t:keys("i")
+      assert(
+        wait(5000, function()
+          return t:lua([[return vim.fn.maparg("<M-w>", "i", false, true).callback ~= nil]])
+        end),
+        "the complete module did not map its keys on InsertEnter"
+      )
+      t:keys("<M-w>") -- fed back as a mapped (not typed) key, the chord inserted its bare letter
+      assert(
+        wait(3000, function()
+          return t:lua("return vim.api.nvim_get_mode().mode") == "n"
+        end),
+        "<M-w> did not leave Insert mode:\n" .. t:screen()
+      )
+      assert.are.same({ "one two three" }, t:lua("return vim.api.nvim_buf_get_lines(0, 0, -1, false)"))
+      assert.are.same({ 1, 4 }, t:lua("return vim.api.nvim_win_get_cursor(0)"))
+    end)
+  end)
+
+  it("ghost text with above = true is drawn above the first buffer line (needs 'topfill')", function()
+    local dir = h.tmpdir("tui-above")
+    h.write(dir .. "/a.txt", "old subject\n" .. ("more\n"):rep(60))
+    with_tui(dir, function(t)
+      t:lua(SETUP .. [[; vim.cmd("edit a.txt")
+        require("slop.core.ui.ghost").show(0, 0, 0, { "feat: new subject", "", "body" }, { above = true })]])
+      local ok, s = t:wait_screen(function(screen)
+        return screen:find("feat: new subject", 1, true) ~= nil
+      end)
+      assert(ok, "the virtual lines above line 1 are not drawn:\n" .. s)
+      local rows = {}
+      for i, l in ipairs(vim.split(s, "\n", { plain = true })) do
+        rows[vim.trim(l)] = rows[vim.trim(l)] or i
+      end
+      -- each on a row of its own, in front of the (unchanged) buffer line
+      assert(rows["feat: new subject"] and rows["body"] and rows["old subject"], "not on rows of their own:\n" .. s)
+      assert(rows["feat: new subject"] < rows["body"] and rows["body"] < rows["old subject"], "wrong order:\n" .. s)
+      -- scrolling resets 'topfill': back at the top the lines are drawn again
+      t:keys("G")
+      ok, s = t:wait_screen(function(screen)
+        return screen:find("old subject", 1, true) == nil
+      end)
+      assert(ok, "did not scroll:\n" .. s)
+      t:keys("gg")
+      ok, s = t:wait_screen(function(screen)
+        return screen:find("feat: new subject", 1, true) ~= nil
+      end)
+      assert(ok, "not drawn again after scrolling back to the top:\n" .. s)
+    end)
+  end)
 end)
