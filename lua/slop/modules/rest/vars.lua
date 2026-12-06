@@ -24,8 +24,123 @@ local M = {}
 ---@field process? boolean|fun(name: string): string?   default true (os.getenv)
 ---@field dynamic? table<string, fun(args: string): string?>
 ---@field response? fun(name: string): slop.rest.Response?
+---@field private? table<string, boolean>  names of `env` that come from a private env file
+---@field secrets? slop.rest.Secret[]      filled by expand(): the values taken from secret sources
+
+---@class slop.rest.Secret   a value that must not be displayed (prompt answer, .env, private env, process env)
+---@field value string
+---@field name string
+---@field source "prompt"|"env"|"dotenv"|"process"
 
 local MAX_DEPTH = 10
+
+-- Exact numbers ------------------------------------------------------------------------------------
+--
+-- vim.json holds every number in a double: an id above 2^53 (1234567890123456789) comes back as another number
+-- (...768), or in exponent notation. Number literals of 16+ digits therefore travel through the decoder as
+-- strings with a private prefix and are written back as the literal the server (or the env file) had.
+
+local NUM = "\0#slopnum#"
+local NUM_JSON = '"\\u0000#slopnum#' -- the prefix inside JSON text (decoder input, encoder output)
+
+--- JSON text with every number literal of 16+ digits turned into a marked string. Strings are skipped.
+---@param text string
+---@return string text, string[] literals
+local function protect(text)
+  local lits = {}
+  -- 16 digits with at most one "." in between have a run of 8: most texts are done here
+  if not text:find("%d%d%d%d%d%d%d%d") then
+    return text, lits
+  end
+  local out, pos, last, len = {}, 1, 1, #text
+  while true do
+    local i = text:find('["%-%d]', pos)
+    if not i then
+      break
+    end
+    if text:byte(i) == 34 then -- a string: on to its closing quote
+      local j = i + 1
+      while j <= len do
+        local q = text:find('[\\"]', j)
+        if not q then
+          j = len + 1
+        elseif text:byte(q) == 92 then
+          j = q + 2
+        else
+          j = q + 1
+          break
+        end
+      end
+      pos = j
+    else
+      local mant = text:match("^%-?%d+%.?%d*", i)
+      if mant then
+        local lit = mant .. (text:match("^[eE][%+%-]?%d+", i + #mant) or "")
+        if select(2, mant:gsub("%d", "")) >= 16 then
+          lits[#lits + 1] = lit
+          out[#out + 1] = text:sub(last, i - 1)
+          out[#out + 1] = NUM_JSON .. lit .. '"'
+          last = i + #lit
+        end
+        pos = i + #lit
+      else
+        pos = i + 1 -- a "-" that starts no number
+      end
+    end
+  end
+  if #lits == 0 then
+    return text, lits
+  end
+  out[#out + 1] = text:sub(last)
+  return table.concat(out), lits
+end
+
+--- The number literals of 16+ digits in a JSON text (what a double cannot hold exactly).
+---@param text string
+---@return string[]
+function M.long_numbers(text)
+  return select(2, protect(text))
+end
+
+--- vim.json.decode() that keeps numbers of 16+ digits exact: they are marked strings (see number()). Raises like
+--- vim.json.decode().
+---@param text string
+---@param opts? table  vim.json.decode() options
+---@return any
+function M.json_decode(text, opts)
+  opts = opts or {} -- (vim.json.decode() rejects an explicit nil)
+  local protected, lits = protect(text)
+  if #lits > 0 then
+    local ok, data = pcall(vim.json.decode, protected, opts)
+    if ok then
+      return data
+    end
+  end
+  -- (invalid JSON: the error must name positions of the text itself)
+  return vim.json.decode(text, opts)
+end
+
+--- vim.json.encode() for data from json_decode(): the marked numbers are written back as their literals.
+---@param data any
+---@param opts? table  vim.json.encode() options
+---@return string
+function M.json_encode(data, opts)
+  local s = vim.json.encode(data, opts or {})
+  if s:find(NUM_JSON, 1, true) then
+    s = s:gsub('"\\u0000#slopnum#([^"]*)"', "%1")
+  end
+  return s
+end
+
+--- The literal of a number marked by json_decode() (nil for any other value).
+---@param v any
+---@return string?
+function M.number(v)
+  if type(v) == "string" and v:sub(1, #NUM) == NUM then
+    return v:sub(#NUM + 1)
+  end
+  return nil
+end
 
 --- Names referenced as {{name}} in `text` (trimmed, in order, duplicates kept).
 ---@param text string?
@@ -89,7 +204,7 @@ end
 ---@return string
 local function stringify(v)
   if type(v) == "string" then
-    return v
+    return M.number(v) or v -- (a number of 16+ digits: its literal)
   elseif v == nil or v == vim.NIL then -- a found JSON null
     return "null"
   elseif type(v) == "number" then
@@ -99,10 +214,12 @@ local function stringify(v)
     end
     return vim.json.encode(v) -- shortest round-trip form
   elseif type(v) == "table" then
-    return vim.json.encode(v)
+    return M.json_encode(v)
   end
   return tostring(v)
 end
+
+M.stringify = stringify
 
 --- Value of a chaining reference from a stored response.
 ---@param res slop.rest.Response
@@ -123,7 +240,7 @@ function M.from_response(res, kind, path)
     return res.body or ""
   end
   -- nulls stay vim.NIL: {"deletedAt": null} has a deletedAt (null), and objects re-encode with their null members
-  local ok, data = pcall(vim.json.decode, res.body or "")
+  local ok, data = pcall(M.json_decode, res.body or "")
   if not ok then
     return nil
   end
@@ -152,6 +269,17 @@ function M.uuid()
 end
 
 local seeded = false
+
+--- Note a value that came from a secret source (see VarCtx.secrets): callers keep it off the screen.
+---@param ctx slop.rest.VarCtx
+---@param name string
+---@param value any
+---@param source "prompt"|"env"|"dotenv"|"process"
+local function secret(ctx, name, value, source)
+  if ctx.secrets and type(value) == "string" and value ~= "" then
+    ctx.secrets[#ctx.secrets + 1] = { value = value, name = name, source = source }
+  end
+end
 
 --- Dynamic variable value ("$uuid", "$randomInt 1 10", "$processEnv HOME", ...); nil if unknown/missing.
 ---@param expr string  without the leading "$"
@@ -185,29 +313,34 @@ function M.dynamic(expr, ctx)
     return tostring(math.random(a, b))
   elseif name == "processEnv" then
     local var = vim.trim(args)
-    return var ~= "" and os.getenv(var) or nil
+    local v = var ~= "" and os.getenv(var) or nil
+    secret(ctx, var, v, "process")
+    return v
   elseif name == "dotenv" then
     local var = vim.trim(args)
-    return ctx.dotenv and ctx.dotenv[var] or nil
+    local v = ctx.dotenv and ctx.dotenv[var] or nil
+    secret(ctx, var, v, "dotenv")
+    return v
   end
   return nil
 end
 
 ---@param name string
 ---@param ctx slop.rest.VarCtx
----@return string? raw, boolean expand  (expand: value may itself contain {{...}})
+---@return string? raw, boolean expand, string? source  (expand: value may itself contain {{...}}; source: set
+---  when the value comes from a secret source, see slop.rest.Secret)
 local function lookup(name, ctx)
   if ctx.prompt and ctx.prompt[name] ~= nil then
-    return ctx.prompt[name], false
+    return ctx.prompt[name], false, "prompt"
   end
   if ctx.file and ctx.file[name] ~= nil then
-    return ctx.file[name], true
+    return ctx.file[name], true, nil
   end
   if ctx.env and ctx.env[name] ~= nil then
-    return stringify(ctx.env[name]), true
+    return stringify(ctx.env[name]), true, ctx.private and ctx.private[name] and "env" or nil
   end
   if ctx.dotenv and ctx.dotenv[name] ~= nil then
-    return ctx.dotenv[name], false
+    return ctx.dotenv[name], false, "dotenv"
   end
   if ctx.process ~= false and name:match("^[%w_]+$") then
     local v
@@ -217,10 +350,10 @@ local function lookup(name, ctx)
       v = os.getenv(name)
     end
     if v ~= nil then
-      return v, false
+      return v, false, "process"
     end
   end
-  return nil, false
+  return nil, false, nil
 end
 
 ---@param text string
@@ -261,10 +394,11 @@ local function expand(text, ctx, stack, depth, missing, seen_missing, memo)
       if stack[ref] or depth >= MAX_DEPTH then
         return miss()
       end
-      local raw, nested = lookup(ref, ctx)
+      local raw, nested, source = lookup(ref, ctx)
       if raw == nil then
         return miss()
       end
+      local value = raw
       if nested and raw:find("{{", 1, true) then
         -- one value per variable: `@id = {{$uuid}}` is the same id in the url, the headers and the body
         if memo[ref] == nil then
@@ -272,9 +406,12 @@ local function expand(text, ctx, stack, depth, missing, seen_missing, memo)
           memo[ref] = expand(raw, ctx, stack, depth + 1, missing, seen_missing, memo)
           stack[ref] = nil
         end
-        return memo[ref]
+        value = memo[ref]
       end
-      return raw
+      if source then
+        secret(ctx, ref, value, source)
+      end
+      return value
     end)
   )
 end
@@ -305,29 +442,67 @@ function M.unresolved_message(names)
   return ("unresolved variable%s: %s"):format(#names == 1 and "" or "s", table.concat(parts, ", "))
 end
 
---- Parse a .env file (KEY=VALUE, `export`, quotes, comments). Pure.
+local DOTENV_ESCAPES = { n = "\n", r = "\r", t = "\t", ['"'] = '"', ["\\"] = "\\" }
+
+--- Parse a .env file: KEY=VALUE, `export`, comments, unquoted values (a " #" starts a comment), 'single quoted'
+--- values (literal) and "double quoted" ones (\n \r \t \" \\ are escapes: a password with a quote in it must not
+--- be cut at that quote). A quoted value may span lines (up to the next line that is an assignment); a quote that
+--- is never closed is part of the value.
+--- A UTF-8 BOM and CRLF line endings are accepted. Pure.
 ---@param text string
 ---@return table<string, string>
 function M.parse_dotenv(text)
   local out = {}
-  for line in (text or ""):gmatch("[^\r\n]+") do
-    local l = vim.trim(line)
-    if l ~= "" and l:sub(1, 1) ~= "#" then
-      l = l:gsub("^export%s+", "")
-      local k, v = l:match("^([%w_%.%-]+)%s*=%s*(.*)$")
-      if k then
-        local q = v:sub(1, 1)
-        if (q == '"' or q == "'") and v:find(q, 2, true) then
-          v = v:sub(2, v:find(q, 2, true) - 1)
-          if q == '"' then
-            v = v:gsub("\\n", "\n")
-          end
-        else
-          v = vim.trim((v:gsub("%s+#.*$", "")))
-        end
-        out[k] = v
-      end
+  text = (text or ""):gsub("^\239\187\191", ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+  local pos, len = 1, #text
+  while pos <= len do
+    local eol = text:find("\n", pos, true) or (len + 1)
+    local line = text:sub(pos, eol - 1)
+    local next_pos = eol + 1
+    -- (comment lines never match: "#" is no name character)
+    local _, e, key = line:find("^%s*export%s+([%w_%.%-]+)%s*=%s*")
+    if not key then
+      _, e, key = line:find("^%s*([%w_%.%-]+)%s*=%s*")
     end
+    if key then
+      local q = line:sub(e + 1, e + 1)
+      local value ---@type string?
+      if q == '"' or q == "'" then
+        -- in the whole text: the closing quote may be on a later line
+        local i, buf, closed = pos + e + 1, {}, false
+        while i <= len do
+          local c = text:sub(i, i)
+          if c == q then
+            closed = true
+            break
+          elseif
+            c == "\n"
+            and (
+              text:find("^%s*[%a_][%w_%.%-]*%s*=%s*[^=%s]", i + 1)
+              or text:find("^%s*export%s+[%a_][%w_%.%-]*%s*=", i + 1)
+            )
+          then
+            break -- the next line is an assignment: this quote was never closed (it must not swallow the file)
+          elseif q == '"' and c == "\\" and i < len then
+            local n = text:sub(i + 1, i + 1)
+            buf[#buf + 1] = DOTENV_ESCAPES[n] or ("\\" .. n)
+            i = i + 2
+          else
+            buf[#buf + 1] = c
+            i = i + 1
+          end
+        end
+        if closed then
+          value = table.concat(buf)
+          next_pos = (text:find("\n", i, true) or len) + 1 -- what follows the closing quote on its line is dropped
+        end
+      end
+      if value == nil then
+        value = vim.trim((line:sub(e + 1):gsub("%s+#.*$", "")))
+      end
+      out[key] = value
+    end
+    pos = next_pos
   end
   return out
 end

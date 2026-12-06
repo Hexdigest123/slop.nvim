@@ -101,10 +101,37 @@ describe("rest runner", function()
         nil,
       },
       {
-        "POST without a body keeps -X POST",
+        -- (and says so: without data curl sends no Content-Length at all, servers answer 411 Length Required)
+        "POST without a body keeps -X POST and sends Content-Length: 0",
         base({ method = "POST" }),
-        { "-sS", "--globoff", "-X", "POST", "--max-time", "30" },
+        { "-sS", "--globoff", "-X", "POST", "-H", "Content-Length: 0", "--max-time", "30" },
         nil,
+      },
+      {
+        "PUT without a body: Content-Length: 0 unless the request sets one",
+        base({ method = "PUT", headers = { { "content-length", "0" } } }),
+        { "-sS", "--globoff", "-X", "PUT", "-H", "content-length: 0", "--max-time", "30" },
+        nil,
+      },
+      {
+        "DELETE without a body: no Content-Length",
+        base({ method = "DELETE" }),
+        { "-sS", "--globoff", "-X", "DELETE", "--max-time", "30" },
+        nil,
+      },
+      {
+        -- curl takes a -b argument with "=" as cookie data: the path would be SENT as a Cookie header
+        "a jar whose name has a '=' is never a -b argument",
+        base({ cookie_jar = "/p/env=dev/j.txt" }),
+        { "-sS", "--globoff", "--max-time", "30", "-c", "/p/env=dev/j.txt" },
+        nil,
+      },
+      {
+        "the jar argument can be given (relative to curl's cwd)",
+        base({ cookie_jar = "/p/env=dev/j.txt" }),
+        { "-sS", "--globoff", "--max-time", "30", "-b", "j.txt", "-c", "j.txt" },
+        nil,
+        { jar = "j.txt" },
       },
       {
         "GET with a body keeps -X GET",
@@ -154,7 +181,8 @@ describe("rest runner", function()
       local r = req('# @no-redirect\n# @timeout 3s\nPOST {{base}}/a b\nX-T: {{t}}\n\n{"t": "{{t}}"}')
       local out = assert(runner.resolve(r, opts({ file = { base = "http://h", t = "v" } }, { headers = { UA = "x" } })))
       assert.equal("http://h/a%20b", out.url)
-      assert.are.same({ { "X-T", "v" }, { "UA", "x" } }, out.headers)
+      -- (the last one: a JSON body without a Content-Type, see below)
+      assert.are.same({ { "X-T", "v" }, { "UA", "x" }, { "Content-Type", "application/json" } }, out.headers)
       assert.equal('{"t": "v"}', out.body)
       assert.equal(3000, out.timeout)
       assert.is_false(out.follow)
@@ -166,7 +194,7 @@ describe("rest runner", function()
       local out = assert(runner.resolve(r, opts({ file = { id = "{{$uuid}}", ref = "{{id}}" }, process = false })))
       local id = out.url:match("/orders/(.+)$")
       assert.matches("^%x+%-%x+%-4", id)
-      assert.are.same({ { "X-Id", id } }, out.headers)
+      assert.are.same({ "X-Id", id }, out.headers[1])
       local body = vim.json.decode(out.body)
       assert.equal(id, body.id)
       assert.not_equal(id, body.other) -- a {{$uuid}} written in the request itself is new at each place
@@ -209,6 +237,69 @@ describe("rest runner", function()
       local o2, err = runner.resolve(missing, opts())
       assert.is_nil(o2)
       assert.matches("body include not found", err)
+    end)
+
+    it("a JSON body without a Content-Type is sent as application/json (curl would say form-urlencoded)", function()
+      local function ctype(text, over)
+        local out = assert(runner.resolve(req(text), opts(nil, over)))
+        for _, hd in ipairs(out.headers) do
+          if hd[1]:lower() == "content-type" then
+            return hd[2]
+          end
+        end
+      end
+      assert.equal("application/json", ctype('POST /a\n\n{"a": 1}'))
+      assert.equal("application/json", ctype("POST /a\n\n[\n  1,\n  2\n]"))
+      assert.equal("application/json", ctype('POST /a\n\n{\n  "a": 1,\n}')) -- (a syntax error is still JSON)
+      -- what the request (or the default headers) says is kept; a form body and a GraphQL query get no label
+      assert.equal("text/plain", ctype('POST /a\nContent-Type: text/plain\n\n{"a": 1}'))
+      local defaults = { headers = { ["content-type"] = "application/vnd.api+json" } }
+      assert.equal("application/vnd.api+json", ctype('POST /a\n\n{"a": 1}', defaults))
+      assert.is_nil(ctype("POST /a\n\na=1&b=2"))
+      assert.is_nil(ctype("POST /a\n\n{ user { id } }"))
+      assert.is_nil(ctype("GET /a"))
+    end)
+
+    it("a multipart body goes out with CRLF line endings, included files byte for byte", function()
+      local dir = h.tmpdir("multipart")
+      h.write(dir .. "/f.bin", "\1\2\n\3\n") -- (ends with a newline byte of its own)
+      local r = req(
+        table.concat({
+          "POST /up",
+          "Content-Type: multipart/form-data; boundary=B",
+          "",
+          "--B",
+          'Content-Disposition: form-data; name="title"',
+          "",
+          "{{t}}",
+          "--B",
+          'Content-Disposition: form-data; name="file"; filename="f.bin"',
+          "",
+          "< ./f.bin",
+          "--B--",
+        }, "\r\n"), -- a CRLF file: the parser drops the CRs, the runner must put them back
+        dir .. "/a.http"
+      )
+      local out = assert(runner.resolve(r, opts({ file = { t = "hello" } })))
+      assert.equal(
+        table.concat({
+          "--B",
+          'Content-Disposition: form-data; name="title"',
+          "",
+          "hello",
+          "--B",
+          'Content-Disposition: form-data; name="file"; filename="f.bin"',
+          "",
+          "\1\2\n\3\n",
+          "--B--",
+          "",
+        }, "\r\n"),
+        out.body
+      )
+      -- any other body: LF between its lines, and the final newline of an included text file is dropped
+      h.write(dir .. "/p.json", '{"a": 1}\n')
+      local plain = assert(runner.resolve(req("POST /a\r\n\r\nl1\r\n< ./p.json\r\nl3", dir .. "/a.http"), opts()))
+      assert.equal('l1\n{"a": 1}\nl3', plain.body)
     end)
   end)
 
@@ -361,6 +452,81 @@ describe("rest runner", function()
       local jar = h.tmpdir("jarmode") .. "/cookies.txt"
       run(base({ url = srv.url .. "/login", cookie_jar = jar }))
       assert.equal(384, vim.uv.fs_stat(jar).mode % 512)
+    end)
+
+    it("a jar below a directory with '=' in its name works, and its path is not sent as a cookie", function()
+      srv = mock.start(function(req, res)
+        if req.path == "/login" then
+          res.send(200, "ok", { ["Set-Cookie"] = "sid=abc123; Path=/" })
+        else
+          res.send(200, req.headers.cookie or "none")
+        end
+      end)
+      local dir = h.tmpdir("jar") .. "/env=staging"
+      vim.fn.mkdir(dir, "p")
+      local jar = dir .. "/cookies.txt"
+      run(base({ url = srv.url .. "/login", cookie_jar = jar }))
+      assert.is_nil(srv.requests[1].headers.cookie)
+      local res = run(base({ url = srv.url .. "/me", cookie_jar = jar }))
+      assert.equal("sid=abc123", res.body)
+      assert.truthy(h.read(jar):find("abc123", 1, true))
+    end)
+
+    it("never chmods through a jar that is a symbolic link", function()
+      srv = mock.start(function(_, res)
+        res.send(200, "ok")
+      end)
+      local dir = h.tmpdir("jarlink")
+      vim.fn.mkdir(dir .. "/target", "p")
+      vim.uv.fs_chmod(dir .. "/target", 493) -- 0755
+      vim.uv.fs_symlink(dir .. "/target", dir .. "/cookies.txt")
+      run(base({ url = srv.url .. "/x", cookie_jar = dir .. "/cookies.txt" }))
+      assert.equal(493, vim.uv.fs_stat(dir .. "/target").mode % 512)
+    end)
+
+    it("a POST without a body says Content-Length: 0", function()
+      srv = mock.start(function(_, res)
+        res.send(200, "ok")
+      end)
+      run(base({ method = "POST", url = srv.url .. "/ping" }))
+      assert.equal("POST", srv.requests[1].method)
+      assert.equal("0", srv.requests[1].headers["content-length"])
+    end)
+
+    it("a transfer that fails after a status line is an error; what arrived comes with it", function()
+      -- the redirect leads to a dead port: curl exits 7 with the 302 in its header dump
+      srv = mock.start(function(_, res)
+        res.send(302, "", { Location = "http://127.0.0.1:1/gone" })
+      end)
+      local res, err = run(base({ url = srv.url .. "/moved", follow = true, timeout = 3000 }))
+      assert.not_nil(err, "a redirect to a dead host must not pass as a response")
+      assert.equal("curl", err.kind)
+      assert.matches("onnect", err.message)
+      assert.equal(302, res.status) -- (to look at: the Location header says where it went)
+      assert.truthy(vim.iter(res.headers):any(function(hd)
+        return hd[1] == "Location"
+      end))
+    end)
+
+    it("TLS failing behind a proxy is an error without a response (the proxy's 200 is not one)", function()
+      -- the mock is the proxy: it answers CONNECT with 200 and closes, so the TLS handshake in the tunnel fails
+      srv = mock.start(function(_, res)
+        res.send(200, "")
+      end)
+      local saved = {}
+      for _, k in ipairs({ "https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY" }) do
+        saved[k] = vim.env[k]
+        vim.env[k] = nil
+      end
+      vim.env.https_proxy = srv.url
+      local ok, res, err = pcall(run, base({ url = "https://127.0.0.1:9/secure", timeout = 3000 }))
+      for _, k in ipairs({ "https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY", "all_proxy", "ALL_PROXY" }) do
+        vim.env[k] = saved[k]
+      end
+      assert.is_true(ok, tostring(res))
+      assert.equal("CONNECT", srv.requests[1] and srv.requests[1].method)
+      assert.is_nil(res)
+      assert.equal("curl", err.kind)
     end)
   end)
 

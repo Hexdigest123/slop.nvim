@@ -7,10 +7,27 @@ M.PRIVATE = "http-client.private.env.json"
 
 local reported = {} ---@type table<string, string>  path -> "mtime:size" of the broken version already reported
 
+--- Decode an env file. Numbers of 16+ digits stay exact (marked strings, see vars.json_decode()): an id above 2^53
+--- must reach the request with the digits it has in the file.
+---@param path string
+---@return any data, string? err
+function M.decode(path)
+  local text, err = require("slop.core.project").read_file(path)
+  if not text then
+    return nil, err
+  end
+  local ok, data =
+    pcall(require("slop.modules.rest.vars").json_decode, text, { luanil = { object = true, array = true } })
+  if not ok then
+    return nil, "invalid json in " .. path .. ": " .. tostring(data)
+  end
+  return data
+end
+
 ---@param path string
 ---@return table?
 local function read_json(path)
-  local data, err = require("slop.core.project").read_json(path)
+  local data, err = M.decode(path)
   if data == nil and err and not err:find("ENOENT", 1, true) then
     -- otherwise a typo (trailing comma...) only shows up later as "unresolved variables"
     local st = vim.uv.fs_stat(path)
@@ -50,9 +67,10 @@ end
 ---@param http_file string
 ---@param root string
 ---@param name? string|false
----@return table<string, string> vars, string[] files
+---@return table<string, any> vars, string[] files, table<string, boolean> private  (private: the names whose
+---  value comes from a private file)
 function M.load(http_file, root, name)
-  local vars, files = {}, {}
+  local vars, files, private = {}, {}, {}
   for _, dir in ipairs(chain(vim.fs.dirname(http_file), root)) do
     local datas = {}
     for _, fname in ipairs({ M.PUBLIC, M.PRIVATE }) do
@@ -60,19 +78,22 @@ function M.load(http_file, root, name)
       local data = vim.uv.fs_stat(path) and read_json(path)
       if data then
         files[#files + 1] = path
-        datas[#datas + 1] = data
+        datas[#datas + 1] = { data = data, private = fname == M.PRIVATE }
       end
     end
     -- the private file's "$shared" must not override the public file's named env
     for _, key in ipairs({ "$shared", name or nil }) do
-      for _, data in ipairs(datas) do
-        if type(data[key]) == "table" then
-          vars = vim.tbl_extend("force", vars, data[key])
+      for _, d in ipairs(datas) do
+        if type(d.data[key]) == "table" then
+          for k, v in pairs(d.data[key]) do
+            vars[k] = v
+            private[k] = d.private or nil
+          end
         end
       end
     end
   end
-  return vars, files
+  return vars, files, private
 end
 
 --- Env names defined in the given env files ("$shared" excluded), sorted.

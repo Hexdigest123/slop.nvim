@@ -1,12 +1,17 @@
 --- Persisted per-project rest state: <root>/.nvim/state/rest/history.json
----   { recent = { "<relpath>#<name|Lline>", ... } (MRU first), env = "<name>"|false, last = { file, name?, line } }
---- Reading never creates anything; the state directory is created on the first write.
+---   { recent = { "<relpath>#<name|Lline>", ... } (MRU first), env = "<name>"|false,
+---     last = { file, name?, line, sig, text, index, count, others } (see fingerprint()) | { buffer = true } }
+--- Reading never creates anything; the state directory is created on the first write. Every Neovim instance of
+--- the project shares the file: it is re-read whenever it changed on disk, so that one instance does not write its
+--- old copy (an env selection made hours ago) over what another one stored meanwhile.
 ---@class slop.rest.history
 local M = {}
 
+local uv = vim.uv
+
 M.MAX = 50
 
-local cache = {} ---@type table<string, table>
+local cache = {} ---@type table<string, {data: table, version: string}>  root -> data + the file version it is from
 local unwritable = {} ---@type table<string, boolean>  roots already reported as not writable
 
 ---@param root string
@@ -15,14 +20,43 @@ local function read_path(root)
   return require("slop.core.project").dir({ root = root }, "state", "rest", "history.json")
 end
 
---- `<root>/.nvim/state/rest/<name>` (the directory is created, private: 0700). nil when it cannot be created
---- (unwritable root, e.g. cwd "/" or a read-only checkout; reported once): requests still run, but history and
---- the cookie jar are not kept.
+--- "mtime:size" of a file ("" when there is none).
+---@param path string
+---@return string
+local function version(path)
+  local st = uv.fs_stat(path)
+  return st and ("%d:%d:%d"):format(st.mtime.sec, st.mtime.nsec, st.size) or ""
+end
+
+--- The path below `root` that is a symbolic link among the folders holding the state (`.nvim/state`,
+--- `.nvim/state/rest`), if any: a cloned repository may ship them as links into the user's own directories.
+---@param root string
+---@return string?
+local function linked_dir(root)
+  local project = require("slop.core.project")
+  for _, dir in ipairs({ project.dir({ root = root }, "state"), project.dir({ root = root }, "state", "rest") }) do
+    local st = uv.fs_lstat(dir)
+    if st and st.type == "link" then
+      return dir
+    end
+  end
+  return nil
+end
+
+--- `<root>/.nvim/state/rest/<name>` (the directory is created, private: 0700). nil when it cannot be used
+--- (unwritable root, e.g. cwd "/" or a read-only checkout, or a state folder that is a symbolic link; reported
+--- once): requests still run, but history and the cookie jar are not kept.
 ---@param root string
 ---@param name string
 ---@return string?
 function M.state_file(root, name)
-  local ok, path = pcall(require("slop.core.project").state, "rest", name, { root = root })
+  local link = linked_dir(root)
+  local ok, path
+  if link then
+    ok, path = false, link .. " is a symbolic link"
+  else
+    ok, path = pcall(require("slop.core.project").state, "rest", name, { root = root })
+  end
   if not ok then
     if not unwritable[root] then
       unwritable[root] = true
@@ -32,35 +66,78 @@ function M.state_file(root, name)
     return nil
   end
   -- cookies and history are nobody else's business
-  vim.uv.fs_chmod(vim.fs.dirname(path), 448)
+  uv.fs_chmod(vim.fs.dirname(path), 448)
   return path
+end
+
+--- The cookie jar of `root` for curl's -b/-c, or nil (see state_file()). curl opens the jar for writing BEFORE it
+--- writes the new one beside it: through a symbolic link that truncates the link's target (and chmod follows links
+--- too). A jar that is a link is therefore removed first (the link, not its target), and anything else that is not
+--- a regular file is not used.
+---@param root string
+---@return string?
+function M.cookie_jar(root)
+  local path = M.state_file(root, "cookies.txt")
+  if not path then
+    return nil
+  end
+  local st = uv.fs_lstat(path)
+  if st and st.type == "link" then
+    uv.fs_unlink(path)
+    st = uv.fs_lstat(path)
+  end
+  if st and st.type ~= "file" then
+    if not unwritable[path] then
+      unwritable[path] = true
+      require("slop.core.log").scope("rest").warn("%s is no regular file: no cookie jar", path)
+    end
+    return nil
+  end
+  return path
+end
+
+--- chmod 0600 for a state file, never through a symbolic link.
+---@param path string
+function M.private(path)
+  local st = uv.fs_lstat(path)
+  if st and st.type == "file" then
+    uv.fs_chmod(path, 384)
+  end
 end
 
 ---@param root string
 ---@return {recent: string[], env: string|false|nil, last: table?}
 function M.load(root)
-  if cache[root] then
-    return cache[root]
+  local path = read_path(root)
+  local v = version(path)
+  local c = cache[root]
+  -- (no file: what this session has in memory, e.g. below an unwritable root)
+  if c and (c.version == v or v == "") then
+    return c.data
   end
-  local data = require("slop.core.project").read_json(read_path(root))
-  if type(data) ~= "table" then
+  local data = require("slop.core.project").read_json(path)
+  if type(data) ~= "table" or vim.islist(data) and #data > 0 then
     data = {}
   end
   data.recent = type(data.recent) == "table" and data.recent or {}
-  cache[root] = data
+  cache[root] = { data = data, version = v }
   return data
 end
 
+--- Write what load() returned (and the caller changed). Callers load() right before they change something: that
+--- is what picks up another instance's write.
 ---@param root string
 function M.save(root)
-  local data = M.load(root)
+  -- (not load(): a re-read here would drop the caller's change)
+  local data = cache[root] and cache[root].data or M.load(root)
   local path = M.state_file(root, "history.json")
   if not path then
     return
   end
   local ok, err = require("slop.core.project").write_json(path, data)
   if ok then
-    vim.uv.fs_chmod(path, 384)
+    M.private(path)
+    cache[root] = { data = data, version = version(path) }
   else
     require("slop.core.log").scope("rest").warn("could not write %s: %s", path, tostring(err))
   end
@@ -80,10 +157,117 @@ function M.id(req, root)
   return rel .. "#" .. (req.name or ("L" .. tostring(req.line)))
 end
 
+-- Finding a request again -------------------------------------------------------------------------
+
+---@class slop.rest.Fingerprint  what identifies a request once its file has been edited. Hashes only: the
+---  history file must not hold URLs (query strings carry API keys).
+---@field name? string
+---@field line integer
+---@field sig? string      hash of "METHOD url" as written (not expanded)
+---@field text? string     hash of the whole request: method, url, version, headers, body
+---@field index? integer   position among the requests of its file
+---@field count? integer   number of requests in that file
+---@field others? string   hash of the `text` of every other request of the file, in order
+
+---@param req slop.rest.Request
+---@return string
+local function sig(req)
+  return vim.fn.sha256(req.method .. " " .. req.url)
+end
+
+---@param req slop.rest.Request
+---@return string
+local function text(req)
+  local parts = { req.method, req.url, req.version or "" }
+  for _, h in ipairs(req.headers or {}) do
+    parts[#parts + 1] = h[1] .. ": " .. h[2]
+  end
+  parts[#parts + 1] = ""
+  parts[#parts + 1] = req.body or ""
+  return vim.fn.sha256(table.concat(parts, "\n"))
+end
+
+---@param requests slop.rest.Request[]
+---@param index integer
+---@return string
+local function others(requests, index)
+  local parts = {}
+  for i, r in ipairs(requests) do
+    if i ~= index then
+      parts[#parts + 1] = text(r)
+    end
+  end
+  return vim.fn.sha256(table.concat(parts, "\n"))
+end
+
+--- Fingerprint of `req`; with `requests` (every request of its file, as parsed when it ran) also its place in
+--- the file.
+---@param req slop.rest.Request
+---@param requests? slop.rest.Request[]
+---@return slop.rest.Fingerprint
+function M.fingerprint(req, requests)
+  local fp = { name = req.name, line = req.line, sig = sig(req), text = text(req) }
+  for i, r in ipairs(requests or {}) do
+    if r == req or (r.line == req.line and r.method == req.method and r.url == req.url) then
+      fp.index, fp.count, fp.others = i, #requests, others(requests, i)
+      break
+    end
+  end
+  return fp
+end
+
+--- The request `fp` describes among `requests` (a fresh parse of its file), nil when it cannot be told: rather no
+--- request than another one. In this order: the only request of that name; a request with the same text (among
+--- several: the one closest to the old line, they send the same); the only one with the same method and URL
+--- (its headers or body were edited); the request at the same position when every other request of the file is
+--- unchanged (its URL was edited in place). A line number alone never identifies a request: after an edit above
+--- it, another one (a DELETE) sits there.
+---@param requests slop.rest.Request[]
+---@param fp slop.rest.Fingerprint
+---@return slop.rest.Request?
+function M.locate(requests, fp)
+  local pool = requests
+  if fp.name then
+    local named = vim.tbl_filter(function(r)
+      return r.name == fp.name
+    end, requests)
+    if #named == 1 then
+      return named[1]
+    elseif #named > 1 then
+      pool = named
+    end
+  end
+  if fp.text then
+    local best ---@type slop.rest.Request?
+    for _, r in ipairs(pool) do
+      if text(r) == fp.text and (not best or math.abs(r.line - fp.line) < math.abs(best.line - fp.line)) then
+        best = r
+      end
+    end
+    if best then
+      return best
+    end
+  end
+  if fp.sig then
+    local same = vim.tbl_filter(function(r)
+      return sig(r) == fp.sig
+    end, pool)
+    if #same == 1 then
+      return same[1]
+    end
+  end
+  local at = fp.index and fp.count == #requests and requests[fp.index] or nil
+  if at and others(requests, fp.index) == fp.others and (pool == requests or vim.tbl_contains(pool, at)) then
+    return at
+  end
+  return nil
+end
+
 --- Record a run: MRU + last request.
 ---@param root string
 ---@param req slop.rest.Request
-function M.touch(root, req)
+---@param fp? slop.rest.Fingerprint  default: fingerprint(req)
+function M.touch(root, req, fp)
   local data = M.load(root)
   local id = M.id(req, root)
   local recent = { id }
@@ -94,11 +278,14 @@ function M.touch(root, req)
   end
   data.recent = recent
   if req.file then
-    data.last = {
+    data.last = vim.tbl_extend("force", fp or M.fingerprint(req), {
       file = require("slop.core.project").relpath(req.file, root),
       name = req.name,
       line = req.line,
-    }
+    })
+  else
+    -- nothing on disk to run again: but the last request is not the one of a file run before it either
+    data.last = { buffer = true }
   end
   M.save(root)
 end
@@ -127,11 +314,18 @@ function M.set_env(root, name)
   M.save(root)
 end
 
+--- The last request run from a file. 2nd result: true when the last request ran from an unnamed buffer instead.
 ---@param root string
----@return {file: string, name: string?, line: integer}?
+---@return slop.rest.Fingerprint|{file: string}|nil last, boolean buffer
 function M.last(root)
   local l = M.load(root).last
-  return type(l) == "table" and l.file and l or nil
+  if type(l) ~= "table" then
+    return nil, false
+  end
+  if type(l.file) == "string" and type(l.line) == "number" and (l.name == nil or type(l.name) == "string") then
+    return l, false
+  end
+  return nil, l.buffer == true
 end
 
 return M

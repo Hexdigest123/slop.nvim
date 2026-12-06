@@ -83,7 +83,8 @@ local function setup(cfg)
       require("slop.modules.rest.discover").invalidate(nil, ev.match)
     end,
   })
-  vim.api.nvim_create_autocmd({ "FileType", "BufWritePost", "InsertLeave" }, {
+  -- (TextChanged: a warning must not outlive the line it was about when that line is deleted in normal mode)
+  vim.api.nvim_create_autocmd({ "FileType", "BufWritePost", "InsertLeave", "TextChanged" }, {
     group = group,
     pattern = vim.list_extend({ "http" }, pattern),
     desc = "slop: rest lint",

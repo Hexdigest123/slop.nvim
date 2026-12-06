@@ -1,5 +1,6 @@
---- Result view: one reused scratch buffer "slop://rest/result" holding only the (pretty-printed) body in its real
---- filetype; status, time and size in the winbar; `H` toggles the response headers (virtual lines above line 1).
+--- Result view: one reused scratch buffer "slop://rest/result" holding the (pretty-printed) body in its real
+--- filetype; status, time and size in the winbar; `H` toggles the response headers: real lines above the body (as
+--- virtual lines they could not be scrolled to, wrapped, searched or yanked).
 ---@class slop.rest.view
 local M = {}
 
@@ -74,16 +75,32 @@ function M.human_time(ms)
   return ("%.2f s"):format(ms / 1000)
 end
 
---- Pure fallback pretty-printer for JSON (key order is not preserved by vim.json).
+--- Pure fallback pretty-printer for JSON (key order is not preserved by vim.json). Numbers of 16+ digits are
+--- shown as the server sent them (vars.json_decode()), not as the nearest double in exponent notation.
 ---@param body string
 ---@return string?
 function M.json_pretty(body)
-  local ok, data = pcall(vim.json.decode, body)
+  local vars = require("slop.modules.rest.vars")
+  local ok, data = pcall(vars.json_decode, body)
   if not ok then
     return nil
   end
-  local eok, out = pcall(vim.json.encode, data, { indent = "  ", sort_keys = true })
+  local eok, out = pcall(vars.json_encode, data, { indent = "  ", sort_keys = true })
   return eok and out or nil
+end
+
+--- Did a formatter keep the long numbers of `body`? jq before 1.7 prints 1234567890123456789 as
+--- 1234567890123456800.
+---@param body string
+---@param out string
+---@return boolean
+local function numbers_kept(body, out)
+  for _, lit in ipairs(require("slop.modules.rest.vars").long_numbers(body)) do
+    if not out:find(lit, 1, true) then
+      return false
+    end
+  end
+  return true
 end
 
 --- Pretty-print `body` for `ft` asynchronously (jq / xmllint when available). cb(text) on the main loop.
@@ -109,7 +126,7 @@ function M.format(body, ft, enabled, cb)
   end
   local ok = pcall(vim.system, cmd, { stdin = body, text = true, timeout = 5000 }, function(r)
     vim.schedule(function()
-      if r.code == 0 and r.stdout and r.stdout ~= "" then
+      if r.code == 0 and r.stdout and r.stdout ~= "" and (ft ~= "json" or numbers_kept(body, r.stdout)) then
         cb((r.stdout:gsub("\n$", "")))
       elseif ft == "json" then
         cb(M.json_pretty(body) or body)
@@ -127,15 +144,36 @@ local function esc(s)
   return (tostring(s or ""):gsub("%%", "%%%%"))
 end
 
---- Short display form of a URL: path + query (host dropped).
+local MASK = "•••"
+
+--- Display form of a request URL: path + query. Dropped or masked: the host (with `user:password@`), the values
+--- in `hide` (what the variables took from .env, private env files, the process environment and prompts: the
+--- .http file only shows `{{API_KEY}}`, the winbar must not show its value either) and the values of query
+--- parameters with a sensitive name.
 ---@param url string
+---@param hide? string[]  longest first
 ---@return string
-local function short_url(url)
-  local path = (url or ""):match("^%a[%w+.-]*://[^/]+(/.*)$")
-  return path or url or ""
+local function short_url(url, hide)
+  url = url or ""
+  local rest = url:match("^%a[%w+.-]*://[^/?#]*(.*)$")
+  local out = rest and (rest ~= "" and rest or "/") or url
+  for _, v in ipairs(hide or {}) do
+    -- (also as the runner sends it: spaces are %20)
+    for _, needle in ipairs({ v, (v:gsub(" ", "%%20")) }) do
+      out = out:gsub(vim.pesc(needle), MASK)
+    end
+  end
+  local sensitive = require("slop.modules.rest.ai").sensitive
+  return (
+    out:gsub("([?&;])([^=&#;]+)=([^&#;]*)", function(sep, name, value)
+      if value ~= "" and value ~= MASK and not value:match("^{{.-}}$") and sensitive(name) then
+        return sep .. name .. "=" .. MASK
+      end
+    end)
+  )
 end
 
---- Pure: winbar text for an entry { req, res?, err?, env?, running? }.
+--- Pure: winbar text for an entry { req, res?, err?, env?, running?, hide? }.
 ---@param e table
 ---@return string
 function M.winbar(e)
@@ -143,7 +181,7 @@ function M.winbar(e)
   local target = esc(
     ((e.resolved and e.resolved.method) or req.method or "")
       .. " "
-      .. short_url((e.resolved and e.resolved.url) or req.url or "")
+      .. short_url((e.resolved and e.resolved.url) or req.url or "", e.hide)
   )
   local parts
   if e.running then
@@ -160,9 +198,6 @@ function M.winbar(e)
       M.human_time(e.res.time_ms),
       M.human_size(e.res.size),
     }
-    if e.res.curl_error then
-      parts[#parts + 1] = "%#SlopRestWarn#" .. esc(e.res.curl_error) .. "%*"
-    end
   else
     parts = { target }
   end
@@ -197,31 +232,69 @@ local function ns()
   return require("slop.core.util").ns("rest.result")
 end
 
+--- The headers block of an entry: status line, headers and a blank line ({} when there is no response).
+---@param e? table
+---@return string[]
+local function header_lines(e)
+  if not (e and e.res) then
+    return {}
+  end
+  local res = e.res
+  local out = { (("HTTP/%s %d %s"):format(res.version or "?", res.status or 0, res.reason or ""):gsub("%s+$", "")) }
+  for _, h in ipairs(res.headers or {}) do
+    out[#out + 1] = (h[1] .. ": " .. h[2]):gsub("\n", " ")
+  end
+  out[#out + 1] = ""
+  return out
+end
+
+--- Put the headers block above the body (or take it away), as real buffer lines: they scroll, wrap, can be
+--- searched and yanked like the body. `vim.b.slop_rest_header_lines` is the number of lines the block has now.
+---@param buf integer
 local function render_headers(buf)
   api.nvim_buf_clear_namespace(buf, ns(), 0, -1)
-  local e = current
-  local show = vim.b[buf].slop_rest_headers == true
-  local n = 0
-  if show and e and e.res then
-    local vl = {
-      {
-        { ("HTTP/%s %d %s"):format(e.res.version or "?", e.res.status or 0, e.res.reason or ""), "SlopRestStatus" },
-      },
-    }
-    for _, h in ipairs(e.res.headers or {}) do
-      vl[#vl + 1] = { { h[1], "SlopRestHeaderName" }, { ": ", "SlopDim" }, { h[2], "SlopRestHeaderValue" } }
+  local old = vim.b[buf].slop_rest_header_lines or 0
+  local lines = vim.b[buf].slop_rest_headers == true and header_lines(current) or {}
+  if old > 0 or #lines > 0 then
+    local modifiable = vim.bo[buf].modifiable
+    vim.bo[buf].modifiable = true
+    api.nvim_buf_set_lines(buf, 0, old, false, lines)
+    vim.bo[buf].modifiable = modifiable
+    vim.bo[buf].modified = false
+  end
+  vim.b[buf].slop_rest_header_lines = #lines
+  -- (above the body's syntax: these lines are no JSON)
+  local function hl(row, s, e, group)
+    if e > s then
+      api.nvim_buf_set_extmark(buf, ns(), row, s, { end_col = e, hl_group = group, priority = 200 })
     end
-    vl[#vl + 1] = { { "" } }
-    api.nvim_buf_set_extmark(buf, ns(), 0, 0, { virt_lines = vl, virt_lines_above = true })
-    n = #vl
+  end
+  for i, l in ipairs(lines) do
+    if i == 1 then
+      hl(0, 0, #l, "SlopRestStatus")
+    elseif l ~= "" then
+      local colon = l:find(":", 1, true) or #l
+      hl(i - 1, 0, colon - 1, "SlopRestHeaderName")
+      hl(i - 1, colon - 1, math.min(colon + 1, #l), "SlopDim")
+      hl(i - 1, math.min(colon + 1, #l), #l, "SlopRestHeaderValue")
+    end
   end
   for _, w in ipairs(api.nvim_list_wins()) do
     if api.nvim_win_get_buf(w) == buf then
       api.nvim_win_call(w, function()
-        vim.fn.winrestview({ topline = 1, topfill = n })
+        vim.fn.winrestview({ topline = 1 })
       end)
     end
   end
+end
+
+--- Replace the body lines of the result buffer (the headers block is put back above them when it is on).
+---@param buf integer
+---@param lines string[]
+local function set_body(buf, lines)
+  require("slop.core.ui.scratch").set_lines(buf, lines)
+  vim.b[buf].slop_rest_header_lines = 0
+  render_headers(buf)
 end
 
 --- Toggle the headers block of the result buffer.
@@ -270,8 +343,7 @@ function M.show(e, on_shown)
     scratch.get(M.NAME, { filetype = "text" })
     local lines = vim.split(e.err, "\n", { plain = true })
     vim.list_extend(lines, { "", "(" .. (e.req.method or "") .. " " .. (e.req.url or "") .. ")" })
-    scratch.set_lines(buf, lines)
-    render_headers(buf)
+    set_body(buf, lines)
     if on_shown then
       on_shown(buf)
     end
@@ -280,8 +352,7 @@ function M.show(e, on_shown)
   local res = e.res
   if M.is_binary(res.body, res.content_type) then
     scratch.get(M.NAME, { filetype = "text" })
-    scratch.set_lines(buf, { ("(binary response: %s, %s)"):format(res.content_type or "?", M.human_size(#res.body)) })
-    render_headers(buf)
+    set_body(buf, { ("(binary response: %s, %s)"):format(res.content_type or "?", M.human_size(#res.body)) })
     if on_shown then
       on_shown(buf)
     end
@@ -295,8 +366,7 @@ function M.show(e, on_shown)
     scratch.get(M.NAME, { filetype = ft })
     -- CRLF bodies would show ^M on every line; the final newline is not an extra empty line
     text = text:gsub("\r\n", "\n"):gsub("\n$", "")
-    scratch.set_lines(buf, vim.split(text, "\n", { plain = true }))
-    render_headers(buf)
+    set_body(buf, vim.split(text, "\n", { plain = true }))
     if on_shown then
       on_shown(buf)
     end

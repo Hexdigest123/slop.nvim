@@ -164,6 +164,48 @@ describe("rest vars", function()
       assert.equal("/orders/8080", (vars.expand("/orders/{{port}}", { env = { port = 8080 }, process = false })))
     end)
 
+    it("numbers of 16+ digits keep every digit (no double holds them), alone and in arrays and objects", function()
+      local body = '{"id": 1234567890123456789, "max": 9223372036854775807, "u64": 18446744073709551615, '
+        .. '"neg": -1234567890123456789, "dec": 0.12345678901234567890, "exp": 1234567890123456789e3, '
+        .. '"s": "1234567890123456789 \\" in a string", "small": 42, '
+        .. '"n": {"id": 1234567890123456789, "p": 19.99}, "l": [1234567890123456789, 2.5]}'
+      local nctx = {
+        response = function()
+          return { status = 200, headers = {}, body = body }
+        end,
+        process = false,
+      }
+      for path, want in pairs({
+        ["$.id"] = "1234567890123456789", -- (was ...768: the nearest double)
+        ["$.max"] = "9223372036854775807", -- (was 9.223372036854776e+18)
+        ["$.u64"] = "18446744073709551615",
+        ["$.neg"] = "-1234567890123456789",
+        ["$.dec"] = "0.12345678901234567890",
+        ["$.exp"] = "1234567890123456789e3",
+        ["$.s"] = '1234567890123456789 " in a string',
+        ["$.small"] = "42",
+        ["$.l[0]"] = "1234567890123456789",
+        ["$.l"] = "[1234567890123456789,2.5]",
+      }) do
+        local out, missing = vars.expand("{{c.response.body." .. path .. "}}", nctx)
+        assert.are.same({}, missing, path)
+        assert.equal(want, out, path)
+      end
+      local nested = vars.expand("{{c.response.body.$.n}}", nctx)
+      assert.truthy(nested:find('"id":1234567890123456789', 1, true), nested)
+      assert.truthy(nested:find('"p":19.99', 1, true), nested)
+      -- the helpers: decode marks them, encode writes them back, invalid JSON fails with its own positions
+      local long = vars.long_numbers('{"a": 1234567890123456789, "b": "1234567890123456789"}')
+      assert.are.same({ "1234567890123456789" }, long)
+      assert.equal("1234567890123456789", vars.number(vars.json_decode("[1234567890123456789]")[1]))
+      assert.is_nil(vars.number("1234567890123456789"))
+      local again = vars.json_encode(vars.json_decode('[12345678901234567890, "x", 1.5]'))
+      assert.equal('[12345678901234567890,"x",1.5]', again)
+      local ok, err = pcall(vars.json_decode, '{"a": 12345678901234567890,}')
+      assert.is_false(ok)
+      assert.matches("character 28", err)
+    end)
+
     it("a JSON null inside the body is null (not unresolved); objects and arrays keep their nulls", function()
       local body = '{"deletedAt": null, "list": [1, null, 3], "o": {"x": null, "y": 1}}'
       local nctx = {
@@ -221,6 +263,62 @@ describe("rest vars", function()
   end)
 end)
 
+describe("rest vars: .env and secret sources", function()
+  it("parse_dotenv(): escaped quotes, values over several lines, a BOM, a quote that is never closed", function()
+    local env = vars.parse_dotenv(table.concat({
+      "\239\187\191FIRST=bom",
+      'PW="pa\\"ss\\\\word" # the password has a quote in it',
+      'KEY="-----BEGIN KEY-----',
+      "Zm9vYmFy",
+      "Zm9v==",
+      '-----END KEY-----"',
+      'OPEN="never closed',
+      "AFTER=ok",
+      "SINGLE='it is \\n literal'",
+      'TABS="a\\tb"',
+      "export EXP=1",
+    }, "\r\n"))
+    assert.are.same({
+      FIRST = "bom",
+      PW = 'pa"ss\\word', -- (was `pa\`: cut at the escaped quote)
+      KEY = "-----BEGIN KEY-----\nZm9vYmFy\nZm9v==\n-----END KEY-----",
+      OPEN = '"never closed', -- (it must not swallow the lines below it)
+      AFTER = "ok",
+      SINGLE = "it is \\n literal",
+      TABS = "a\tb",
+      EXP = "1",
+    }, env)
+  end)
+
+  it("expand() notes the values that came from secret sources (callers keep them off the screen)", function()
+    local ctx = {
+      secrets = {},
+      prompt = { otp = "123456" },
+      file = { base = "http://h", x = "X" },
+      env = { pw = "P{{x}}", page = 2 },
+      private = { pw = true },
+      dotenv = { KEY = "dotenv-key" },
+      process = function(name)
+        return name == "HOME_DIR" and "/home/ann" or nil
+      end,
+    }
+    local out = vars.expand("{{base}}/{{page}}?otp={{otp}}&pw={{pw}}&k={{KEY}}&k2={{$dotenv KEY}}&h={{HOME_DIR}}", ctx)
+    assert.equal("http://h/2?otp=123456&pw=PX&k=dotenv-key&k2=dotenv-key&h=/home/ann", out)
+    local seen = {}
+    for _, s in ipairs(ctx.secrets) do
+      seen[#seen + 1] = ("%s %s=%s"):format(s.source, s.name, s.value)
+    end
+    -- (file variables and the public env file are not secret sources; a private value is noted as it is used)
+    assert.are.same({
+      "prompt otp=123456",
+      "env pw=PX",
+      "dotenv KEY=dotenv-key",
+      "dotenv KEY=dotenv-key",
+      "process HOME_DIR=/home/ann",
+    }, seen)
+  end)
+end)
+
 describe("rest env files", function()
   local env
   before_each(function()
@@ -273,6 +371,17 @@ describe("rest env files", function()
     env.load(root .. "/x.http", root, "dev")
     assert.equal(1, #notes)
     assert.matches("env file ignored: invalid json in " .. vim.pesc(root .. "/http-client.env.json"), notes[1])
+  end)
+
+  it("numbers of an env file keep their digits; load() says which names come from a private file", function()
+    local root = h.tmpdir("bigenv")
+    h.write(root .. "/http-client.env.json", '{"dev": {"id": 1234567890123456789, "port": 8080, "host": "public"}}')
+    h.write(root .. "/http-client.private.env.json", '{"dev": {"key": "k-private", "host": "private"}}')
+    h.write(root .. "/x.http", "GET /")
+    local v, _, private = env.load(root .. "/x.http", root, "dev")
+    local url = vars.expand("/orders/{{id}}:{{port}}", { env = v, process = false })
+    assert.equal("/orders/1234567890123456789:8080", url)
+    assert.are.same({ key = true, host = true }, private)
   end)
 
   it("nearest .env upward to the root", function()

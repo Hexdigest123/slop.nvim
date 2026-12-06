@@ -65,6 +65,14 @@ describe("rest module", function()
         end
       elseif req.path == "/hang" then
         res.hang()
+      elseif req.path:match("^/%w+/login$") then
+        res.json(200, { token = req.path:match("^/(%w+)/") .. "-token" })
+      elseif req.path:match("^/%w+/me$") then
+        res.json(200, { auth = req.headers.authorization or "none" })
+      elseif req.path == "/moved" then
+        res.send(302, "", { Location = "http://127.0.0.1:1/gone" }) -- (a dead port)
+      elseif req.path:match("^/echo/") then
+        res.json(200, { method = req.method, path = req.path })
       else
         res.send(404, "nope")
       end
@@ -125,14 +133,16 @@ describe("rest module", function()
     assert.equal(src, vim.api.nvim_get_current_win()) -- focus stays in the source
     assert.matches("200 OK", vim.wo[win].winbar)
     assert.matches("POST /login", vim.wo[win].winbar)
-    -- H toggles the headers block
+    -- H toggles the headers block: real lines above the body (they scroll, wrap, can be searched and yanked)
     vim.api.nvim_set_current_win(win)
     h.feed("H")
-    local marks = vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })
-    assert.equal(1, #marks)
-    local vl = marks[1][4].virt_lines
-    assert.matches("^HTTP/1.1 200", vl[1][1][1])
+    local shown = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    assert.equal("HTTP/1.1 200 OK", shown[1])
+    assert.truthy(vim.tbl_contains(shown, "Content-Type: application/json"))
+    assert.are.same({ "", "{", '  "token": "tok-ann"', "}" }, vim.list_slice(shown, #shown - 3))
+    assert.is_false(vim.bo[buf].modified)
     h.feed("H")
+    assert.are.same({ "{", '  "token": "tok-ann"', "}" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
     assert.equal(0, #vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, {}))
     -- the result window is reused
     vim.api.nvim_set_current_win(src)
@@ -742,5 +752,431 @@ describe("rest module", function()
     assert.equal("xml", ft)
     assert.truthy(table.concat(lines, "\n"):find("<svg", 1, true))
     assert.is_true(view.is_binary("\0\1", "image/png"))
+  end)
+  -- Requests are told apart by file ------------------------------------------------------------------------
+
+  it("a stored response belongs to the request of its file: two files may each have a `login`", function()
+    local function file(scope)
+      return http_file(
+        scope .. ".http",
+        table.concat({
+          ("@base = %s/%s"):format(srv.url, scope),
+          "### Login",
+          "# @name login",
+          "POST {{base}}/login",
+          "",
+          "{}",
+          "",
+          "### Me",
+          "# @name me",
+          "GET {{base}}/me",
+          "Authorization: Bearer {{login.response.body.$.token}}",
+        }, "\n")
+      )
+    end
+    local api = require("slop.modules.rest.api")
+    local function run_me(f)
+      vim.cmd.edit(f)
+      vim.api.nvim_win_set_cursor(0, { 10, 0 })
+      local entry
+      api.run(api.request_at_cursor(0), {
+        on_done = function(e)
+          entry = e
+        end,
+      })
+      wait_for(function()
+        return entry ~= nil
+      end)
+      return entry
+    end
+    local prod, staging = file("prod"), file("staging")
+    assert.equal("Bearer prod-token", vim.json.decode(run_me(prod).res.body).auth)
+    -- staging's own login runs, and staging's `me` never carries the prod token
+    assert.equal("Bearer staging-token", vim.json.decode(run_me(staging).res.body).auth)
+    assert.are.same(
+      { "/prod/login", "/prod/me", "/staging/login", "/staging/me" },
+      vim.tbl_map(function(r)
+        return r.path
+      end, srv.requests)
+    )
+    -- each file keeps its own: prod's `me` again needs no login, and gets prod's token
+    assert.equal("Bearer prod-token", vim.json.decode(run_me(prod).res.body).auth)
+    assert.equal(5, #srv.requests)
+  end)
+
+  -- Running a request again -----------------------------------------------------------------------------------
+
+  local function sent()
+    return vim.tbl_map(function(r)
+      return r.method .. " " .. r.path .. (r.query ~= "" and ("?" .. r.query) or "")
+    end, srv.requests)
+  end
+
+  it("<leader>rl finds an untitled request again after the file was edited above it", function()
+    local f =
+      http_file("items.http", ("###\nDELETE %s/echo/items/1\n\n###\nGET %s/echo/items\n"):format(srv.url, srv.url))
+    vim.cmd.edit(f)
+    vim.api.nvim_win_set_cursor(0, { 5, 0 })
+    run_and_wait(function()
+      rest.run_cursor()
+    end)
+    -- three lines above: the DELETE now sits on the line the GET was on
+    vim.api.nvim_buf_set_lines(0, 0, 0, false, { "# Items API", "# (staging)", "" })
+    vim.cmd("silent write")
+    assert.matches("^DELETE", vim.api.nvim_buf_get_lines(0, 4, 5, false)[1])
+    run_and_wait(function()
+      h.feed(" rl")
+    end)
+    -- (a later session: all it has is the history file)
+    require("slop.modules.rest.api").reset()
+    run_and_wait(function()
+      h.feed(" rl")
+    end)
+    assert.are.same({ "GET /echo/items", "GET /echo/items", "GET /echo/items" }, sent())
+    -- its URL edited in place: every other request is as it was, so it is still that one (the edit applies)
+    vim.api.nvim_buf_set_lines(0, 7, 8, false, { ("GET %s/echo/items?page=2"):format(srv.url) })
+    run_and_wait(function()
+      h.feed(" rl")
+    end)
+    assert.equal("GET /echo/items?page=2", sent()[4])
+    -- edited AND among other requests now: it cannot be told any more. Nothing is sent, rather than another one
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, {
+      "###",
+      ("DELETE %s/echo/items/1"):format(srv.url),
+      "###",
+      ("GET %s/echo/other"):format(srv.url),
+      "###",
+      ("PUT %s/echo/third"):format(srv.url),
+    })
+    notes = {}
+    h.feed(" rl")
+    vim.wait(200)
+    assert.equal(4, #srv.requests)
+    assert.truthy(vim.iter(notes):any(function(n)
+      return n.msg:find("last request not found in items.http", 1, true) ~= nil
+    end))
+    -- the history file holds no URL (query strings carry API keys): hashes only
+    local hist = h.read(root .. "/.nvim/state/rest/history.json")
+    assert.falsy(hist:find("echo", 1, true), hist)
+  end)
+
+  it("r in the result view reruns the shown request where it is now, never the one that took its line", function()
+    local f = http_file(
+      "r.http",
+      ("###\nGET %s/echo/items\n###\nGET %s/echo/health\n###\nDELETE %s/echo/items/42\n"):format(
+        srv.url,
+        srv.url,
+        srv.url
+      )
+    )
+    vim.cmd.edit(f)
+    vim.api.nvim_win_set_cursor(0, { 4, 0 })
+    run_and_wait(function()
+      rest.run_cursor()
+    end)
+    -- the first request is deleted: the DELETE's request line is on line 4 now, where the shown GET was
+    vim.api.nvim_buf_set_lines(0, 0, 2, false, {})
+    assert.matches("^DELETE", vim.api.nvim_buf_get_lines(0, 3, 4, false)[1])
+    local api = require("slop.modules.rest.api")
+    run_and_wait(function()
+      api.rerun_view()
+    end)
+    assert.are.same({ "GET /echo/health", "GET /echo/health" }, sent())
+    -- the shown request is deleted too: nothing runs
+    vim.api.nvim_buf_set_lines(0, 0, 2, false, {})
+    notes = {}
+    api.rerun_view()
+    vim.wait(200)
+    assert.equal(2, #srv.requests)
+    assert.truthy(vim.iter(notes):any(function(n)
+      return n.msg:find("no longer in r.http", 1, true) ~= nil
+    end))
+  end)
+
+  it("<leader>rl after a run in an unnamed buffer reruns that request, not an older one from a file", function()
+    local f = http_file("old.http", ("### Drop\nDELETE %s/echo/cache\n"):format(srv.url))
+    vim.cmd.edit(f)
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    run_and_wait(function()
+      rest.run_cursor()
+    end)
+    vim.cmd("enew")
+    vim.bo.filetype = "http"
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { ("GET %s/echo/status"):format(srv.url) })
+    run_and_wait(function()
+      rest.run_cursor()
+    end)
+    -- (the buffer is read again: an edit applies)
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { "# note", ("GET %s/echo/status?v=2"):format(srv.url) })
+    run_and_wait(function()
+      h.feed(" rl")
+    end)
+    assert.are.same({ "DELETE /echo/cache", "GET /echo/status", "GET /echo/status?v=2" }, sent())
+    -- a later session cannot run it again (the buffer is gone), and the DELETE was not the last request
+    require("slop.modules.rest.api").reset()
+    notes = {}
+    h.feed(" rl")
+    vim.wait(200)
+    assert.equal(3, #srv.requests)
+    assert.truthy(vim.iter(notes):any(function(n)
+      return n.msg:find("unnamed buffer", 1, true) ~= nil
+    end))
+  end)
+
+  -- State on disk ---------------------------------------------------------------------------------------------
+
+  it("a cookie jar shipped as a symbolic link is replaced: nothing is written or chmod'ed through it", function()
+    local victim = h.tmpdir("victim") .. "/authorized_keys"
+    h.write(victim, "ssh-ed25519 AAAA user@host\n")
+    vim.uv.fs_chmod(victim, 420) -- 0644
+    vim.fn.mkdir(root .. "/.nvim/state/rest", "p")
+    vim.uv.fs_symlink(victim, root .. "/.nvim/state/rest/cookies.txt")
+    local f = http_file("c.http", ('POST %s/login\n\n{"user": "c"}'):format(srv.url))
+    vim.cmd.edit(f)
+    run_and_wait(function()
+      rest.run_cursor()
+    end)
+    -- (curl opens its -c file for writing before it writes the new jar beside it: through the link, that
+    -- emptied the link's target)
+    assert.equal("ssh-ed25519 AAAA user@host\n", h.read(victim))
+    assert.equal(420, vim.uv.fs_stat(victim).mode % 512)
+    local jar = root .. "/.nvim/state/rest/cookies.txt"
+    assert.equal("file", vim.uv.fs_lstat(jar).type)
+    assert.truthy(h.read(jar):find("s1", 1, true))
+    -- a link to a directory: chmod 0600 through it made that directory unusable
+    vim.uv.fs_unlink(jar)
+    local dir = h.tmpdir("victimdir")
+    vim.uv.fs_chmod(dir, 493) -- 0755
+    vim.uv.fs_symlink(dir, jar)
+    run_and_wait(function()
+      rest.run_cursor()
+    end)
+    assert.equal(493, vim.uv.fs_stat(dir).mode % 512)
+    assert.equal("file", vim.uv.fs_lstat(jar).type)
+  end)
+
+  it("a state folder that is a symbolic link is not used: no history and no jar where it points", function()
+    local elsewhere = h.tmpdir("elsewhere")
+    h.write(elsewhere .. "/history.json", '{"mine": true}\n')
+    vim.uv.fs_chmod(elsewhere, 493) -- 0755
+    vim.fn.mkdir(root .. "/.nvim/state", "p")
+    vim.uv.fs_symlink(elsewhere, root .. "/.nvim/state/rest")
+    local f = http_file("l.http", ('POST %s/login\n\n{"user": "l"}'):format(srv.url))
+    vim.cmd.edit(f)
+    run_and_wait(function()
+      rest.run_cursor()
+    end)
+    run_and_wait(function()
+      rest.run_cursor()
+    end)
+    assert.equal(2, #srv.requests) -- (requests still run)
+    assert.equal('{"mine": true}\n', h.read(elsewhere .. "/history.json"))
+    assert.is_nil(vim.uv.fs_stat(elsewhere .. "/cookies.txt"))
+    assert.equal(493, vim.uv.fs_stat(elsewhere).mode % 512)
+    local warned = vim.tbl_filter(function(n)
+      return n.msg:find("cannot create the state folder", 1, true) ~= nil
+    end, notes)
+    assert.equal(1, #warned)
+    assert.matches("symbolic link", warned[1].msg)
+  end)
+
+  it("the env selection of another Neovim instance is not overwritten by this one's old copy", function()
+    local history = require("slop.modules.rest.history")
+    h.write(root .. "/http-client.env.json", vim.json.encode({ dev = { b = "d" }, prod = { b = "p" } }))
+    local f = http_file("i.http", ("GET %s/me"):format(srv.url))
+    rest.env("prod") -- (this instance has the history in memory now)
+    local path = root .. "/.nvim/state/rest/history.json"
+    -- another instance selects dev: the last explicit selection
+    local other = vim.json.decode(h.read(path))
+    other.env = "dev"
+    vim.wait(20) -- (a later mtime)
+    h.write(path, vim.json.encode(other))
+    vim.cmd.edit(f)
+    run_and_wait(function()
+      rest.run_cursor() -- writes the history (recent, last)
+    end)
+    local now = vim.json.decode(h.read(path))
+    assert.equal("dev", now.env)
+    assert.equal("i.http#L1", now.recent[1])
+    assert.equal("dev", rest.current_env())
+    assert.equal("dev", history.env(root))
+  end)
+
+  -- Failures ----------------------------------------------------------------------------------------------------
+
+  it("a transfer that failed after a status line is a failure, as a dependency too (and it runs again)", function()
+    local f = http_file(
+      "moved.http",
+      table.concat({
+        "### Login",
+        "# @name login",
+        "# @timeout 3s",
+        ("POST %s/moved"):format(srv.url),
+        "",
+        "{}",
+        "",
+        "### Me",
+        "# @name me",
+        ("GET %s/me"):format(srv.url),
+        "Authorization: Bearer {{login.response.body.$.token}}",
+      }, "\n")
+    )
+    vim.cmd.edit(f)
+    local api = require("slop.modules.rest.api")
+    local function run(lnum)
+      vim.api.nvim_win_set_cursor(0, { lnum, 0 })
+      local entry
+      api.run(api.request_at_cursor(0), {
+        on_done = function(e)
+          entry = e
+        end,
+      })
+      wait_for(function()
+        return entry ~= nil
+      end)
+      return entry
+    end
+    -- the 302 leads to a dead port: curl fails, with the 302 in its header dump
+    local e = run(4)
+    assert.matches("onnect", e.err)
+    assert.equal(302, e.res.status) -- (shown: its Location says where it went)
+    local win = require("slop.core.ui.scratch").win("rest/result")
+    assert.matches("✗", vim.wo[win].winbar)
+    assert.falsy(vim.wo[win].winbar:find("✓", 1, true))
+    assert.equal(e, select(2, api.results())) -- `fix` can work on it
+    assert.is_nil(api.response(e.req, root)) -- nothing to chain from
+    -- as a dependency: the target is not sent with an unresolved token, the cause is named, login runs again
+    for _ = 1, 2 do
+      e = run(10)
+      assert.matches("^dependency 'login' failed: .*onnect", e.err)
+    end
+    assert.are.same({ "/moved", "/moved", "/moved" }, {
+      srv.requests[1].path,
+      srv.requests[2].path,
+      srv.requests[3].path,
+    })
+    assert.equal(3, #srv.requests)
+  end)
+
+  it("a request that works again is no longer the failed one", function()
+    local f = http_file("again.http", ('### Auth\n# @name auth\nPOST %s/auth\n\n{"pw": "wrong"}\n'):format(srv.url))
+    vim.cmd.edit(f)
+    vim.api.nvim_win_set_cursor(0, { 3, 0 })
+    local api = require("slop.modules.rest.api")
+    run_and_wait(function()
+      rest.run_cursor()
+    end)
+    assert.equal(401, select(2, api.results()).res.status)
+    vim.api.nvim_buf_set_lines(0, 4, 5, false, { '{"pw": "right"}' })
+    run_and_wait(function()
+      rest.run_cursor()
+    end)
+    local last, failed = api.results()
+    assert.equal(200, last.res.status)
+    assert.is_nil(failed) -- `fix` must not send the old 401 with the repaired block
+  end)
+
+  it("the unresolved-variable diagnostic goes away when the request resolves", function()
+    local f = http_file("late.http", "GET {{base}}/me")
+    vim.cmd.edit(f)
+    rest.run_cursor()
+    vim.wait(100)
+    assert.equal(1, #vim.diagnostic.get(0, { severity = vim.diagnostic.severity.ERROR }))
+    h.write(root .. "/http-client.env.json", vim.json.encode({ dev = { base = srv.url } }))
+    run_and_wait(function()
+      rest.run_cursor()
+    end)
+    assert.equal(1, #srv.requests)
+    assert.equal(0, #vim.diagnostic.get(0, { severity = vim.diagnostic.severity.ERROR }))
+  end)
+
+  -- What is shown and sent ------------------------------------------------------------------------------------
+
+  it("the winbar does not show what variables took from .env / private env files, nor secret query values", function()
+    h.write(root .. "/.env", "API_KEY=sk_dotenv_SECRET_123\nPAGE=2\n")
+    h.write(root .. "/http-client.private.env.json", vim.json.encode({ dev = { pw = "PRIVATE PW" } }))
+    local f = http_file(
+      "w.http",
+      ("GET %s/me?api_key={{API_KEY}}&pw={{pw}}&page={{PAGE}}&token=literal123&q=users"):format(srv.url)
+    )
+    vim.cmd.edit(f)
+    run_and_wait(function()
+      rest.run_cursor()
+    end)
+    -- (the request itself has them)
+    assert.equal("api_key=sk_dotenv_SECRET_123&pw=PRIVATE%20PW&page=2&token=literal123&q=users", srv.requests[1].query)
+    local bar = vim.wo[require("slop.core.ui.scratch").win("rest/result")].winbar
+    for _, secret in ipairs({ "sk_dotenv_SECRET_123", "PRIVATE", "literal123" }) do
+      assert.falsy(bar:find(secret, 1, true), secret .. " in the winbar: " .. bar)
+    end
+    -- short values of names that are not sensitive stay readable
+    assert.truthy(bar:find("GET /me?api_key=•••&pw=•••&page=2&token=•••&q=users", 1, true), bar)
+    assert.matches("200", bar)
+  end)
+
+  it("H: every header is a line of the buffer, however many and however long", function()
+    local view = require("slop.modules.rest.view")
+    local headers = { { "Content-Type", "text/plain" } }
+    for i = 1, 60 do
+      headers[#headers + 1] = { ("X-Header-%02d"):format(i), "value-" .. i }
+    end
+    local long = string.rep("long-value-", 40) .. "END"
+    headers[#headers + 1] = { "X-Long", long }
+    local shown
+    local res = { status = 200, reason = "OK", version = "1.1", headers = headers, body = "hi" }
+    view.show({ req = { method = "GET", url = "/x" }, res = res }, function(b)
+      shown = b
+    end)
+    wait_for(function()
+      return shown ~= nil
+    end)
+    assert.are.same({ "hi" }, vim.api.nvim_buf_get_lines(shown, 0, -1, false))
+    view.toggle_headers()
+    local lines = vim.api.nvim_buf_get_lines(shown, 0, -1, false)
+    assert.equal(1 + 62 + 1 + 1, #lines) -- status line, headers, blank line, body
+    assert.equal("HTTP/1.1 200 OK", lines[1])
+    assert.equal("X-Header-01: value-1", lines[3])
+    assert.equal("X-Long: " .. long, lines[63])
+    assert.are.same({ "", "hi" }, { lines[64], lines[65] })
+    -- the next response: its own headers, still above the body
+    res = { status = 404, reason = "Not Found", version = "2", headers = { { "A", "b" } }, body = "no" }
+    view.show({ req = { method = "GET", url = "/y" }, res = res }, function(b)
+      shown = b
+    end)
+    assert.are.same({ "HTTP/2 404 Not Found", "A: b", "", "no" }, vim.api.nvim_buf_get_lines(shown, 0, -1, false))
+    view.toggle_headers()
+    assert.are.same({ "no" }, vim.api.nvim_buf_get_lines(shown, 0, -1, false))
+  end)
+
+  it("on the wire: a JSON body is labelled as JSON, a multipart body has CRLF line endings", function()
+    local f = http_file(
+      "wire.http",
+      table.concat({
+        "### json",
+        ("POST %s/echo/json"):format(srv.url),
+        "",
+        '{"a": 1}',
+        "",
+        "### multipart",
+        ("POST %s/echo/up"):format(srv.url),
+        "Content-Type: multipart/form-data; boundary=B",
+        "",
+        "--B",
+        'Content-Disposition: form-data; name="a"',
+        "",
+        "1",
+        "--B--",
+      }, "\n")
+    )
+    vim.cmd.edit(f)
+    for _, lnum in ipairs({ 2, 7 }) do
+      vim.api.nvim_win_set_cursor(0, { lnum, 0 })
+      run_and_wait(function()
+        rest.run_cursor()
+      end)
+    end
+    assert.equal("application/json", srv.requests[1].headers["content-type"])
+    assert.equal('{"a": 1}', srv.requests[1].body)
+    assert.equal('--B\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--B--\r\n', srv.requests[2].body)
   end)
 end)

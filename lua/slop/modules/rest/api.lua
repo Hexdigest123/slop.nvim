@@ -19,10 +19,11 @@ end
 
 ---@class slop.rest.State
 local S = {
-  responses = {}, ---@type table<string, table<string, slop.rest.Response>>  root -> name -> response
+  responses = {}, ---@type table<string, table<string, slop.rest.Response>>  root -> rkey(request) -> response
   prompts = {}, ---@type table<string, table<string, string>>                root -> var -> last answer
   results = {}, ---@type table<string, table>                                root -> last entry {req, resolved, res, err}
   failed = {}, ---@type table<string, table>                                 root -> last failed entry
+  last = {}, ---@type table<string, {req: slop.rest.Request, fp: slop.rest.Fingerprint}>  root -> last run (session)
   handle = nil, ---@type slop.rest.RunHandle?
   seq = 0,
 }
@@ -47,6 +48,22 @@ end
 local function responses(root)
   S.responses[root] = S.responses[root] or {}
   return S.responses[root]
+end
+
+--- Key of a named request in the response store: its file and its name. Two files may each have a `login`
+--- (prod.http, staging.http): by name alone, one's token would be sent to the other's server.
+---@param req slop.rest.Request
+---@return string
+local function rkey(req)
+  return (req.file or "[buffer]") .. "\n" .. req.name
+end
+
+--- Stored response of a request (the last one that completed; nil for unnamed requests).
+---@param req slop.rest.Request
+---@param root? string
+---@return slop.rest.Response?
+function M.response(req, root)
+  return req.name and responses(root or M.root())[rkey(req)] or nil
 end
 
 --- Effective env name for a root: the persisted selection, else "dev" when it exists.
@@ -120,24 +137,62 @@ end
 ---@param req slop.rest.Request
 ---@param root string
 ---@param prompt table<string, string>
+---@param find? fun(name: string, from: slop.rest.Request): slop.rest.Request?  request `name` as `from` means it
+---  (default: lookup(): the same file first, then the root)
 ---@return slop.rest.VarCtx
-function M.ctx(req, root, prompt)
+function M.ctx(req, root, prompt, find)
   local c = cfg()
   local env = require("slop.modules.rest.env")
   local file = env_file(req)
-  local envvars = env.load(file, root, M.current_env(root, { file = file }))
+  local envvars, _, private = env.load(file, root, M.current_env(root, { file = file }))
   local dot = env.dotenv(file, root, c.env_file)
+  local found = {} ---@type table<string, slop.rest.Request|false>
   return {
     prompt = prompt,
     file = require("slop.modules.rest.parser").file_vars(parsed_of(req), req),
     env = envvars,
+    private = private,
     dotenv = dot,
     process = c.process_env,
     dynamic = c.dynamic,
+    secrets = {},
     response = function(name)
-      return responses(root)[name]
+      -- the response of the request this name means HERE, not of any request of that name
+      if found[name] == nil then
+        local r ---@type slop.rest.Request?
+        if name == req.name then
+          r = req -- (a self reference: its own previous response)
+        elseif find then
+          r = find(name, req)
+        else
+          r = lookup(name, req, root)
+        end
+        found[name] = r or false
+      end
+      return found[name] and M.response(found[name], root) or nil
     end,
   }
+end
+
+--- The values of a variable context that must stay off the screen (result winbar), longest first: prompt answers
+--- and what came from .env, a private env file or the process environment. Like ai.secret_values(), short values
+--- of names that are not sensitive are kept (`PORT=3000`: no secret, and hiding every "true" garbles the line).
+---@param secrets? slop.rest.Secret[]
+---@return string[]
+local function hidden(secrets)
+  local sensitive = require("slop.modules.rest.ai").sensitive
+  local out, seen = {}, {}
+  for _, s in ipairs(secrets or {}) do
+    local min = (s.source == "dotenv" or s.source == "process") and not sensitive(s.name) and 6 or 3
+    if #s.value >= min and not seen[s.value] then
+      seen[s.value] = true
+      out[#out + 1] = s.value
+    end
+  end
+  table.sort(out, function(a, b)
+    return #a > #b
+  end)
+  return out
 end
 
 local function label(req)
@@ -241,15 +296,64 @@ local function resolve_opts(root, ctx)
     timeout = c.timeout,
     follow_redirects = c.follow_redirects,
     -- nil (no jar) when the root is not writable
-    cookie_jar = c.cookies and history().state_file(root, "cookies.txt") or false,
+    cookie_jar = c.cookies and history().cookie_jar(root) or false,
     insecure = c.insecure,
     headers = c.headers,
   }
 end
 
+--- Parse a buffer (unsaved edits count).
+---@param buf integer
+---@return slop.rest.File
+local function parse_buf(buf)
+  local name = api.nvim_buf_get_name(buf)
+  local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
+  local parsed = require("slop.modules.rest.parser").parse(lines, name ~= "" and vim.fs.normalize(name) or nil)
+  if name == "" then
+    -- no file to re-read later: the buffer's variables and requests (dependencies) travel with each request
+    for _, r in ipairs(parsed.requests) do
+      r._vars, r._requests, r._buf = parsed.vars, parsed.requests, buf
+    end
+  end
+  return parsed
+end
+
+--- The request `req` as it is NOW in its file (or in its unnamed buffer): edits apply, and a request that moved
+--- is found again (history.locate()). nil when it is gone, or cannot be told from another one: a rerun must
+--- never send a different request.
+---@param req slop.rest.Request
+---@param fp? slop.rest.Fingerprint  taken when it ran (default: of `req` alone)
+---@return slop.rest.Request?
+function M.relocate(req, fp)
+  local parsed
+  if req.file then
+    parsed = discover().parse(req.file)
+  elseif req._buf and api.nvim_buf_is_loaded(req._buf) and api.nvim_buf_get_name(req._buf) == "" then
+    parsed = parse_buf(req._buf)
+  else
+    return req -- its unnamed buffer is gone: what ran is all there is
+  end
+  return history().locate(parsed.requests, fp or history().fingerprint(req))
+end
+
+--- Do two finished entries belong to the same request?
+---@param a table
+---@param b table
+---@return boolean
+local function same_request(a, b)
+  local ra, rb = a.req, b.req
+  if ra.file ~= rb.file then
+    return false
+  end
+  if ra.name or rb.name then
+    return ra.name == rb.name
+  end
+  return ra.line == rb.line or (a.fp ~= nil and b.fp ~= nil and a.fp.sig == b.fp.sig)
+end
+
 ---@class slop.rest.RunOpts
 ---@field root? string
----@field on_done? fun(entry: table)   final entry {req, resolved?, res?, err?, env?, root}
+---@field on_done? fun(entry: table)   final entry {req, resolved?, res?, err?, env?, root, fp}
 ---@field show? boolean                 show in the result view (default true)
 
 --- Run one request (plus its missing dependencies first).
@@ -266,13 +370,21 @@ function M.run(req, opts)
   local seq = S.seq
   local env = M.current_env(root, { file = env_file(req) })
 
+  -- one resolution per name and file for the whole run (the plan and every {{name.response...}})
+  local names = {} ---@type table<string, {[1]: slop.rest.Request?, [2]: string?}>
+  local function find(name, from)
+    local key = (from.file or "[buffer]") .. "\n" .. name
+    if not names[key] then
+      names[key] = { lookup(name, from, root) }
+    end
+    return names[key][1], names[key][2]
+  end
+
   local plan, perr = require("slop.modules.rest.chain").plan(req, {
-    lookup = function(name, from)
-      return lookup(name, from, root)
-    end,
+    lookup = find,
     has_response = function(r)
       -- a failed response (>= 400) does not satisfy a dependency: it runs again
-      local res = r.name and responses(root)[r.name]
+      local res = M.response(r, root)
       return res ~= nil and (res.status or 0) < 400
     end,
     file_vars = function(r)
@@ -280,15 +392,27 @@ function M.run(req, opts)
     end,
   })
 
+  -- what identifies each request later (rerun, last, fix), taken from the files as they are now
+  local fps = {} ---@type table<slop.rest.Request, slop.rest.Fingerprint>
+  local function fingerprint(r)
+    fps[r] = fps[r] or history().fingerprint(r, parsed_of(r).requests)
+    return fps[r]
+  end
+  for _, r in ipairs(plan or { req }) do
+    fingerprint(r)
+  end
+
   local function finish(entry)
     if seq ~= S.seq then
       return
     end
     S.handle = nil
-    entry.env, entry.root = env, root
+    entry.env, entry.root, entry.fp = env, root, fingerprint(entry.req)
     S.results[root] = entry
     if entry.err or (entry.res and entry.res.status >= 400) then
       S.failed[root] = entry
+    elseif S.failed[root] and same_request(S.failed[root], entry) then
+      S.failed[root] = nil -- it works now: `fix` must not bring up the old failure
     end
     if show then
       view.show(entry)
@@ -302,7 +426,8 @@ function M.run(req, opts)
     log().notify(perr --[[@as string]], vim.log.levels.ERROR)
     return finish({ req = req, err = perr })
   end
-  history().touch(root, req)
+  S.last[root] = { req = req, fp = fingerprint(req) }
+  history().touch(root, req, fingerprint(req))
 
   local i = 0
   local function step()
@@ -325,11 +450,12 @@ function M.run(req, opts)
         log().notify("request cancelled (prompt)", vim.log.levels.INFO)
         return
       end
-      local resolved, err = require("slop.modules.rest.runner").resolve(r, resolve_opts(root, M.ctx(r, root, answers)))
+      local ctx = M.ctx(r, root, answers, find)
+      local resolved, err = require("slop.modules.rest.runner").resolve(r, resolve_opts(root, ctx))
+      local b = buf_of(r.file)
       if not resolved then
         local msg = ("%s: %s"):format(label(r), err)
         log().notify(msg, vim.log.levels.ERROR)
-        local b = buf_of(r.file)
         if b then
           M.lint(b, {
             { lnum = r.line - 1, col = 0, severity = vim.diagnostic.severity.ERROR, message = err, source = "slop" },
@@ -337,12 +463,17 @@ function M.run(req, opts)
         end
         return finish({ req = r, err = msg })
       end
+      if b and #vim.diagnostic.get(b, { namespace = diag_ns(), severity = vim.diagnostic.severity.ERROR }) > 0 then
+        M.lint(b) -- it resolves now: the "unresolved variable" of an earlier run is over
+      end
+      local hide = hidden(ctx.secrets)
       local id = history().id(r, root)
       events.emit("rest", "Request", { id = id, name = r.name, method = resolved.method })
       if show then
         view.running({
           req = r,
           resolved = resolved,
+          hide = hide,
           env = env,
           root = root,
           running = is_target and true or ("dependency " .. label(r)),
@@ -352,31 +483,32 @@ function M.run(req, opts)
         if seq ~= S.seq then
           return
         end
-        if res and r.name then
-          responses(root)[r.name] = res
+        -- (not what arrived of a transfer that failed: half a body is no response to chain from)
+        if res and not rerr and r.name then
+          responses(root)[rkey(r)] = res
         end
         events.emit("rest", "Response", {
           id = id,
           name = r.name,
           status = res and res.status or 0,
           time_ms = res and res.time_ms or 0,
-          ok = res ~= nil and res.status < 400,
+          ok = res ~= nil and rerr == nil and res.status < 400,
         })
         if rerr then
           local msg = rerr.message
           if not is_target then
             msg = ("dependency '%s' failed: %s"):format(label(r), msg)
           end
-          return finish({ req = r, resolved = resolved, err = msg })
+          return finish({ req = r, resolved = resolved, hide = hide, res = res, err = msg })
         end
         if is_target then
-          return finish({ req = r, resolved = resolved, res = res })
+          return finish({ req = r, resolved = resolved, hide = hide, res = res })
         end
         if res.status >= 400 then
           -- the target would only fail on {{name.response...}} (or use a failed login): stop and show why
           local msg = vim.trim(("dependency '%s' failed: HTTP %d %s"):format(label(r), res.status, res.reason or ""))
           log().notify(msg, vim.log.levels.ERROR)
-          return finish({ req = r, resolved = resolved, res = res, err = msg })
+          return finish({ req = r, resolved = resolved, hide = hide, res = res, err = msg })
         end
         step()
       end)
@@ -386,22 +518,6 @@ function M.run(req, opts)
 end
 
 -- Entry points ------------------------------------------------------------------------------------
-
---- Parse a buffer (unsaved edits count).
----@param buf integer
----@return slop.rest.File
-local function parse_buf(buf)
-  local name = api.nvim_buf_get_name(buf)
-  local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
-  local parsed = require("slop.modules.rest.parser").parse(lines, name ~= "" and vim.fs.normalize(name) or nil)
-  if name == "" then
-    -- no file to re-read later: the buffer's variables and requests (dependencies) travel with each request
-    for _, r in ipairs(parsed.requests) do
-      r._vars, r._requests = parsed.vars, parsed.requests
-    end
-  end
-  return parsed
-end
 
 --- Request under the cursor of an http buffer.
 ---@param buf? integer
@@ -456,27 +572,34 @@ function M.run_cmd(name)
   M.pick()
 end
 
---- Rerun the last request (re-read from its file: edits and fresh dynamic values apply).
+--- Rerun the last request (re-read from its file: edits and fresh dynamic values apply). The request is found
+--- again by what it is (history.locate()), never by its line number alone; when it cannot be told from the others
+--- any more, nothing is sent.
 function M.last()
   local root = M.root()
-  local last = history().last(root)
+  local mem = S.last[root]
+  if mem then
+    -- this session's last run: also when it came from an unnamed buffer (nothing on disk points to that one)
+    if mem.req.file then
+      discover().invalidate(root, mem.req.file)
+    end
+    local found = M.relocate(mem.req, mem.fp)
+    if not found then
+      local where = mem.req.file and require("slop.core.project").relpath(mem.req.file, root) or "its buffer"
+      log().notify(("last request not found in %s"):format(where), vim.log.levels.ERROR)
+      return
+    end
+    return M.run(found, { root = root })
+  end
+  local last, buffer = history().last(root)
   if not last then
-    log().notify("no request has been run yet", vim.log.levels.WARN)
+    local msg = buffer and "the last request ran in an unnamed buffer that is gone" or "no request has been run yet"
+    log().notify(msg, vim.log.levels.WARN)
     return
   end
   local file = last.file:sub(1, 1) == "/" and last.file or vim.fs.joinpath(root, last.file)
   discover().invalidate(root, file)
-  local parsed = discover().parse(file)
-  local found
-  for _, r in ipairs(parsed.requests) do
-    if last.name and r.name == last.name then
-      found = r
-      break
-    end
-  end
-  if not found then
-    found = require("slop.modules.rest.parser").at(parsed, last.line or 1)
-  end
+  local found = history().locate(discover().parse(file).requests, last)
   if not found then
     log().notify(("last request not found in %s"):format(last.file), vim.log.levels.ERROR)
     return
@@ -557,7 +680,7 @@ function M.pick()
     end,
     preview = function(it)
       local lines = M.block_lines(it.req)
-      local res = it.req.name and responses(root)[it.req.name]
+      local res = M.response(it.req, root)
       if res then
         table.insert(
           lines,
@@ -633,28 +756,31 @@ end
 function M.open_cookies()
   local root = M.root()
   local path = require("slop.core.project").dir({ root = root }, "state", "rest", "cookies.txt")
-  if not vim.uv.fs_stat(path) then
+  local st = vim.uv.fs_lstat(path)
+  if not st then
     log().notify("cookie jar is empty", vim.log.levels.INFO)
+    return
+  end
+  if st.type ~= "file" then
+    -- (a link shipped by a repository would open whatever it points to)
+    log().notify(("%s is no regular file: not opened"):format(path), vim.log.levels.WARN)
     return
   end
   vim.cmd.split(vim.fn.fnameescape(path))
 end
 
---- Rerun what the result view shows.
+--- Rerun what the result view shows (its file is re-read: edits apply). Like last(): rather nothing than another
+--- request.
 function M.rerun_view()
   local e = require("slop.modules.rest.view").current()
   if not (e and e.req) then
     return M.last()
   end
-  local req = e.req
-  if req.file then
-    local parsed = discover().parse(req.file)
-    for _, r in ipairs(parsed.requests) do
-      if (req.name and r.name == req.name) or (not req.name and r.line == req.line) then
-        req = r
-        break
-      end
-    end
+  local req = M.relocate(e.req, e.fp)
+  if not req then
+    local where = e.req.file and vim.fs.basename(e.req.file) or "its buffer"
+    log().notify(("the shown request is no longer in %s: run it from there"):format(where), vim.log.levels.ERROR)
+    return
   end
   -- the project of the shown request (env, cookie jar, responses), not the cwd's
   M.run(req, { root = e.root })
@@ -676,7 +802,7 @@ end
 
 --- Forget stored responses (all roots).
 function M.reset()
-  S.responses, S.prompts, S.results, S.failed = {}, {}, {}, {}
+  S.responses, S.prompts, S.results, S.failed, S.last = {}, {}, {}, {}, {}
 end
 
 return M

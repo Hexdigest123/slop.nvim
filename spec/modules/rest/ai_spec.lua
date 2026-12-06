@@ -28,6 +28,18 @@ describe("rest ai (pure helpers)", function()
         { "Accept", "*/*" },
       })
     )
+    -- a literal token is no scheme word: with a variable behind it, it is still a secret
+    assert.are.same(
+      { "Authorization: <redacted>", "X-Api-Key: <redacted>", "X-Api-Key: {{key}}" },
+      ai.mask_headers({
+        { "Authorization", "Bearer abc123 {{suffix}}" },
+        { "X-Api-Key", "literalKEY{{n}}" },
+        { "X-Api-Key", "{{key}}" },
+      })
+    )
+    assert.equal("Authorization: <redacted>", ai.mask_text("Authorization: Bearer abc123 {{suffix}}"))
+    assert.is_true(ai.sensitive("cvv"))
+    assert.is_true(ai.sensitive("cardCvc"))
   end)
 
   it("mask_text() masks JSON fields, header lines and file vars", function()
@@ -100,6 +112,149 @@ describe("rest ai (pure helpers)", function()
     assert.are.same({ "GET /a" }, ai.extract("```\nGET /a\n```"))
     assert.are.same({ "GET /x" }, ai.extract("<slop:http>\nGET /x\n</slop:http>"))
     assert.are.same({ "GET /plain" }, ai.extract("\nGET /plain\n\n"))
+  end)
+
+  it("mask_text() masks numbers, and every value inside an array or object, of sensitive JSON keys", function()
+    local out = ai.mask_text(
+      '{"amount": 100, "card": {"pin": 4321, "otp": 987654}, "tokens": ["tok-A", "tok-B"], '
+        .. '"token": {"value": "tok-C", "ttl": 60, "scopes": ["read"]}, "name": "ann", "retries": 3}'
+    )
+    for _, s in ipairs({ "4321", "987654", "tok-A", "tok-B", "tok-C", "60", "read" }) do
+      assert.falsy(out:find(s, 1, true), s .. " leaked:\n" .. out)
+    end
+    -- (a number travels as a quoted placeholder: the JSON the AI reads stays JSON)
+    assert.truthy(out:find('"card": {"pin": "<redacted>", "otp": "<redacted>"}', 1, true), out)
+    assert.truthy(out:find('"tokens": ["<redacted>", "<redacted>"]', 1, true), out)
+    assert.truthy(out:find('"token": {"value": "<redacted>", "ttl": "<redacted>", "scopes": ["<redacted>"]}', 1, true))
+    assert.truthy(out:find('{"amount": 100, ', 1, true), out)
+    assert.truthy(out:find('"name": "ann", "retries": 3}', 1, true), out)
+    -- pretty-printed: the container spans lines, every line stays a line
+    local pretty = '{\n  "credentials": {\n    "user": "ann",\n    "code": "s3cr3t"\n  },\n  "page": 2\n}'
+    assert.equal(
+      '{\n  "credentials": {\n    "user": "<redacted>",\n    "code": "<redacted>"\n  },\n  "page": 2\n}',
+      ai.mask_text(pretty)
+    )
+    -- {{variables}} reveal nothing, wherever they are (a literal between two of them does)
+    local tpl = '{"pin": {{pin}}, "token": {"value": "{{t}}", "n": {{$randomInt 1 9}}}, "password": "{{pw}}"}'
+    assert.equal(tpl, ai.mask_text(tpl))
+    assert.equal('{"password": "<redacted>"}', ai.mask_text('{"password": "{{a}}hunter2{{b}}"}'))
+    -- schemas and code (OpenAPI files, handlers): an object under a sensitive name describes the field
+    local schema = '"password": {"type": "string", "minLength": 8}, "pin": 1234'
+    assert.equal(
+      '"password": {"type": "string", "minLength": 8}, "pin": "<redacted>"',
+      ai.mask_text(schema, { shallow = true })
+    )
+  end)
+
+  it("mask_text() masks XML elements, quoted pairs, indented name: value lines and multipart fields", function()
+    local text = table.concat({
+      "<login><user>ann</user><wsse:Password Type=\"t\">hunter2-xml</wsse:Password><token>{{t}}</token></login>",
+      'Set-Cookie-Like: a=1; password="hunter2-q"; token=\'tok-q\'',
+      "auth:",
+      "  password: hunter2-yaml",
+      "  user: ann",
+      "--B",
+      'Content-Disposition: form-data; name="password"',
+      "",
+      "hunter2-multipart",
+      "--B",
+      'Content-Disposition: form-data; name="comment"',
+      "",
+      "hello",
+      "--B--",
+    }, "\n")
+    local out = ai.mask_text(text)
+    for _, s in ipairs({ "hunter2-xml", "hunter2-q", "tok-q", "hunter2-yaml", "hunter2-multipart" }) do
+      assert.falsy(out:find(s, 1, true), s .. " leaked:\n" .. out)
+    end
+    local lines = vim.split(out, "\n", { plain = true })
+    assert.equal(14, #lines)
+    assert.equal(
+      '<login><user>ann</user><wsse:Password Type="t"><redacted></wsse:Password><token>{{t}}</token></login>',
+      lines[1]
+    )
+    assert.equal("  password: <redacted>", lines[4])
+    assert.equal("  user: ann", lines[5])
+    assert.equal("<redacted>", lines[9])
+    assert.equal("hello", lines[13])
+  end)
+
+  it("masking keeps a line a line: an unterminated string ends with its line, layers cannot merge lines", function()
+    -- a missing closing quote (the very typo `fix` is asked about)
+    local typo = '{\n  "password": "hunter2,\n  "user": "ann"\n}'
+    assert.equal('{\n  "password": "<redacted>\n  "user": "ann"\n}', ai.mask_text(typo))
+    -- a secrets provider that masks through the closing quote: its span and the JSON rule's are merged per line
+    local secrets = require("slop.core.secrets")
+    secrets.register({
+      name = "greedy",
+      spans = function(_, lines, first_row)
+        local out = {}
+        for i, l in ipairs(lines) do
+          local _, e = l:find('"password": "', 1, true)
+          if e then
+            out[#out + 1] = { row = first_row + i - 1, col = e, end_col = #l }
+          end
+        end
+        return out
+      end,
+    })
+    local body = table.concat({
+      "{",
+      '  "email": "ann@example.com",',
+      '  "password": "hunter2",',
+      '  "remember": true,',
+      '  "device": "laptop"',
+      "}",
+    }, "\n")
+    local out = ai.redact(body, "/nowhere/login.http")
+    secrets.unregister("greedy")
+    assert.are.same({
+      "{",
+      '  "email": "ann@example.com",',
+      '  "password": "<redacted>',
+      '  "remember": true,',
+      '  "device": "laptop"',
+      "}",
+    }, vim.split(out, "\n", { plain = true }))
+  end)
+
+  it("restore() puts the masked values back into an answer", function()
+    local block = {
+      "POST http://x/pay?api_key=QUERYKEY",
+      "Authorization: Bearer abc.def",
+      "X-Api-Key: k-123",
+      "",
+      '{"amount": 100, "pin": 4321, "tokens": ["t-1", "t-2"], "password": "hunter2",}',
+    }
+    local masked, values = ai.mask_lines(block)
+    for _, l in ipairs(masked) do
+      for _, s in ipairs({ "QUERYKEY", "abc.def", "k-123", "4321", "t-1", "t-2", "hunter2" }) do
+        assert.falsy(l:find(s, 1, true), s .. " in " .. l)
+      end
+    end
+    -- the answer: the block as the AI saw it, with a changed URL and without the trailing comma
+    local answer = vim.deepcopy(masked)
+    answer[1] = "POST http://x/payments?api_key=<redacted>"
+    answer[5] = (answer[5]:gsub(",}", "}"))
+    local out, lost = ai.restore(answer, block, masked, values)
+    assert.equal(0, lost)
+    assert.are.same({
+      "POST http://x/payments?api_key=QUERYKEY",
+      "Authorization: Bearer abc.def", -- (a line that came back as it was sent is the original line)
+      "X-Api-Key: k-123",
+      "",
+      '{"amount": 100, "pin": 4321, "tokens": ["t-1", "t-2"], "password": "hunter2"}',
+    }, out)
+    -- the AI quoted or unquoted a number's placeholder, or repeats a header in a request it added
+    local odd = { '{"pin": <redacted>}', "Authorization: <redacted>", "Authorization: <redacted>" }
+    assert.are.same(
+      { '{"pin": 4321}', "Authorization: Bearer abc.def", "Authorization: Bearer abc.def" },
+      (ai.restore(odd, block, masked, values))
+    )
+    -- a placeholder the block never had stays as it is, and is counted
+    local kept, n = ai.restore({ "X-New-Token: <redacted>" }, block, masked, values)
+    assert.are.same({ "X-New-Token: <redacted>" }, kept)
+    assert.equal(1, n)
   end)
 end)
 
@@ -407,6 +562,213 @@ describe("rest ai gen/fix", function()
     msg = chat_reqs[2].messages[1].content
     assert.matches("truncated", msg)
     assert.truthy(#msg < ai.MAX_CONTEXT + 4096, #msg)
+  end)
+
+  --- An AI that returns the request block exactly as it got it, changed by `edit`.
+  local function echo_ai(edit)
+    require("slop.core.registry").service = function()
+      return {
+        chat = function(req)
+          chat_reqs[#chat_reqs + 1] = req
+          local block = req.messages[1].content:match("```http\n(.-)\n```")
+          vim.schedule(function()
+            req.on_done("```http\n" .. edit(block) .. "\n```", nil)
+          end)
+          return { cancel = function() end }
+        end,
+      }
+    end
+  end
+
+  it("fix: the placeholders of the answer become the user's values again (never `<redacted>` in the file)", function()
+    local f = root .. "/pay.http"
+    h.write(
+      f,
+      table.concat({
+        "@apiToken = tok_live_9f8e7d",
+        "",
+        "### Pay",
+        "# @name pay",
+        "POST http://x/pay?api_key=QUERYKEY123",
+        "Authorization: Bearer literal-token",
+        "Content-Type: application/json",
+        "",
+        '{"amount": 100, "card": {"pin": 4321, "otp": 987654}, "password": "hunter2",}',
+        "",
+      }, "\n")
+    )
+    local req = require("slop.modules.rest.discover").parse(f).requests[1]
+    require("slop.modules.rest.api")._state.failed[root] = { req = req, err = "HTTP 400" }
+    echo_ai(function(block)
+      return (block:gsub(",}", "}"))
+    end)
+    require("slop").rest.fix()
+    wait_diff()
+    local msg = chat_reqs[1].messages[1].content
+    for _, secret in ipairs({ "QUERYKEY123", "literal-token", "4321", "987654", "hunter2" }) do
+      assert.falsy(msg:find(secret, 1, true), secret .. " leaked:\n" .. msg)
+    end
+    assert.truthy(chat_reqs[1].system:find("keep every `<redacted>` exactly where it is", 1, true))
+    -- what is previewed: the block with the user's values, and the one real change
+    assert.are.same({
+      "### Pay",
+      "# @name pay",
+      "POST http://x/pay?api_key=QUERYKEY123",
+      "Authorization: Bearer literal-token",
+      "Content-Type: application/json",
+      "",
+      '{"amount": 100, "card": {"pin": 4321, "otp": 987654}, "password": "hunter2"}',
+    }, diff_calls[1].lines)
+    assert.falsy(vim.iter(notes):any(function(n)
+      return n.msg:find("could not be mapped back", 1, true) ~= nil
+    end))
+  end)
+
+  it("fix: the block sent for an ordinary login request keeps its lines and fields", function()
+    local f = root .. "/login.http"
+    local body = {
+      "{",
+      '  "email": "ann@example.com",',
+      '  "password": "hunter2",',
+      '  "remember": true,',
+      '  "device": "laptop"',
+      "}",
+    }
+    h.write(f, "### Login\n# @name login\nPOST http://x/login\n\n" .. table.concat(body, "\n") .. "\n")
+    local req = require("slop.modules.rest.discover").parse(f).requests[1]
+    require("slop.modules.rest.api")._state.failed[root] = { req = req, err = "HTTP 404" }
+    echo_ai(function(block)
+      return (block:gsub("/login", "/api/login"))
+    end)
+    require("slop").rest.fix()
+    wait_diff()
+    local sent = vim.split(chat_reqs[1].messages[1].content:match("```http\n(.-)\n```"), "\n", { plain = true })
+    assert.equal(10, #sent) -- ###, @name, request line, blank, 6 body lines: no line merged, none dropped
+    assert.falsy(table.concat(sent, "\n"):find("hunter2", 1, true))
+    assert.equal('  "password": "<redacted>",', sent[7]) -- (the closing quote is no part of the secret)
+    assert.equal('  "remember": true,', sent[8])
+    assert.equal('  "device": "laptop"', sent[9])
+    assert.equal("}", sent[10])
+    assert.equal('  "password": "hunter2",', diff_calls[1].lines[7])
+    assert.equal("POST http://x/api/login", diff_calls[1].lines[3])
+  end)
+
+  it("fix under the cursor works from the request's latest run, not from a failure it recovered from", function()
+    local f = root .. "/again.http"
+    h.write(f, "### Order\n# @name order\nPOST http://x/orders\n\n{\"qty\": 2}\n")
+    vim.cmd.edit(f)
+    vim.api.nvim_win_set_cursor(0, { 3, 0 })
+    local S = require("slop.modules.rest.api")._state
+    local req = require("slop.modules.rest.api").request_at_cursor(0)
+    local old = { status = 400, reason = "Bad Request", headers = {}, body = "qty must be a number" }
+    S.failed[root] = { req = req, res = old }
+    S.results[root] = { req = req, res = { status = 201, reason = "Created", headers = {}, body = '{"id": 7}' } }
+    answer = "```http\n### Order\n# @name order\nPOST http://x/orders\n\n{\"qty\": 3}\n```"
+    require("slop").rest.fix()
+    wait_diff()
+    local msg = chat_reqs[1].messages[1].content
+    assert.matches("201 Created", msg)
+    assert.falsy(msg:find("qty must be a number", 1, true), msg)
+  end)
+
+  it("fix does not touch the lines another request has moved to (the failed one was edited away)", function()
+    local f = root .. "/moved.http"
+    h.write(f, "###\nGET http://x/broken\n\n###\nDELETE http://x/other\n")
+    local req = require("slop.modules.rest.discover").parse(f).requests[1]
+    local api = require("slop.modules.rest.api")
+    api._state.failed[root] =
+      { req = req, err = "HTTP 404", fp = require("slop.modules.rest.history").fingerprint(req, { req }) }
+    -- the failed request is deleted: the DELETE block is now where it was
+    h.write(f, "###\nDELETE http://x/other\n\n###\nPUT http://x/more\n")
+    require("slop").rest.fix()
+    vim.wait(100)
+    assert.equal(0, #chat_reqs)
+    assert.truthy(vim.iter(notes):any(function(n)
+      return n.msg:find("no longer in moved.http", 1, true) ~= nil
+    end))
+  end)
+
+  it("fix_message() masks the response body before it cuts it: no first half of a secret is sent", function()
+    local ai = require("slop.modules.rest.ai")
+    local secret = "S3CR3T-" .. string.rep("z", 40) .. "-END"
+    local body = string.rep("x", ai.MAX_BODY - 20) .. " echo:" .. secret .. string.rep("y", 500)
+    local entry = {
+      req = { warnings = {}, file = root .. "/x.http" },
+      res = { status = 400, headers = {}, body = body },
+    }
+    local msg, mask = ai.fix_message(entry, { "GET http://x/a?k=" .. secret }, { secret })
+    assert.falsy(msg:find("S3CR3T", 1, true))
+    assert.matches("truncated", msg)
+    -- (the block: masked line by line, with what each placeholder stands for)
+    assert.are.same({ "GET http://x/a?k=<redacted>" }, mask.lines)
+    assert.equal(secret, mask.values[1][1].text)
+  end)
+
+  --- An AI that answers when `answer_now()` is called.
+  local function slow_ai()
+    local pending
+    require("slop.core.registry").service = function()
+      return {
+        chat = function(req)
+          pending = function()
+            req.on_done(ANSWER, nil)
+          end
+          return { cancel = function() end }
+        end,
+      }
+    end
+    return function()
+      assert(pending, "no AI request was made")()
+    end
+  end
+
+  it("gen: an answer that arrives after the user moved on does not take their window", function()
+    local answer_now = slow_ai()
+    local path = root .. "/src/api.ts"
+    h.write(path, "export async function GET() {\n  return 1\n}\n")
+    vim.cmd.edit(path)
+    local srcwin = vim.api.nvim_get_current_win()
+    require("slop").rest.gen({ mode = "code" })
+    -- meanwhile the user works in another file, in a split
+    h.write(root .. "/notes.md", "notes\n")
+    vim.cmd("split " .. vim.fn.fnameescape(root .. "/notes.md"))
+    local win, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+    answer_now()
+    wait_diff()
+    assert.equal(win, vim.api.nvim_get_current_win())
+    assert.equal(buf, vim.api.nvim_win_get_buf(win))
+    assert.equal(path, vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(srcwin)))
+    -- the preview is shown beside, and said to be
+    local target = diff_calls[1].buf
+    assert.equal(root .. "/requests.http", vim.api.nvim_buf_get_name(target))
+    assert.not_equal(-1, vim.fn.bufwinid(target))
+    assert.truthy(vim.iter(notes):any(function(n)
+      return n.msg:find("the preview is in requests.http", 1, true) ~= nil
+    end))
+  end)
+
+  it("gen: an answer that arrives while the user types waits for normal mode", function()
+    local answer_now = slow_ai()
+    local path = root .. "/src/api.ts"
+    h.write(path, "export async function GET() {\n  return 1\n}\n")
+    vim.cmd.edit(path)
+    require("slop").rest.gen({ mode = "code" })
+    -- (insert mode cannot be held in a headless spec: the mode the module asks for is what counts)
+    local get_mode = vim.api.nvim_get_mode
+    vim.api.nvim_get_mode = function()
+      return { mode = "i", blocking = false }
+    end
+    local ok, err = pcall(function()
+      answer_now()
+      vim.wait(100)
+      assert.equal(0, #diff_calls)
+      assert.equal(path, vim.api.nvim_buf_get_name(0)) -- the keys still to come stay in this buffer
+    end)
+    vim.api.nvim_get_mode = get_mode
+    assert(ok, err)
+    vim.api.nvim_exec_autocmds("ModeChanged", { pattern = "i:n" })
+    wait_diff()
+    assert.equal(root .. "/requests.http", vim.api.nvim_buf_get_name(0))
   end)
 
   it("fix without any failure warns", function()

@@ -66,24 +66,26 @@ function M.resolve(req, opts)
 
   local url = exp(req.url)
   local headers = {}
-  local has = {}
+  local has = {} ---@type table<string, string>  lower-cased name -> value
   for _, h in ipairs(req.headers or {}) do
     local name, value = exp(h[1]), exp(h[2])
     if name:lower() == "authorization" then
       value = M.basic_auth(value)
     end
     headers[#headers + 1] = { name, value }
-    has[name:lower()] = true
+    has[name:lower()] = value
   end
   for name, value in pairs(opts.headers or {}) do
     if not has[name:lower()] then
       headers[#headers + 1] = { name, exp(value) }
+      has[name:lower()] = headers[#headers][2]
     end
   end
 
   local body
   if req.body then
     local base = req.file and vim.fs.dirname(req.file) or vim.fn.getcwd()
+    local multipart = (has["content-type"] or ""):lower():match("^%s*multipart/") ~= nil
     local parts = {}
     for _, line in ipairs(vim.split(req.body, "\n", { plain = true })) do
       local inc = line:match("^<%s+(%S.-)%s*$")
@@ -94,12 +96,25 @@ function M.resolve(req, opts)
         if not text then
           return nil, "body include not found: " .. inc
         end
-        parts[#parts + 1] = (text:gsub("\n$", ""))
+        -- (a multipart part is the file byte for byte: a binary file may end with a newline byte of its own)
+        parts[#parts + 1] = multipart and text or (text:gsub("\n$", ""))
       else
         parts[#parts + 1] = exp(line)
       end
     end
-    body = table.concat(parts, "\n")
+    if multipart then
+      -- boundaries and part headers end with CRLF (RFC 2046), whatever the line endings of the .http file:
+      -- most servers reject a multipart body with bare LF
+      body = table.concat(parts, "\r\n") .. "\r\n"
+    else
+      body = table.concat(parts, "\n")
+    end
+    -- curl labels every --data body application/x-www-form-urlencoded: a JSON body is no form data (it only has
+    -- to start like JSON: one with a syntax error is still meant as JSON)
+    local json = body:match('^%s*{%s*["}]') or body:match('^%s*%[%s*[%[{"%d%-tfn%]]')
+    if json and not has["content-type"] then
+      headers[#headers + 1] = { "Content-Type", "application/json" }
+    end
   end
 
   if #missing > 0 then
@@ -141,7 +156,8 @@ end
 --- Pure: curl argv (without "curl") and stdin for a resolved request.
 ---@param r slop.rest.Resolved
 ---@param files {headers: string, body: string}  temp files for -D / -o
----@param opts? {follow?: string}  redirect flag for custom methods (see follow_flag(); default "-L")
+---@param opts? {follow?: string, jar?: string}  follow: redirect flag for custom methods (see follow_flag();
+---  default "-L"); jar: the -b/-c argument when it is not r.cookie_jar itself (see execute())
 ---@return string[] args, string? stdin
 function M.build_args(r, files, opts)
   local args = { "-sS", "--globoff" }
@@ -154,15 +170,21 @@ function M.build_args(r, files, opts)
   elseif custom then
     vim.list_extend(args, { "-X", r.method })
   end
-  local has_cookie, compressed = false, false
+  local has_cookie, compressed, has_length = false, false, false
   for _, h in ipairs(r.headers) do
     local name = h[1]:lower()
     if name == "cookie" then
       has_cookie = true
     elseif name == "accept-encoding" then
       compressed = true
+    elseif name == "content-length" then
+      has_length = true
     end
     vim.list_extend(args, { "-H", h[2] == "" and (h[1] .. ";") or (h[1] .. ": " .. h[2]) })
+  end
+  if r.body == nil and not has_length and (r.method == "POST" or r.method == "PUT" or r.method == "PATCH") then
+    -- without data curl sends no Content-Length at all: servers answer 411 Length Required
+    vim.list_extend(args, { "-H", "Content-Length: 0" })
   end
   if compressed then
     -- the server may now answer gzip/br/...: let curl decode the body (the request's own header is kept)
@@ -179,11 +201,13 @@ function M.build_args(r, files, opts)
   if r.timeout and r.timeout > 0 then
     vim.list_extend(args, { "--max-time", ("%g"):format(r.timeout / 1000) })
   end
-  if r.cookie_jar then
-    if not has_cookie then
-      vim.list_extend(args, { "-b", r.cookie_jar })
+  local jar = opts and opts.jar or r.cookie_jar
+  if jar then
+    -- curl takes a -b argument with "=" in it as cookie DATA ("name=value"), not as a file: it would be sent
+    if not has_cookie and not jar:find("=", 1, true) then
+      vim.list_extend(args, { "-b", jar })
     end
-    vim.list_extend(args, { "-c", r.cookie_jar })
+    vim.list_extend(args, { "-c", jar })
   end
   if r.insecure then
     args[#args + 1] = "-k"
@@ -259,13 +283,21 @@ M.REASONS = {
 ---@field is_active fun(self: slop.rest.RunHandle): boolean
 
 --- Execute a resolved request. on_done(res, err) exactly once on the main loop (not called after cancel()).
+--- `err` means the request failed (curl exited with an error). `res` is then what arrived before the failure, if
+--- anything of the request's own response did (the 302 of a redirect to a dead host, a body cut off half-way): it
+--- is there to be looked at, it is no successful response.
 ---@param r slop.rest.Resolved
 ---@param on_done fun(res: slop.rest.Response?, err: slop.rest.RunError?)
 ---@return slop.rest.RunHandle
 function M.execute(r, on_done)
   local base = vim.fn.tempname()
   local files = { headers = base .. ".h", body = base .. ".b" }
-  local args, stdin = M.build_args(r, files, { follow = M.follow_flag() })
+  local jar, cwd = r.cookie_jar, nil
+  if jar and jar:find("=", 1, true) then
+    -- (see build_args(): "=" makes a -b argument cookie data) the jar is named relative to its own directory
+    cwd, jar = vim.fs.dirname(jar), vim.fs.basename(jar)
+  end
+  local args, stdin = M.build_args(r, files, { follow = M.follow_flag(), jar = jar })
   local project = require("slop.core.project")
   local done = false
   local function cleanup()
@@ -276,6 +308,7 @@ function M.execute(r, on_done)
   local limit = r.timeout or 30000
   local handle = require("slop.core.http").curl(args, {
     stdin = stdin,
+    cwd = cwd,
     -- backstop in case curl hangs past --max-time; `# @timeout 0` means no limit at all
     timeout = limit > 0 and limit + 5000 or nil,
     on_exit = function(code, stdout, stderr, signal)
@@ -283,8 +316,10 @@ function M.execute(r, on_done)
         return
       end
       done = true
-      if r.cookie_jar then
-        -- curl writes the jar with the umask (usually 0644): session cookies stay private
+      local jar_stat = r.cookie_jar and vim.uv.fs_lstat(r.cookie_jar)
+      if jar_stat and jar_stat.type == "file" then
+        -- curl writes the jar with the umask (usually 0644): session cookies stay private (never through a
+        -- symbolic link: chmod follows it)
         vim.uv.fs_chmod(r.cookie_jar, 384)
       end
       local ok_meta, meta = pcall(vim.json.decode, stdout or "", { luanil = { object = true, array = true } })
@@ -300,12 +335,20 @@ function M.execute(r, on_done)
         return on_done(nil, { kind = "curl", message = msg, code = code })
       end
       local status, reason, version, headers = M.parse_headers(hdr)
-      if code ~= 0 and status == 0 then
-        local msg = meta.errormsg or vim.trim(stderr or "")
+      local failure ---@type slop.rest.RunError?
+      if code ~= 0 then
+        -- a status line in the dump does not make a failed transfer a response ("✓ 302 Found" for a redirect
+        -- to a dead host, a satisfied dependency with half a body)
+        local msg = type(meta.errormsg) == "string" and meta.errormsg or vim.trim(stderr or "")
         if msg == "" then
           msg = "curl exited with code " .. tostring(code)
         end
-        return on_done(nil, { kind = code == -1 and "spawn" or "curl", message = msg, code = code })
+        failure = { kind = code == -1 and "spawn" or "curl", message = msg, code = code }
+        -- nothing of the request's own response: no status line at all, or only a proxy's answer to CONNECT
+        -- (curl's response_code stays 0: TLS failed inside the tunnel)
+        if status == 0 or tonumber(meta.response_code) == 0 then
+          return on_done(nil, failure)
+        end
       end
       status = tonumber(meta.response_code) or status
       local ctype = meta.content_type
@@ -327,8 +370,7 @@ function M.execute(r, on_done)
         size = tonumber(meta.size_download) or #body,
         content_type = type(ctype) == "string" and ctype or nil,
         url = type(meta.url_effective) == "string" and meta.url_effective or r.url,
-        curl_error = code ~= 0 and (meta.errormsg or stderr) or nil,
-      }, nil)
+      }, failure)
     end,
   })
   return {
