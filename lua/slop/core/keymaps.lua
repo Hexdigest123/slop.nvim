@@ -10,9 +10,10 @@
 ---     plugin/slop.lua; the rest when the module loads.
 ---   * `ft = { ... }`: buffer-local in buffers of those filetypes (applied on FileType + already-open buffers).
 ---   * `buffer = true`: buffer-local, created only when the module calls `keymaps.apply_buf(module, buf)`.
----   * `fallthrough = true` (insert-mode style): rhs returning `false` falls through to the previous mapping
----     of the lhs (e.g. nvim-cmp) or to the native key. Mapped directly on the lhs. Its `<Plug>` runs the
----     handler and does nothing when it returns false.
+---   * `fallthrough = true` (insert-mode style): rhs returning `false` falls through to the mapping the lhs had
+---     before (the user's own, or a plugin's) or to the native key. Mapped directly on the lhs; the rhs gets the
+---     lhs as its argument. Its `<Plug>` runs the handler (without argument) and does nothing when it returns
+---     false. Applied again, the mapping is kept as it is (refresh() follows changed keys).
 ---
 --- Handlers installed by apply() only run while their module is loaded and enabled: mappings outlive
 --- `:Slop modules disable` and failed setups, and must not keep running a torn-down module.
@@ -46,6 +47,7 @@ local api = vim.api
 local applied = {} ---@type table<string, {mode: string, lhs: string, rhs: string}[]>  global maps per module
 local resolved = {} ---@type table<string, slop.ResolvedKeymap[]>
 local ft_autocmds = {} ---@type table<string, integer[]>  FileType autocmds of ft keymaps per module
+local module_maps = {} ---@type table<string, table<string, table>>  fall-through maps per module, by name/mode/buffer
 
 --- `<Plug>(slop-<module>-<name>)`; "_" and "." become "-".
 ---@param module string
@@ -118,17 +120,50 @@ end
 
 -- Fall-through ---------------------------------------------------------------------------------
 
-local ours = setmetatable({}, { __mode = "k" }) ---@type table<function, table>
+---@class slop.keymaps.Fallthrough     one fall-through mapping
+---@field mode string
+---@field lhs string
+---@field key string                   raw keys of the lhs
+---@field buf? integer                 nil: a global mapping
+---@field cb fun()                     the mapped callback
+---@field handler fun(lhs: string): boolean?
+---@field captured? table              the mapping it replaced when it was set (keymap dict)
+---@field retired? boolean             replaced by a newer one, or its key was given up: it only passes the key on
+---@field name? string                 keymap name, for a module's keymap (apply())
+
+local ours = setmetatable({}, { __mode = "k" }) ---@type table<function, slop.keymaps.Fallthrough>
 local running = {} ---@type table<function, true>  fall-through callbacks handing their key over right now
 
+-- key codes (keycodes.h): a chord is K_SPECIAL KS_MODIFIER <modifier mask> <key>
+local K_SPECIAL, KS_MODIFIER = "\128", "\252"
+local MOD_ALT, MOD_META = 0x08, 0x10
+local TWIN = "<Plug>(slop-fallthrough)"
+
+--- Keys in typeahead format (vim.keycode(), nvim_replace_termcodes()) to the front of the typeahead.
 ---@param keys string
 ---@param remap boolean
 local function feed(keys, remap)
   api.nvim_feedkeys(keys, remap and "mi" or "ni", false)
 end
 
+--- Keys as an <expr> mapping returns them without `replace_keycodes`: special keys are key codes already, the
+--- rest is escaped for the typeahead the way Vim does it.
+---@param keys string
+---@param remap boolean
+local function feed_raw(keys, remap)
+  api.nvim_feedkeys(keys, remap and "mi" or "ni", true)
+end
+
 local function norm(lhs)
   return vim.keycode(lhs)
+end
+
+--- A rhs in <> notation (as keymap dicts have it) as typeahead. Not vim.keycode(): that reads its argument as a
+--- lhs, where "#1" at the start is <F1>.
+---@param rhs string
+---@return string
+local function termcodes(rhs)
+  return api.nvim_replace_termcodes(rhs, false, true, true)
 end
 
 --- First mapping of raw keys `key` in `buf` (buffer-local first) or global, except those `skip(m)` rejects.
@@ -144,25 +179,39 @@ local function lookup(mode, key, buf, skip)
   return (buf and find(api.nvim_buf_get_keymap(buf, mode))) or find(api.nvim_get_keymap(mode))
 end
 
-local function slop_fallthrough(m)
-  return m.callback ~= nil and ours[m.callback] ~= nil
-end
-
---- The mapping a fall-through map replaces when it is set (kept to hand over to). Never a slop fall-through map:
---- that would be its own old version when a module is set up again.
-local function replaced(mode, lhs, buf)
-  return lookup(mode, norm(lhs), buf, slop_fallthrough)
+--- The mapping of raw keys `key` in one scope: buffer-local in `buf`, or global.
+---@param mode string
+---@param key string
+---@param buf? integer
+---@return table?
+local function slot(mode, key, buf)
+  for _, m in ipairs(buf and api.nvim_buf_get_keymap(buf, mode) or api.nvim_get_keymap(mode)) do
+    if norm(m.lhs) == key then
+      return m
+    end
+  end
 end
 
 local function handing_over(m)
   return m.callback ~= nil and running[m.callback] ~= nil
 end
 
---- The mapping of `lhs` a pressed fall-through hands over to: the next one, buffer-local before global, also a
---- slop fall-through map (a commit message's `<C-y>` hands over to the AI completion's global one), but none
---- that is handing over already (not itself: no loops).
-local function previous(mode, lhs, buf)
-  return lookup(mode, norm(lhs), buf, handing_over)
+--- The mapping a pressed fall-through hands over to when it replaced none itself. For a buffer-local one: the
+--- global mapping of the key, looked up now (it may be (re)defined later; also a slop fall-through map: a commit
+--- message's `<C-y>` hands over to the AI completion's global one), but none that is handing over already.
+--- Never the mapping in its own scope: that is the fall-through itself, or a mapping that wraps it. nvim-cmp maps
+--- its keys over the mapping it finds and calls that one as its fallback: handed the key back, it would call the
+--- fall-through again, without end.
+---@param mode string
+---@param key string
+---@param buf? integer
+---@return table?
+local function previous(mode, key, buf)
+  if not buf then
+    return nil
+  end
+  local m = slot(mode, key, nil)
+  return m and not handing_over(m) and m or nil
 end
 
 --- Does another mapping (in `buf` or global, not the one with callback `self`) start with raw `key` and go on?
@@ -179,21 +228,27 @@ local function continued(mode, key, buf, self)
   return (buf ~= nil and scan(api.nvim_buf_get_keymap(buf, mode))) or scan(api.nvim_get_keymap(mode))
 end
 
---- The next typed key (raw). nil when 'timeout' is set and nothing came within 'timeoutlen': Vim stops
---- waiting for a longer mapping then too.
+--- The next typed key, in typeahead format like a lhs (getcharstr() gives special keys as key codes). nil when
+--- 'timeout' is set and nothing came within 'timeoutlen': Vim stops waiting for a longer mapping then too.
 ---@return string?
 local function next_key()
-  if not vim.o.timeout then
-    local ok, c = pcall(vim.fn.getcharstr)
-    return ok and c or "\3"
-  end
   local c = ""
-  vim.wait(vim.o.timeoutlen, function()
-    local ok, k = pcall(vim.fn.getcharstr, 0)
+  if not vim.o.timeout then
+    local ok, k = pcall(vim.fn.getcharstr)
     c = ok and k or "\3"
-    return c ~= ""
-  end, 5)
-  return c ~= "" and c or nil
+  else
+    vim.wait(vim.o.timeoutlen, function()
+      local ok, k = pcall(vim.fn.getcharstr, 0)
+      c = ok and k or "\3"
+      return c ~= ""
+    end, 5)
+  end
+  if c == "" then
+    return nil
+  elseif c == "\27" or c == "\3" then
+    return c
+  end
+  return norm(vim.fn.keytrans(c))
 end
 
 --- Count and register the key was typed with (Normal and Visual mode), for keys handed over by feeding.
@@ -207,51 +262,126 @@ local function typed_prefix()
   return vim.v.count > 0 and (p .. vim.v.count) or p
 end
 
-local function run_previous(prev, lhs)
-  if not prev then
-    feed(typed_prefix() .. norm(lhs), false)
+--- The key of a single ALT (META) chord without the modifier (`<M-w>` -> "w", `<A-CR>` -> <CR>), else nil.
+---@param key string  raw keys
+---@return string?
+local function alt_key(key)
+  if key:sub(1, 2) ~= K_SPECIAL .. KS_MODIFIER then
+    return nil
+  end
+  local mod, rest = key:byte(3), key:sub(4)
+  if mod ~= MOD_ALT and mod ~= MOD_META then
+    return nil
+  end
+  if rest:sub(1, 1) == K_SPECIAL then
+    return #rest == 3 and rest or nil -- a special key (<M-F5>)
+  end
+  local char = rest:gsub("\128\254X", "\128") -- (a K_SPECIAL byte inside the character is escaped)
+  return vim.fn.strchars(char) == 1 and rest or nil
+end
+
+--- Run the key as if it had no mapping.
+---@param lhs string
+local function native(lhs)
+  local key = norm(lhs)
+  local alt = alt_key(key)
+  if alt and api.nvim_get_mode().mode:sub(1, 1) ~= "t" then
+    -- |i_META|: a typed ALT chord without a mapping acts like <Esc>{key}, in every mode but Terminal. Vim does
+    -- that for typed keys only: fed, the chord would insert its bare key (`<M-w>` types "w").
+    feed("\27" .. alt, true)
     return
   end
+  feed(typed_prefix() .. key, false)
+end
+
+--- Run a mapping that has a string rhs the way Vim does (an <expr> evaluated in its own script, <silent> and
+--- <script> honoured): a copy of it under a private <Plug> is fed. Evaluated here and fed as keys, the special
+--- keys of an <expr> result came out as text ("\<Down>" typed "kd").
+---@param mode string
+---@param prev table  keymap dict
+local function run_rhs(mode, prev)
+  local twin = vim.deepcopy(prev)
+  twin.lhs, twin.lhsraw, twin.lhsrawalt = TWIN, norm(TWIN), nil
+  twin.buf, twin.buffer = nil, 0
+  if pcall(vim.fn.mapset, mode, false, twin) then
+    feed(typed_prefix() .. norm(TWIN), true)
+    return
+  end
+  -- (mapset() refused the dict: feed the rhs, which is right for a plain one)
   local remap = prev.noremap ~= 1
-  if prev.callback then
+  if prev.expr ~= 1 then
+    feed(typed_prefix() .. termcodes(prev.rhs), remap)
+    return
+  end
+  -- (the expression is the rhs as Vim stores it: without the <> notation and typeahead escaping of the dict)
+  local ok, res = pcall(api.nvim_eval, (termcodes(prev.rhs):gsub("\128\254X", "\128")))
+  if ok and type(res) == "string" and res ~= "" then
+    if prev.replace_keycodes == 1 then
+      feed(typed_prefix() .. termcodes(res), remap)
+    else
+      feed_raw(typed_prefix() .. res, remap)
+    end
+  end
+end
+
+---@param mode string
+---@param prev table?  keymap dict; nil: the native key
+---@param lhs string
+local function run_previous(mode, prev, lhs)
+  if not prev then
+    native(lhs)
+  elseif prev.callback then
     local res = prev.callback()
     if prev.expr == 1 and type(res) == "string" and res ~= "" then
-      feed(typed_prefix() .. (prev.replace_keycodes == 1 and norm(res) or res), remap)
+      -- as Vim treats an <expr> result: <> notation only with replace_keycodes, else the keys are key codes
+      local remap = prev.noremap ~= 1
+      if prev.replace_keycodes == 1 then
+        feed(typed_prefix() .. termcodes(res), remap)
+      else
+        feed_raw(typed_prefix() .. res, remap)
+      end
     end
   elseif prev.rhs and prev.rhs ~= "" then
-    local rhs = prev.rhs
-    if prev.expr == 1 then
-      rhs = api.nvim_eval(rhs)
-    end
-    feed(typed_prefix() .. norm(rhs), remap)
+    run_rhs(mode, prev)
   end
   -- (an empty rhs is <Nop>: the key was disabled on purpose, so nothing runs, not even the native key)
 end
 
---- Map `lhs` so that `handler()` runs first; when it returns `false` the key falls through to the mapping
---- that existed before (captured now, or looked up when pressed) or to the native key, with its count.
---- When other mappings go on from `lhs` (a review's buffer-local `gr` and the 0.11+ global `grn`, `grr`, ...)
---- the following keys are read as if this map did not exist: the longest mapping matching them runs, else
---- they are typed natively (`gr{char}`); <Esc>/<C-c> cancels, 'timeoutlen' applies.
+--- Map `lhs` so that `handler(lhs)` runs first; when it returns `false` the key falls through to the mapping
+--- that was there before (kept when this one is set; for a buffer-local one also the key's global mapping,
+--- looked up when pressed) or to the native key, with its count. A mapping set over this one later that calls it
+--- as its fallback (nvim-cmp) is never handed the key back.
+--- With `nowait`, when other mappings go on from `lhs` (a review's buffer-local `gr` and the 0.11+ global `grn`,
+--- `grr`, ...) the following keys are read as if this map did not exist: the longest mapping matching them runs,
+--- else they are typed natively (`gr{char}`); <Esc>/<C-c> cancels, 'timeoutlen' applies. (Without `nowait` Vim
+--- itself has waited for a longer mapping before this one ran.)
 --- The handler runs outside textlock (it may edit the buffer).
 ---@param mode string
 ---@param lhs string
----@param handler fun(): boolean?
+---@param handler fun(lhs: string): boolean?
 ---@param opts {desc: string, buf?: integer, nowait?: boolean}
----@return fun() fallback  call to perform the fall-through manually
+---@return fun() fallback, slop.keymaps.Fallthrough map  fallback: call to perform the fall-through manually
 function M.fallthrough(mode, lhs, handler, opts)
   local buf = opts.buf and (opts.buf == 0 and api.nvim_get_current_buf() or opts.buf) or nil
-  local captured = replaced(mode, lhs, buf)
-  -- keymap dicts hold the buffer id in `buf` (0.12; `buffer` before), 0 for a global map
-  if captured and buf and (captured.buf or captured.buffer) == 0 then
-    captured = nil -- global maps are looked up at press time (may be (re)defined later, e.g. by cmp)
+  local key = norm(lhs)
+  ---@type slop.keymaps.Fallthrough
+  local map = { mode = mode, lhs = lhs, key = key, buf = buf, handler = handler }
+  -- the mapping this one replaces is kept to hand over to
+  local old = slot(mode, key, buf)
+  local mine = old and old.callback and ours[old.callback] or nil
+  if mine then
+    -- its own old version (set again): what that one replaced is still behind this one. The old callback may
+    -- live on in a mapping that wraps it: it only passes the key on from now on.
+    map.captured = mine.captured
+    mine.retired = true
+  else
+    map.captured = old
   end
   local cb
   local function hand_over()
-    local key = norm(lhs)
-    local prev = captured or previous(mode, lhs, buf)
-    if not continued(mode, key, buf, cb) then
-      run_previous(prev, lhs)
+    local prev = map.captured or previous(mode, key, buf)
+    if not (opts.nowait and continued(mode, key, buf, cb)) then
+      run_previous(mode, prev, lhs)
       return
     end
     local typed = key
@@ -271,37 +401,46 @@ function M.fallthrough(mode, lhs, handler, opts)
         if n < #typed then
           feed(typed:sub(n + 1), true)
         end
-        run_previous(m, lhs)
+        run_previous(mode, m, lhs)
         return
       end
     end
     if #typed > #key then
       feed(typed:sub(#key + 1), true)
     end
-    run_previous(prev, lhs)
+    run_previous(mode, prev, lhs)
   end
   local function fallback()
-    local was = running[cb]
+    if running[cb] then
+      -- called back by the mapping the key was handed to (one that wraps this fall-through): no further
+      native(lhs)
+      return
+    end
     running[cb] = true -- (lookups skip it while the key goes on down the chain)
     local ok, err = pcall(hand_over)
-    running[cb] = was
+    running[cb] = nil
     if not ok then
       error(err, 0)
     end
   end
   cb = function()
-    local ok, res = pcall(handler)
-    if not ok then
-      require("slop.core.log").error("keymap %s: %s", lhs, res)
-      res = false
+    local res = false
+    if not map.retired then
+      local ok
+      ok, res = pcall(map.handler, lhs)
+      if not ok then
+        require("slop.core.log").error("keymap %s: %s", lhs, res)
+        res = false
+      end
     end
     if res == false then
       fallback()
     end
   end
-  ours[cb] = { lhs = lhs }
+  map.cb = cb
+  ours[cb] = map
   M.set(mode, lhs, cb, { desc = opts.desc, buf = buf, nowait = opts.nowait })
-  return fallback
+  return fallback, map
 end
 
 --- For `expr = true` mappings: returns a function that calls `handler()` and yields `lhs` (the original key)
@@ -366,6 +505,36 @@ local function define_plug(km)
   vim.keymap.set(km.modes, km.plug, rhs, { desc = "slop: " .. s.desc:gsub("^slop: ", ""), expr = s.expr })
 end
 
+--- Is the mapping of a fall-through still in place: itself, or one that took its key since (wrapping it or not)?
+---@param map slop.keymaps.Fallthrough
+---@return boolean
+local function alive(map)
+  if map.retired or (map.buf and not api.nvim_buf_is_valid(map.buf)) then
+    return false
+  end
+  return slot(map.mode, map.key, map.buf) ~= nil
+end
+
+--- Give up the key of a fall-through: its mapping goes and the one it replaced is back. When another mapping
+--- took the key meanwhile that one stays (it may wrap the fall-through, which only passes the key on from now on).
+---@param map slop.keymaps.Fallthrough
+local function retire(map)
+  map.retired = true
+  if map.buf and not api.nvim_buf_is_valid(map.buf) then
+    return
+  end
+  local m = slot(map.mode, map.key, map.buf)
+  if not (m and m.callback == map.cb) then
+    return
+  end
+  pcall(vim.keymap.del, map.mode, map.lhs, { buf = map.buf })
+  if map.captured then
+    pcall(api.nvim_buf_call, map.buf or api.nvim_get_current_buf(), function()
+      vim.fn.mapset(map.mode, false, map.captured)
+    end)
+  end
+end
+
 local function apply_local(km, buf)
   if not km.lhs then
     return
@@ -373,11 +542,27 @@ local function apply_local(km, buf)
   local rhs = km.spec.rhs
   for _, mode in ipairs(km.modes) do
     if km.spec.fallthrough then
-      M.fallthrough(mode, km.lhs, guarded(km, rhs --[[@as fun(): boolean?]], true), {
-        desc = km.spec.desc,
-        buf = buf,
-        nowait = km.spec.nowait,
-      })
+      local handler = guarded(km, rhs --[[@as fun(): boolean?]], true)
+      local maps = module_maps[km.module] or {}
+      module_maps[km.module] = maps
+      local id = ("%s\0%s\0%d"):format(km.name, mode, buf or 0)
+      local old = maps[id]
+      if old and old.key == norm(km.lhs) and alive(old) then
+        -- applied again (the module enabled again, setup() run again): the mapping stays, with what it replaced
+        -- behind it. Set anew it would take a mapping that wraps it (nvim-cmp's) for the one it replaces.
+        old.handler = handler
+      else
+        if old then
+          retire(old)
+        end
+        local _, map = M.fallthrough(mode, km.lhs, handler, {
+          desc = km.spec.desc,
+          buf = buf,
+          nowait = km.spec.nowait,
+        })
+        map.name = km.name
+        maps[id] = map
+      end
     else
       M.set(mode, km.lhs, type(rhs) == "function" and guarded(km, rhs) or rhs, {
         desc = km.spec.desc,
@@ -406,6 +591,23 @@ function M.apply(module, spec, cfg, opts)
     pcall(api.nvim_del_autocmd, id)
   end
   ft_autocmds[module] = {}
+  -- nor keep the fall-through maps of keys that changed or were turned off
+  local wanted = {}
+  for _, km in ipairs(list) do
+    if km.spec.fallthrough and km.lhs then
+      for _, mode in ipairs(km.modes) do
+        wanted[km.name .. "\0" .. mode] = vim.keycode(km.lhs)
+      end
+    end
+  end
+  for id, map in pairs(module_maps[module] or {}) do
+    if map.buf and not api.nvim_buf_is_valid(map.buf) then
+      module_maps[module][id] = nil
+    elseif wanted[map.name .. "\0" .. map.mode] ~= map.key then
+      retire(map)
+      module_maps[module][id] = nil
+    end
+  end
   for _, km in ipairs(list) do
     local s = km.spec
     define_plug(km)
@@ -462,6 +664,31 @@ end
 ---@return slop.ResolvedKeymap[]
 function M.get(module)
   return resolved[module] or {}
+end
+
+--- Apply a loaded module's keymaps again when a key changed (setup() run again with other `keymaps`): the lhs
+--- maps of the old keys go (what a fall-through one replaced is back), the new keys are mapped. The registry
+--- applies keymaps when a module loads; a module whose keys should follow the config calls this on
+--- `User SlopConfigChanged`.
+---@param module string
+---@param spec slop.ModuleSpec
+---@param cfg table
+---@param opts? {skip_lhs?: table<string, boolean>}
+---@return boolean changed
+function M.refresh(module, spec, cfg, opts)
+  local function keys(list)
+    local out = {}
+    for _, km in ipairs(list) do
+      out[km.name] = km.lhs and vim.keycode(km.lhs) or false
+    end
+    return out
+  end
+  if resolved[module] and vim.deep_equal(keys(resolved[module]), keys(M.resolve(module, spec, cfg))) then
+    return false
+  end
+  M.remove(module)
+  M.apply(module, spec, cfg, opts)
+  return true
 end
 
 --- Remove the global lhs mappings created by apply() for a module.

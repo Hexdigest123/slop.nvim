@@ -242,6 +242,185 @@ describe("keymaps", function()
     assert.equal(1, renamed)
   end)
 
+  it("a mapping set over a fall-through that calls it as its fallback (nvim-cmp) gets the key once", function()
+    local km = require("slop.core.keymaps")
+    local buf = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_set_current_buf(buf)
+    pcall(vim.keymap.del, "i", "<C-e>") -- (an earlier test's own mapping)
+    local handled, wrapped, global = 0, 0, 0
+    --- what cmp.utils.keymap.listen() does: map the key again, with the mapping found there as the fallback
+    local function wrap(lhs, opts)
+      local inner = vim.fn.maparg(lhs, "i", false, true).callback
+      vim.keymap.set("i", lhs, function()
+        wrapped = wrapped + 1
+        inner()
+      end, opts)
+    end
+    -- a global fall-through (the AI completion's dismiss), wrapped by a global mapping
+    km.fallthrough("i", "<C-e>", function()
+      handled = handled + 1
+      return false
+    end, { desc = "global" })
+    wrap("<C-e>", {})
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "", "below" })
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    h.feed("i<C-e><Esc>", "tx") -- (looked up when pressed, the wrapper was handed the key back: stack overflow)
+    assert.are.same({ 1, 1 }, { wrapped, handled })
+    assert.equal("b", vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1], "i_CTRL-E copies the char below")
+    -- a buffer-local one (a commit message's accept), wrapped by a buffer-local mapping: on to the global mapping
+    vim.keymap.set("i", "<C-y>", function()
+      global = global + 1
+    end)
+    km.fallthrough("i", "<C-y>", function()
+      handled = handled + 1
+      return false
+    end, { desc = "local", buf = buf })
+    wrap("<C-y>", { buf = buf })
+    handled, wrapped = 0, 0
+    h.feed("i<C-y><Esc>", "tx")
+    assert.are.same({ 1, 1, 1 }, { wrapped, handled, global })
+    vim.keymap.del("i", "<C-y>")
+  end)
+
+  it("an ALT chord falls through like the unmapped key: <Esc> and the key (i_META), not its bare letter", function()
+    local km = require("slop.core.keymaps")
+    km.fallthrough("i", "<M-w>", function()
+      return false
+    end, { desc = "accept word" })
+    local buf = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_set_current_buf(buf)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "one two three" })
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    h.feed("i<M-w>", "tx")
+    assert.equal("n", vim.api.nvim_get_mode().mode)
+    assert.are.same({ "one two three" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false), "no w typed")
+    assert.are.same({ 1, 4 }, vim.api.nvim_win_get_cursor(0), "<Esc>w")
+    -- the keys Vim puts there are mapped like typed ones
+    local hit = 0
+    vim.keymap.set("n", "w", function()
+      hit = hit + 1
+    end)
+    h.feed("i<M-w>", "tx")
+    assert.equal(1, hit)
+    vim.keymap.del("n", "w")
+  end)
+
+  it("a fall-through runs the mapping it replaced as Vim would: <expr> results, key codes, text", function()
+    local km = require("slop.core.keymaps")
+    local buf = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_set_current_buf(buf)
+    local pos
+    vim.keymap.set("i", "<F9>", function()
+      pos = vim.api.nvim_win_get_cursor(0)
+    end)
+    local function press(lhs)
+      km.fallthrough("i", lhs, function()
+        return false
+      end, { desc = "test" })
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "first", "second line", "third" })
+      vim.api.nvim_win_set_cursor(0, { 2, 0 })
+      h.feed("i" .. lhs .. "<F9><Esc>", "tx")
+      return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    end
+    local same = { "first", "second line", "third" }
+    -- the classic vimrc lines: special keys in a Vimscript <expr> result (were typed as "kd", "@7")
+    vim.cmd([=[inoremap <expr> <C-n> pumvisible() ? "\<C-n>" : "\<Down>"]=])
+    assert.are.same(same, press("<C-n>"))
+    assert.are.same({ 3, 0 }, pos)
+    vim.cmd([=[inoremap <expr> <silent> <C-e> pumvisible() ? "\<C-e>" : "\<End>"]=])
+    assert.are.same(same, press("<C-e>"))
+    assert.are.same({ 2, 11 }, pos)
+    -- text that only looks like a key, and a rhs that only looks like <F1> to a lhs parser
+    vim.cmd([=[inoremap <expr> <C-g> '<lt>CR>x']=])
+    assert.are.same({ "first", "<CR>xsecond line", "third" }, press("<C-g>"))
+    vim.cmd([=[inoremap <C-b> #1 note]=])
+    assert.are.same({ "first", "#1 notesecond line", "third" }, press("<C-b>"))
+    -- a Lua <expr> result without replace_keycodes is raw: a character with a K_SPECIAL byte (0x80) stays whole
+    vim.keymap.set("i", "<C-l>", function()
+      return "À" .. vim.keycode("<Right>") .. "!"
+    end, { expr = true, replace_keycodes = false })
+    assert.are.same({ "first", "Às!econd line", "third" }, press("<C-l>"))
+  end)
+
+  it("without nowait a fall-through does not wait for a longer mapping again (emmet's <C-y>,)", function()
+    local km = require("slop.core.keymaps")
+    vim.keymap.set("i", "<C-y>,", "EMMET")
+    km.fallthrough("i", "<C-y>", function()
+      return false
+    end, { desc = "accept" })
+    local buf = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_set_current_buf(buf)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "abc", "" })
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    -- Vim itself waited for the "," before it ran <C-y>; the <Esc> that follows was read as "cancel" and eaten
+    h.feed("i<C-y><Esc>", "tx")
+    assert.equal("n", vim.api.nvim_get_mode().mode)
+    assert.equal("a", vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1], "i_CTRL-Y copies the char above")
+    h.feed("a<C-y>,<Esc>", "tx")
+    assert.equal("aEMMET", vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1])
+    vim.keymap.del("i", "<C-y>,")
+  end)
+
+  it("apply() again keeps a fall-through and what it replaced; refresh() follows a changed key", function()
+    local km = require("slop.core.keymaps")
+    local seen = {}
+    local spec = {
+      keymaps = {
+        t = {
+          mode = "i",
+          fallthrough = true,
+          desc = "ft",
+          rhs = function(lhs)
+            seen[#seen + 1] = lhs or "plug"
+            return false
+          end,
+        },
+      },
+    }
+    vim.keymap.set("i", "<C-t>", "USER") -- the user's own mapping, there first
+    local buf = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_set_current_buf(buf)
+    local function press(keys)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "" })
+      h.feed("i" .. keys .. "<Esc>", "tx")
+      return vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]
+    end
+    km.apply("again", spec, { keymaps = { t = "<C-t>" } })
+    assert.equal("USER", press("<C-t>"))
+    -- the rhs gets the key that was pressed; through its <Plug> it gets none (and does not fall through)
+    assert.equal("", press("<Plug>(slop-again-t)"))
+    assert.are.same({ "<C-t>", "plug" }, seen)
+    -- applied again (the module enabled again): the user's mapping is still behind the key, the handler runs once
+    seen = {}
+    km.apply("again", spec, { keymaps = { t = "<C-t>" } })
+    assert.equal("USER", press("<C-t>"))
+    assert.are.same({ "<C-t>" }, seen)
+    -- wrapped by another plugin meanwhile (nvim-cmp): applied again it is not set on top of its own wrapper
+    local inner, wrapped = vim.fn.maparg("<C-t>", "i", false, true).callback, 0
+    vim.keymap.set("i", "<C-t>", function()
+      wrapped = wrapped + 1
+      inner()
+    end, { desc = "wrapper" })
+    km.apply("again", spec, { keymaps = { t = "<C-t>" } })
+    assert.equal("wrapper", vim.fn.maparg("<C-t>", "i", false, true).desc)
+    seen = {}
+    assert.equal("USER", press("<C-t>"))
+    assert.are.same({ 1, { "<C-t>" } }, { wrapped, seen })
+    vim.keymap.set("i", "<C-t>", inner, { desc = "slop: ft" }) -- (the wrapper is gone again)
+    -- the key changed (setup() run again): the old key has the user's mapping back, the new one is mapped
+    assert.is_false(km.refresh("again", spec, { keymaps = { t = "<C-t>" } }))
+    assert.is_true(km.refresh("again", spec, { keymaps = { t = "<C-g>" } }))
+    assert.equal("USER", vim.fn.maparg("<C-t>", "i"))
+    assert.equal("slop: ft", vim.fn.maparg("<C-g>", "i", false, true).desc)
+    seen = {}
+    assert.equal("USER", press("<C-t>"))
+    assert.are.same({}, seen)
+    -- turned off: nothing is left on the key
+    assert.is_true(km.refresh("again", spec, { keymaps = { t = false } }))
+    assert.equal("", vim.fn.maparg("<C-g>", "i"))
+    vim.keymap.del("i", "<C-t>")
+  end)
+
   it("every keymap kind gets a <Plug>; a fall-through one does nothing when there is nothing to do", function()
     local km = require("slop.core.keymaps")
     local hits = {}
