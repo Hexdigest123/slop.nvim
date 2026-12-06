@@ -96,6 +96,12 @@ function M.run(cmd)
   if not name then
     return usage()
   end
+  -- `:Slop commit!` is `:Slop! commit` (the bang typed after the module name, as the help of commit shows it)
+  local base = name:match("^(.-)!$")
+  if base and base ~= "" and not M.core[name] then
+    name = base
+    cmd = vim.tbl_extend("force", {}, cmd, { bang = true })
+  end
   local rest = vim.list_slice(cmd.fargs, 2)
   local core = M.core[name]
   if core then
@@ -116,6 +122,16 @@ function M.run(cmd)
   local subname = rest[1]
   local sub = subname and cmds[subname]
   local args = vim.list_slice(rest, 2)
+  if sub and sub.nargs == 0 and #args > 0 then
+    -- a subcommand without arguments followed by more words is the start of the default's text
+    -- (`:Slop edit cancel the timer` is an instruction, not `cancel`)
+    for _, c in pairs(cmds) do
+      if c.default then
+        sub, args, subname = c, rest, nil
+        break
+      end
+    end
+  end
   if not sub then
     for _, c in pairs(cmds) do
       if c.default then
@@ -185,6 +201,9 @@ function M.complete(arg_lead, cmdline, cursor_pos)
     return util.complete_prefix(names, arg_lead)
   end
   local first = words[1]
+  if not M.core[first] then
+    first = first:match("^(.-)!$") or first -- `:Slop commit! ...`
+  end
   local core = M.core[first]
   if core then
     return core.complete and core.complete(arg_lead, vim.list_slice(words, 2), cmdline) or {}

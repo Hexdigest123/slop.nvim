@@ -87,10 +87,16 @@ replaces the default one (to add a glob to `secrets.block`, list the
 defaults too). `log.max_entries` is the number of messages `:Slop log`
 keeps (an integer >= 1). `secrets.block` globs without a "/" match the file
 name, the others match below any directory; a leading `~/` is your home
-directory. `secrets.agent_reads`: "deny"
+directory. Letter case is ignored (`.ENV`, `Secrets.yaml` and `server.PEM`
+are blocked like their lower-case names), and a glob that is not valid is
+reported as an invalid option instead of silently matching nothing.
+`secrets.agent_reads`: "deny"
 (default): ACP agents cannot read blocked files; "allow": slop's own
-`fs/read_text_file` serves them to an agent, with every secret value
-redacted (binary files, with NUL bytes, are still refused). Either way, a
+`fs/read_text_file` serves them to an agent redacted: a file with cloak
+rules of its own by those rules (plus private keys and the token
+detectors), any other blocked file with every value replaced, so that only
+its keys, section names and brackets remain (binary files, with NUL bytes,
+are still refused). Either way, a
 permission request of an agent's own tool that touches a blocked file is
 rejected (with it, the agent would read the file itself, unredacted), and
 agents can never edit, move or delete a blocked file (see
@@ -112,7 +118,10 @@ NAME of another environment variable or a function returning the key: >lua
 A string `api_key` is always a variable name: a key pasted there is
 rejected as an invalid option (and never echoed). The result of an
 `api_key` function is cached for 5 minutes, so a password manager is not
-asked on every keystroke.
+asked on every keystroke. A key is used without the white space around it
+(the line end a command such as `pass show` prints after it). A value with
+white space inside (several lines: a whole password entry) is no key: the
+request fails with a configuration error and nothing of the value is sent.
 
 Invalid options are reported with their path (e.g. `term.layout`) and the
 type of their value, never the value itself; unknown options are reported
@@ -148,9 +157,13 @@ only say so (a key that falls through passes the key on).
 
 A key that falls through (nothing to accept, cursor not in a hunk, ...)
 behaves as if slop had not mapped it: the previous mapping or the native
-key runs, with the count you typed. When other mappings start with that
-key (e.g. Neovim's `grn` behind the diff review's `gr`), the keys you type
-next are matched against them first (<Esc> cancels).
+key runs, with the count you typed. An ALT key (`<M-w>`) falls through as
+<Esc> followed by the key, as Neovim treats an unmapped one. For the diff
+review's keys (`nowait`), when other mappings start with that key (e.g.
+Neovim's `grn` behind `gr`), the keys you type next are matched against
+them first (<Esc> cancels). A key that falls through keeps the mapping it
+wrapped (yours, nvim-cmp's) when its module is disabled and enabled again,
+and a later `setup()` with other keys moves the mappings right away.
 
 slop never maps <Tab> by default.
 
@@ -177,8 +190,11 @@ file is being read fires right after that read.
 The project root is found with `vim.fs.root()` and `project.root_markers`,
 falling back to the current directory. `<root>/.nvim/` holds project files:
 hand-written ones (`commit.md`, `rules.md`) and generated state in
-`<root>/.nvim/state/` (a `.nvim/.gitignore` containing `state/` is written
-when that folder is first created).
+`<root>/.nvim/state/`. slop keeps `state/` ignored in `.nvim/.gitignore`
+whenever it writes state. A `.nvim/.gitignore`, `state/` or `state/<module>`
+that is a symbolic link is not followed: the first is replaced by a regular
+file, the others are refused (a cloned repository could point them at your
+files).
 
 ==============================================================================
 9. SECRETS                                                      *slop-secrets*
@@ -192,13 +208,21 @@ Hiding/revealing cloaks on screen never turns redaction off.
   redact it.
 - Values found by secrets providers (|slop-cloak| rules) are replaced by
   `secrets.placeholder` ("<redacted>"). A provider that errors fails
-  closed: every line it was given is redacted.
-- Private keys (PEM, OpenSSH, PGP: `-----BEGIN ... PRIVATE KEY-----`,
-  `... PRIVATE KEY BLOCK-----`) are redacted wherever the marker is in a
-  line, also one-line escaped keys (`"-----BEGIN PRIVATE KEY-----\n..."` in
-  e.g. a GCP service-account JSON) and text that starts inside a key (slop
-  looks back for the BEGIN line). A mere mention of the marker in code does
-  not redact the rest of the file.
+  closed: every line it was given is redacted. A provider module that is
+  enabled but cannot load (cloak with an invalid option) still redacts with
+  the rules that are valid, see |slop-cloak-secrets|.
+- In a diff, the text git prints after a hunk header's closing `@@` (the
+  nearest "function" line of the file) is dropped: it is a line of the file
+  that no hunk shows.
+- Private keys (PEM, OpenSSH, PGP, SSH2: `-----BEGIN ... PRIVATE KEY-----`,
+  `... PRIVATE KEY BLOCK-----`, `---- BEGIN SSH2 ... PRIVATE KEY ----`) are
+  redacted wherever the marker is in a line, also one-line escaped keys
+  (`"-----BEGIN PRIVATE KEY-----\n..."` in e.g. a GCP service-account
+  JSON), keys written line by line as string literals in code (`"..." +`,
+  `.. "..."`, `b"..."`, `echo '...' >> key`) and text that starts inside a
+  key (slop looks back for the BEGIN line, up to 2000 lines of key
+  material). A mere mention of the marker in code does not redact the rest
+  of the file.
 - Built-in token detectors, for AI text only (not masked on screen), on
   unless `secrets.detectors = false`:
     AWS access key ids       `AKIA` / `ASIA` + 16 characters
@@ -213,7 +237,11 @@ Hiding/revealing cloaks on screen never turns redaction off.
     Google API keys          `AIza` + 35 characters
     JWTs                     three base64url parts: `eyJ...` `.eyJ...` `.sig`
     URL credentials          `scheme://user:PASSWORD@`: the password only
-  A token counts only on its own (not inside a longer word).
+  A token counts only on its own (not inside a longer word). What only
+  refers to a secret is left alone: a variable or placeholder as the URL
+  password (`$VAR`, `${VAR}`, `{{var}}`, `{var}`, `%s`, `<password>`) and an
+  all-lower-case `sk-...` identifier (a CSS class such as
+  `sk-toggleable__label-arrow`).
 
 ==============================================================================
 10. HEALTH                                                       *slop-health*
@@ -241,6 +269,11 @@ Add `lua/slop/modules/<name>/init.lua` returning a spec: >lua
     }
 <
 See `lua/slop/modules/hello/` for a complete example.
+
+A command entry may also set `default = true` (run by `:Slop mine` with no
+or an unknown subcommand) and `nargs = 0` (takes no arguments: when words
+follow it, the whole text goes to the default subcommand instead). The bang
+works both ways: `:Slop! mine run` and `:Slop mine! run` set `cmd.bang`.
 
 A module found on the 'runtimepath' loads on first use (`:Slop mine ...`,
 `require("slop").mine`). Its keymaps, default keys and `<Plug>` mappings

@@ -134,4 +134,56 @@ describe(":Slop", function()
     vim.cmd("Slop log")
     assert.equal("sloplog", vim.bo.filetype)
   end)
+
+  local function cmd_module(seen)
+    require("slop").setup({
+      modules = {
+        bang = {
+          name = "bang",
+          description = "dispatch test",
+          defaults = { enabled = true },
+          setup = function() end,
+          commands = {
+            run = {
+              default = true,
+              impl = function(args, cmd)
+                seen[#seen + 1] = { sub = "run", args = args, bang = cmd.bang }
+              end,
+            },
+            list = {
+              nargs = 0,
+              impl = function(args, cmd)
+                seen[#seen + 1] = { sub = "list", args = args, bang = cmd.bang }
+              end,
+            },
+          },
+        },
+      },
+    })
+  end
+
+  it("`:Slop <module>! ...` is `:Slop! <module> ...`", function()
+    local seen = {}
+    cmd_module(seen)
+    vim.cmd("Slop bang! list")
+    vim.cmd("Slop! bang list")
+    vim.cmd("Slop bang list")
+    assert.are.same({
+      { sub = "list", args = {}, bang = true },
+      { sub = "list", args = {}, bang = true },
+      { sub = "list", args = {}, bang = false },
+    }, seen)
+    assert.are.same({ "list" }, complete("Slop bang! li"))
+  end)
+
+  it("a nargs = 0 subcommand followed by words is the default subcommand's text", function()
+    local seen = {}
+    cmd_module(seen)
+    vim.cmd("Slop bang list all users")
+    vim.cmd("Slop bang list")
+    assert.are.same({
+      { sub = "run", args = { "list", "all", "users" }, bang = false },
+      { sub = "list", args = {}, bang = false },
+    }, seen)
+  end)
 end)

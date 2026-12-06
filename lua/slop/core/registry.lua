@@ -12,6 +12,7 @@ local api = vim.api
 ---@field complete? fun(arg_lead: string, args: string[], cmdline: string): string[]  args = words after the sub
 ---@field desc? string
 ---@field default? boolean  run when `:Slop <module>` is given without a subcommand
+---@field nargs? 0           takes no arguments: followed by words, they are the default subcommand's text
 
 ---@class slop.ModuleSpec
 ---@field name string                     must equal the directory / opts.modules key
@@ -813,6 +814,17 @@ function M.on_config_changed()
   table.sort(off)
   for _, name in ipairs(off) do
     unload(name)
+  end
+  -- keys changed by this setup(): move the loaded modules' mappings now (an invalid config keeps the old ones)
+  for name, st in pairs(state) do
+    if st.status == "loaded" and M.is_enabled(name) and specs[name] then
+      pcall(function()
+        local cfg = config().get(name)
+        if #config().errors(name) == 0 then
+          require("slop.core.keymaps").refresh(name, specs[name], cfg, { skip_lhs = manifest_keys(name) })
+        end
+      end)
+    end
   end
   for name in pairs(specs) do
     if not M.is_loaded(name) then

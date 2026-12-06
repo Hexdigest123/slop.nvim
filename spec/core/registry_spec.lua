@@ -703,4 +703,20 @@ describe("lazy triggers (plugin/slop.lua)", function()
       assert.equal("two", vim.fn.getreg("a"))
     end
   end)
+
+  it("a later setup() with other keys moves a loaded module's mappings", function()
+    local spec = fake("km", {
+      defaults = { enabled = true, keymaps = { go = "<leader>kx" } },
+      keymaps = { go = { mode = "n", desc = "km go", rhs = function() end } },
+    })
+    require("slop").setup({ modules = { km = spec } })
+    assert(registry.load("km"))
+    assert.equal("<Plug>(slop-km-go)", vim.fn.maparg("<leader>kx", "n"))
+    require("slop").setup({ modules = { km = spec }, km = { keymaps = { go = "<leader>ky" } } })
+    assert.equal("", vim.fn.maparg("<leader>kx", "n"))
+    assert.equal("<Plug>(slop-km-go)", vim.fn.maparg("<leader>ky", "n"))
+    -- an invalid config keeps the old keys
+    require("slop").setup({ modules = { km = spec }, km = { keymaps = { go = 5 } } })
+    assert.equal("<Plug>(slop-km-go)", vim.fn.maparg("<leader>ky", "n"))
+  end)
 end)
