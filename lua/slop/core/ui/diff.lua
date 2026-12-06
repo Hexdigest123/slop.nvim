@@ -1173,7 +1173,9 @@ local function flush(buf)
   lost[buf] = nil
   if n then
     local kept = n == 1 and "1 review hunk: it is kept as it is" or (n .. " review hunks: they are kept as they are")
-    local msg = ("another change rewrote the lines of %s now (undo that change to review again)"):format(kept)
+    -- undo brings a given-up hunk back only into a review that is still open
+    local hint = #M.list(buf) > 0 and "undo that change to review again" or "no hunk was left, the review is closed"
+    local msg = ("another change rewrote the lines of %s now (%s)"):format(kept, hint)
     notify(msg, vim.log.levels.WARN)
   end
 end

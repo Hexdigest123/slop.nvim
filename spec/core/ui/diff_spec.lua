@@ -1271,6 +1271,7 @@ describe("core.ui.diff", function()
       end)
       assert.equal(1, #notes)
       assert.matches("1 review hunk", notes[1])
+      assert.matches("undo that change to review again", notes[1])
       assert.is_true(hd:is_active())
       assert.is_true(hd:reject(2))
       assert.same({ "ONE", "two and", "a half", "THREE", "FOUR", "five", "six", "seven", "eight" }, lines(buf))
@@ -1300,6 +1301,20 @@ describe("core.ui.diff", function()
       assert.equal(hd2:hunks()[1], hd2:hunk_at(1))
       assert.is_true(hd2:reject_all())
       assert.same(orig, lines(buf2))
+
+      -- every hunk given up: the review closes, and the message does not promise that undo reopens it
+      local buf3 = new_buf(orig)
+      api.nvim_set_current_buf(buf3)
+      local hd3 = diff.show(buf3, { 0, 8 }, { "one", "TWO", "three", "four", "five", "six", "seven", "eight" })
+      break_undo(buf3)
+      local before = #notes
+      api.nvim_buf_set_lines(buf3, 0, 4, false, { "ONE", "two and", "a half", "THREE", "FOUR" })
+      vim.wait(200, function()
+        return #notes > before
+      end)
+      assert.is_false(hd3:is_active())
+      assert.matches("the review is closed", notes[#notes])
+      assert.is_nil(notes[#notes]:find("undo that change", 1, true))
     end)
 
     it("rows that no longer hold a hunk's text after a rewrite (:sort) are not taken for it", function()
