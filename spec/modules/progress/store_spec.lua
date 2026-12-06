@@ -102,6 +102,17 @@ describe("progress store", function()
     assert.are.same({ "b1", "b2", "a1" }, keys)
   end)
 
+  it("a revived item starts without the percentage of its finished run", function()
+    store.update("a", { origin = "lsp", group = "ra", title = "Indexing", percent = 30 })
+    store.finish("a", "success")
+    assert.equal(100, store.get("a").percent)
+    local item = store.update("a", { title = "Indexing" }) -- begun again while it lingers, no percentage yet
+    assert.equal("running", item.status)
+    assert.is_nil(item.percent, "not the 100 % of the last run")
+    store.update("a", { percent = 10 })
+    assert.equal(10, store.get("a").percent)
+  end)
+
   it("history is a ring of history_size; clear items/history/all", function()
     for i = 1, 5 do
       store.finish("k" .. i, "success", { origin = "native", group = "g" })

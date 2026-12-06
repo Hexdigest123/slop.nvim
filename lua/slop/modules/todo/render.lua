@@ -30,6 +30,8 @@ local FIND_CHUNK = 500 -- rows a jump parses at once
 ---@field items table<integer, slop.todo.DrawItem[]>
 ---@field signed table<integer, integer>              row -> changedtick its sign was reconciled at
 ---@field wins table<integer, string>                 window -> "top:bot" its signs were queued for (this tick)
+---@field queued table<integer, boolean>              rows whose sign update was queued when they were drawn (this tick)
+---@field open table<integer, boolean>                heuristic: a block comment is open at the start of the row
 
 local S = {
   cfg = nil, ---@type table?
@@ -38,6 +40,7 @@ local S = {
   active = false,
   bufs = {}, ---@type table<integer, slop.todo.BufState>
   parsers = {}, ---@type table<integer, string>  buffer -> filetype without a treesitter parser
+  leaders = {}, ---@type table<integer, slop.todo.Leaders>  buffer -> comment leaders of the heuristic
   pending = {}, ---@type table<integer, table<integer, {[1]: integer, [2]: integer}>>  buf -> win -> rows to sign
   ns = nil, ---@type integer?
   ns_sign = nil, ---@type integer?
@@ -105,24 +108,210 @@ local function ts_comment(parser, row, col)
   return false
 end
 
---- 'commentstring' heuristic for buffers without a parser: the comment leader appears before `col`, or the
---- line continues a block comment (" * ..."). Clipped at the block comment end.
+---@class slop.todo.Block
+---@field [1] string     start ("/*")
+---@field [2] string     end ("*/")
+---@field first string   pattern: a line that starts with the start piece
+---@field mid? string    pattern: a line that continues the block (" * ...")
+
+---@class slop.todo.Leaders
+---@field cs string
+---@field com string
+---@field lines string[]           line comment leaders ("//", "#")
+---@field blocks slop.todo.Block[]
+
+--- Comment leaders of a buffer for the heuristic: 'commentstring', and what the filetype's 'comments' adds to it
+--- ("// %s" says nothing about /* */ and /** */, "/* %s */" nothing about PHP's // and #). nil: no comments known.
+---@param buf integer
+---@return slop.todo.Leaders?
+local function leaders(buf)
+  local cs, com = vim.bo[buf].commentstring or "", vim.bo[buf].comments or ""
+  local L = S.leaders[buf]
+  if L and L.cs == cs and L.com == com then
+    return #L.lines + #L.blocks > 0 and L or nil
+  end
+  L = { cs = cs, com = com, lines = {}, blocks = {} }
+  S.leaders[buf] = L
+  local l, r = cs:match("^%s*(.-)%s*%%s%s*(.-)%s*$")
+  if not l or l == "" then
+    return nil -- (a filetype without 'commentstring' has no comments: its 'comments' is the global default)
+  end
+  local seen = {} ---@type table<string, boolean>
+  local function block(s, e, mid)
+    if s ~= "" and e ~= "" and not seen[s .. "\0" .. e] then
+      seen[s .. "\0" .. e] = true
+      L.blocks[#L.blocks + 1] = { s, e, first = "^%s*" .. vim.pesc(s) .. "()", mid = mid }
+    end
+  end
+  if r == "" then
+    L.lines[1], seen[l] = l, true
+  else
+    block(l, r, "^%s*%*+%s")
+  end
+  local default = vim.go.comments
+  if com ~= default then
+    -- what a ftplugin that only extended the default ("comments^=...": java) left of it is no leader of the filetype
+    local inherited = {} ---@type table<string, boolean>
+    if com:find(default, 1, true) then
+      for flags, text in (default .. ","):gmatch("([^:,]*):(.-),") do
+        inherited[text] = not flags:find("[sme]")
+      end
+    end
+    local s ---@type string?  start piece of the three-piece comment being read
+    local mid ---@type string?
+    for flags, text in (com:gsub("\\,", "\1") .. ","):gmatch("([^:,]*):(.-),") do
+      text = text:gsub("\1", ","):gsub("\\\\", "\\")
+      local piece = flags:match("[sme]")
+      local name = vim.trim(text)
+      if flags:find("O", 1, true) or name == "" and piece ~= "m" then
+        piece = "" -- (the alternative pieces for the "O" command, "* -"; nothing to look for)
+      end
+      if piece == "s" then
+        s, mid = text, nil
+      elseif piece == "m" then
+        -- "*" also stands for "**"; blanks (html) say nothing
+        mid = name ~= "" and ("^%s*" .. vim.pesc(name) .. (#name == 1 and "+" or "") .. "%s") or nil
+      elseif piece == "e" then
+        if s then
+          block(s, text, mid)
+        end
+        s, mid = nil, nil
+      elseif piece == nil and not flags:find("f", 1, true) and name ~= ">" and not inherited[text] then
+        -- ("f": list bullets, "n:>": quotes)
+        if not seen[name] then
+          seen[name] = true
+          L.lines[#L.lines + 1] = name
+        end
+      end
+    end
+  end
+  return L
+end
+
+local LOOKBACK = 100 -- rows above a row searched for the line that opens its block comment
+
+--- Does a block comment opened at the start of a line above reach the start of `row`? (Only at the start of a
+--- line: "src/**/*.js" in a string has a "/*" too.) Remembered per row for the buffer's changedtick.
+---@param buf integer
+---@param blocks slop.todo.Block[]
+---@param row integer
+---@return boolean
+local function block_open(buf, blocks, row)
+  local memo = M.buf_state(buf).open
+  local first = math.max(row - LOOKBACK, 0)
+  local walked, res = {}, false
+  local r = row
+  while r > first do
+    local known = memo[r]
+    if known ~= nil then
+      res = known
+      break
+    end
+    walked[#walked + 1] = r
+    local prev = api.nvim_buf_get_lines(buf, r - 1, r, false)[1] or ""
+    local verdict ---@type boolean?  nil: this line neither opens nor closes a block
+    for _, b in ipairs(blocks) do
+      local after = prev:match(b.first)
+      if after then
+        verdict = prev:find(b[2], after, true) == nil
+        break
+      elseif prev:find(b[2], 1, true) then
+        verdict = false
+      end
+    end
+    if verdict ~= nil then
+      res = verdict
+      break
+    end
+    r = r - 1
+  end
+  for _, w in ipairs(walked) do
+    memo[w] = res
+  end
+  return res
+end
+
+--- Heuristic for text no parser tells comments from: a block comment is open at `col` (started on this line, or
+--- at the start of a line above when `row` is given), a line comment leader appears before `col`, or the line
+--- continues a block comment (" * ..."). Clipped at the block comment end.
 ---@param buf integer
 ---@param line string
 ---@param col integer
+---@param row? integer  0-based row of `line` in `buf`: also look at the lines above
 ---@return boolean, integer?
-function M.heuristic(buf, line, col)
-  local cs = vim.bo[buf].commentstring or ""
-  local l, r = cs:match("^%s*(.-)%s*%%s%s*(.-)%s*$")
-  if not l or l == "" then
+function M.heuristic(buf, line, col, row)
+  local L = leaders(buf)
+  if not L then
     return false
   end
   local before = line:sub(1, col)
-  if not before:find(l, 1, true) and not (r ~= "" and before:match("^%s*%*+%s")) then
-    return false
+  local function clipped(b)
+    local e = line:find(b[2], col + 1, true)
+    return true, e and e - 1 or nil
   end
-  local e = r ~= "" and line:find(r, col + 1, true) or nil
-  return true, e and e - 1 or nil
+  for _, b in ipairs(L.blocks) do
+    local last, init = nil, 1
+    while true do
+      local s, e = before:find(b[1], init, true)
+      if not s then
+        break
+      end
+      -- (not inside a word or a path: the glob "src/**/*.js" has a "/*" too)
+      if s == 1 or not before:sub(s - 1, s - 1):find("[%w_%*/\\%.%-]") then
+        last = e
+      end
+      init = e + 1
+    end
+    -- the last block opened before the keyword is not closed before it
+    if last and not before:find(b[2], last + 1, true) then
+      return clipped(b)
+    end
+  end
+  for _, l in ipairs(L.lines) do
+    if before:find(l, 1, true) then
+      return true
+    end
+  end
+  for _, b in ipairs(L.blocks) do
+    if b.mid and before:match(b.mid) then
+      return clipped(b)
+    end
+  end
+  if row and #L.blocks > 0 and block_open(buf, L.blocks, row) then
+    for _, b in ipairs(L.blocks) do
+      if before:find(b[2], 1, true) then
+        return false -- closed on this line, before the keyword
+      end
+    end
+    return clipped(L.blocks[1])
+  end
+  return false
+end
+
+local commented = {} ---@type table<string, boolean>  language -> its grammar has comment nodes
+
+--- Can the treesitter check ever say yes for `lang`? Markdown's grammar has no comment node: its comments are HTML,
+--- only found when the html parser is installed (it is not bundled with Neovim).
+---@param lang string
+---@return boolean
+local function has_comments(lang)
+  local known = commented[lang]
+  if known == nil then
+    known = true -- (unknown: trust the parser)
+    local ok, info = pcall(vim.treesitter.language.inspect, lang)
+    if ok and type(info) == "table" and type(info.symbols) == "table" then
+      known = false
+      for k, v in pairs(info.symbols) do
+        local name = type(k) == "string" and k or (type(v) == "table" and v[1]) or v
+        if type(name) == "string" and name:find("comment", 1, true) then
+          known = true
+          break
+        end
+      end
+    end
+    commented[lang] = known
+  end
+  return known
 end
 
 ---@class slop.todo.Ctx
@@ -174,9 +363,13 @@ local function comment_at(ctx, row, col, line)
       ctx.parsed = true
       pcall(parser.parse, parser, parse_ranges(ctx.buf, ctx.top or ctx.first, ctx.bot or ctx.last))
     end
-    return ts_comment(parser, row, col)
+    local ok, stop = ts_comment(parser, row, col)
+    if ok or has_comments(parser:lang()) then
+      return ok, stop
+    end
+    -- a grammar that cannot say (markdown without the html parser): the heuristic decides
   end
-  return M.heuristic(ctx.buf, line, col)
+  return M.heuristic(ctx.buf, line, col, row)
 end
 
 -- Per-row results -----------------------------------------------------------------------------
@@ -217,6 +410,8 @@ function M.buf_state(buf)
     items = {},
     signed = st and st.signed or {},
     wins = {},
+    queued = {},
+    open = {},
   }
   S.bufs[buf] = st
   return st
@@ -310,6 +505,27 @@ local function continuation(st, ctx, row, get)
   return c
 end
 
+--- The "wide" badge: one character more on each side of s..e (0-based, end exclusive). A whole character (a
+--- highlight that starts inside a multibyte one is drawn from the next), and never a tab: it is drawn up to 'tabstop'
+--- cells wide.
+---@param line string
+---@param s integer
+---@param e integer
+---@param limit integer  the badge ends here at the latest
+---@return integer, integer
+local function widen(line, s, e, limit)
+  if s > 0 then
+    local from = s - 1 + vim.str_utf_start(line, s) -- first byte of the character before the keyword
+    if line:sub(from + 1, s) ~= "\t" then
+      s = from
+    end
+  end
+  if e < #line and line:sub(e + 1, e + 1) ~= "\t" then
+    e = math.min(e + 1 + vim.str_utf_end(line, e + 1), limit)
+  end
+  return s, e
+end
+
 --- Draw items of a row (keyword badges, comment text, continuation text).
 ---@param st slop.todo.BufState
 ---@param ctx slop.todo.Ctx
@@ -331,7 +547,7 @@ local function row_items(st, ctx, row, get)
       local limit = b[i + 1] and math.min(b[i + 1].col, hit.stop) or hit.stop
       local kstart, kend = hit.col, hit.end_col
       if hc.keyword == "wide" then
-        kstart, kend = math.max(kstart - 1, 0), math.min(kend + 1, limit)
+        kstart, kend = widen(line, kstart, kend, limit)
       end
       if hc.keyword then
         local badge = hc.keyword == "wide" or hc.keyword == "bg"
@@ -473,23 +689,16 @@ local function flush_signs(buf)
   end
 end
 
---- Queue a sign update of the rows `win` shows (one per window, applied on the main loop).
+--- Queue a sign update of rows top..bot of `win` (one flush per buffer, on the main loop after the redraw).
 ---@param win integer
 ---@param buf integer
----@param st slop.todo.BufState
 ---@param top integer
 ---@param bot integer
-local function schedule_signs(win, buf, st, top, bot)
-  -- once per window range and changedtick (st is per changedtick): the range spans closed folds, so it is not
-  -- scanned row by row on every redraw
-  local key = top .. ":" .. bot
-  if st.wins[win] == key then
-    return
-  end
-  st.wins[win] = key
+local function queue_signs(win, buf, top, bot)
   local p = S.pending[buf]
   if p then
-    p[win] = { top, bot }
+    local r = p[win]
+    p[win] = r and { math.min(r[1], top), math.max(r[2], bot) } or { top, bot }
     return
   end
   S.pending[buf] = { [win] = { top, bot } }
@@ -498,9 +707,27 @@ local function schedule_signs(win, buf, st, top, bot)
   end)
 end
 
+--- Queue a sign update of the rows `win` shows.
+---@param win integer
+---@param buf integer
+---@param st slop.todo.BufState
+---@param top integer
+---@param bot integer
+local function schedule_signs(win, buf, st, top, bot)
+  -- once per window range and changedtick (st is per changedtick): the range spans closed folds, so it is not
+  -- scanned row by row on every redraw. Rows that come into view without a new range (a fold opened in a buffer
+  -- that fits the window) are queued when they are drawn, see on_line().
+  local key = top .. ":" .. bot
+  if st.wins[win] == key then
+    return
+  end
+  st.wins[win] = key
+  queue_signs(win, buf, top, bot)
+end
+
 -- Decoration provider -------------------------------------------------------------------------
 
----@type table<integer, {st: slop.todo.BufState, ctx: slop.todo.Ctx, get: fun(row: integer): string}>
+---@type table<integer, {st: slop.todo.BufState, ctx: slop.todo.Ctx, get: fun(row: integer): string, signs: boolean}>
 local drawing = {} -- window -> what on_line draws from, for the current redraw
 
 local function on_win(_, win, buf, top, bot)
@@ -510,10 +737,21 @@ local function on_win(_, win, buf, top, bot)
   end
   local st = M.buf_state(buf)
   if not st.ok then
+    -- no longer drawn (it grew past max_filesize, got a 'buftype'): the signs it was given would stay for good
+    if next(st.signed) then
+      st.signed = {}
+      vim.schedule(function()
+        clear_signs(buf)
+      end)
+    end
     return false
   end
-  drawing[win] =
-    { st = st, ctx = { buf = buf, first = first_row(top), last = bot, top = top, bot = bot }, get = lines_getter(buf) }
+  drawing[win] = {
+    st = st,
+    ctx = { buf = buf, first = first_row(top), last = bot, top = top, bot = bot },
+    get = lines_getter(buf),
+    signs = S.cfg.signs == true,
+  }
   if S.cfg.signs then
     schedule_signs(win, buf, st, top, bot)
   end
@@ -525,6 +763,12 @@ local function on_line(_, win, buf, row)
   local d = drawing[win]
   if not d or d.ctx.buf ~= buf then
     return
+  end
+  local st = d.st
+  if d.signs and st.signed[row] ~= st.tick and not st.queued[row] then
+    -- drawn, but its sign is not of this changedtick: a row that came into view (once per row and tick)
+    st.queued[row] = true
+    queue_signs(win, buf, math.min(d.ctx.top, row), math.max(d.ctx.bot, row))
   end
   local nsh = ns()
   for _, it in ipairs(row_items(d.st, d.ctx, row, d.get)) do
@@ -621,11 +865,11 @@ end
 ---@param buf? integer
 function M.invalidate(buf)
   for b in pairs(buf and { [buf] = true } or S.bufs) do
-    S.bufs[b], S.parsers[b] = nil, nil
+    S.bufs[b], S.parsers[b], S.leaders[b] = nil, nil, nil
     clear_signs(b)
   end
   if not buf then
-    S.parsers = {}
+    S.parsers, S.leaders = {}, {}
   end
 end
 
@@ -672,7 +916,7 @@ function M.start(cfg, kw)
     group = group,
     desc = "slop: todo forget buffer",
     callback = function(ev)
-      S.bufs[ev.buf], S.parsers[ev.buf], S.pending[ev.buf] = nil, nil, nil
+      S.bufs[ev.buf], S.parsers[ev.buf], S.leaders[ev.buf], S.pending[ev.buf] = nil, nil, nil, nil
     end,
   })
   M.refresh()

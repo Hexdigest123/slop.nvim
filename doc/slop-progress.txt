@@ -32,7 +32,9 @@ running tasks grouped by source:
   closes when it is empty,
 - no border, `winblend` 100, not focusable: it never takes the cursor, is
   re-laid out on |VimResized|, 'laststatus' / 'cmdheight' changes and follows
-  you to the current tabpage,
+  you to the current tabpage. Your window options do not apply to it (folds,
+  'scrollbind', 'rightleft'), and its buffer is a scratch buffer that is
+  made anew after a `:bdelete` (`:%bd`),
 - finished tasks are kept in a history (`:Slop progress history`).
 
 There are no default keymaps. The module loads on the first |LspProgress|,
@@ -47,7 +49,11 @@ LSP ~
         (begin / report / end). The group is the client name. Tasks of a
         client that stops before sending `end` are marked cancelled. A
         `title`, `message` or `percentage` the server sends as JSON `null`
-        counts as not sent.
+        counts as not sent; a percentage is shown as an integer from 0 to
+        100. Only a `begin` starts a task: a `report` that arrives after the
+        `end`, or for a token without a pending `begin`, is dropped (nothing
+        would ever end the task it started). A token begun again starts
+        without the percentage of its last run.
 
 Native progress messages ~
         Every |progress-message| (`nvim_echo(..., { kind = "progress" })`),
@@ -55,6 +61,10 @@ Native progress messages ~
         "slop rest"), |vim.pack|, |:checkhealth| and any other plugin. The
         group is the message `source`. Neovim reports a missing percentage
         as 0, so a percentage is only shown when it is above 0.
+        Neovim's own messages (source `nvim`: `"file" 3L, 40B written`) come
+        from code that blocks the editor, so only their final state is a
+        task: a running one could not be drawn before it ended, and a write
+        that fails (|E212|) sends no final message at all.
 
 AI requests ~
         `User SlopAiRequestStarted` / `SlopAiRequestFinished`, emitted by the
@@ -128,6 +138,10 @@ Defaults: >lua
   })
 <
 Spinner styles: `require("slop.core.ui.spinner").styles()`.
+
+A later `setup()` applies at once, also to an open window (`window.border`,
+`zindex`, `winblend`). Tasks of a group it adds to `ignore`, or of a source
+it turns off, are dropped: their events are no longer handled.
 
 From fidget.nvim: `progress.ignore` -> `ignore`, `notification.window.winblend`
 -> `window.winblend`, `progress.display.done_ttl` (seconds) -> `linger` (ms),

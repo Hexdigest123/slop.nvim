@@ -30,8 +30,8 @@ optional `:` may follow the author). `TODO fix` (no colon) and `MYTODO:` are
 not todos. Highlighting, jumps and the project search all use this same rule.
 
 Only comments count: with a treesitter parser for the buffer the keyword
-must sit in a comment node; without one a 'commentstring' heuristic is used
-(|slop-todo-highlighting|).
+must sit in a comment node; without one a heuristic on the filetype's
+'commentstring' and 'comments' is used (|slop-todo-highlighting|).
 
 The module loads on the first file read. Highlights are drawn by a
 decoration provider for the visible rows only, in the redraw that first shows
@@ -114,8 +114,9 @@ too. Without KEYWORDS every keyword is used.
 <
 `highlight.keyword`:
   "wide"  colored badge over the keyword, the author and the `:`, plus one
-          cell on each side (todo-comments' default)
-  "bg"    the same badge without the extra cells
+          character on each side (todo-comments' default); a tab next to
+          the keyword is not part of it
+  "bg"    the same badge without the extra characters
   "fg"    keyword in the group color only
   false   no keyword highlight
 
@@ -178,9 +179,20 @@ Comment check (`highlight.comments_only = true`):
   `*/` of `/* TODO: x */ code` (`code` is not highlighted). Only the rows the
   treesitter highlighter parses anyway are parsed, so todo highlighting
   never makes it re-parse injected languages.
-- Without a parser, the 'commentstring' leader (`--`, `//`, `#`, ...) must
-  appear before the keyword on the same line, or the line must continue a
-  block comment (` * TODO: x`). The text highlight stops at the block end.
+- A grammar without comment nodes cannot say: Markdown's comments are HTML
+  (`<!-- TODO: x -->`), found by the injected `html` parser, which Neovim
+  does not bundle. For such a language the rule for buffers without a parser
+  decides.
+- Without a parser, the comment leaders are those of 'commentstring' and of
+  the filetype's 'comments' (so `/* */`, `/** */` and `//` all count in
+  JavaScript, `//`, `#` and `/* */` in PHP). The keyword is in a comment when
+  - a line comment leader (`--`, `//`, `#`, ...) appears before it on the
+    line, or
+  - a block comment opened before it on the line is not closed before it, or
+  - the line continues a block comment (` * TODO: x`), or
+  - a line above (at most 100 lines up) starts with the block start and no
+    block end follows it.
+  The text highlight stops at the block end.
 
 Multiline: the lines after a todo continue it while they are comments, have
 only the comment leader and blanks before the keyword's column, and their
@@ -192,7 +204,9 @@ text starts past that column:
 <
 Signs are persistent extmarks, updated for the rows each window shows right
 after it is drawn. A change in rows that are not visible (scrolled away or
-inside a closed fold) updates their signs when they come into view.
+inside a closed fold) updates their signs when they come into view. A buffer
+that is no longer highlighted (it grew past `max_filesize`, got a 'buftype')
+loses its signs.
 
 ==============================================================================
 7. PROJECT SEARCH                                           *slop-todo-search*
@@ -214,18 +228,28 @@ search does not check for comments (files are not parsed).
 What still differs between the backends:
 - `search.args` only reach rg (e.g. `--hidden` searches hidden files with rg
   only).
-- Binary files: rg skips a file with a NUL byte anywhere; git grep and the
-  Lua walk look for one in the first 8000 bytes.
+- Binary files: rg stops reading a file at its first NUL byte (todos before
+  it are listed); git grep and the Lua walk skip a file with one in its
+  first 8000 bytes.
 - `.ignore` and `.rgignore` files are only read by rg.
 - A file that is tracked although it matches `.gitignore`: rg skips it, git
   grep and the Lua walk search it.
 - Git submodules: rg searches them, git grep and the Lua walk inside a
   repository do not.
 
-The quickfix list and the picker show lines and messages redacted by
-|slop-secrets| (`<redacted>`), like the text sent to AI, so a todo next to a
-secret or in a blocked file does not put the secret on screen.
-`todo.search()` results stay raw.
+The quickfix list and the picker (its list and its preview) show lines and
+messages redacted by |slop-secrets| (`<redacted>`), like the text sent to AI,
+so a todo next to a secret or in a blocked file does not put the secret on
+screen: the preview of a blocked file is all placeholders. `todo.search()`
+results stay raw.
+
+A file is found and opened by its name as it is: `$NAME` in a path is not
+replaced from the environment, and a name with blanks, `%`, `|` or a line
+break is never part of an Ex command.
+
+Closing the picker stops a search that is still running (the `rg` / `git`
+process is killed). Tens of thousands of results are parsed, redacted and
+put into the quickfix list in small batches, so Neovim stays responsive.
 
 ==============================================================================
 8. LUA API                                                     *slop-todo-api*
@@ -237,7 +261,10 @@ todo.qf({opts})                quickfix list (`opts.open = false`: don't
                                open the window)
 todo.search({opts}, {cb})      async; `cb(results, err?)` with results
                                { path, lnum, col, line, keyword, group,
-                                 author?, message }
+                                 author?, message }, sorted by path, line
+                               and column. Returns a handle: `cancel()`
+                               stops the search, `cb` is not called then
+                               (`todo.qf()` returns it too)
 todo.jump_next({opts})         returns true when it jumped
 todo.jump_prev({opts})
 todo.toggle()
@@ -286,8 +313,10 @@ configurable.
 ==============================================================================
 11. LIMITATIONS                                        *slop-todo-limitations*
 
-- Without a parser the comment check is a heuristic: a 'commentstring'
-  leader inside a string before the keyword passes.
+- Without a parser the comment check is a heuristic: a comment leader
+  inside a string before the keyword passes, and a block comment over
+  several lines is only seen when the line that opens it starts with the
+  block start, or on the lines that continue it with ` * `.
 - Signs of rows changed while off screen are updated when they scroll into
   view.
 - The project search does not check that a match is in a comment.

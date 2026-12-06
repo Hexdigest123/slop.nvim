@@ -161,6 +161,159 @@ describe("todo render", function()
     assert.are.same({ false }, { R.heuristic(buf, "x = TODO: y", 4) })
   end)
 
+  --- Sorted 1-based line numbers of the rows with draw items.
+  local function rows(buf, n)
+    local out = {}
+    for row in pairs(items(buf, 0, n - 1)) do
+      out[#out + 1] = row + 1
+    end
+    table.sort(out)
+    return out
+  end
+
+  it("without a parser: block and doc comments from the filetype's 'comments', not only 'commentstring'", function()
+    local src = {
+      "/**",
+      " * TODO: doc block", -- 2
+      " */",
+      "function f(a) {",
+      "  /* FIX: inline block */ g(a);", -- 5
+      "  return a; // HACK: line", -- 6
+      "}",
+      "/*",
+      "  NOTE: block without stars", -- 9
+      "  PERF(x): last line */ const c = WARN(a);", -- 10: PERF, not what follows the end
+      'const g = ["src/**/*.js"]; INFO(g);', -- the glob opens no block comment
+      "const h = TEST(g);",
+      "/* closed */ const b = TODO(x);",
+    }
+    local buf = open("a.js", table.concat(src, "\n") .. "\n")
+    assert.equal("javascript", vim.bo[buf].filetype)
+    if vim.treesitter.get_parser(buf, nil, { error = false }) then
+      return pending("a javascript parser is installed")
+    end
+    assert.equal("// %s", vim.bo[buf].commentstring)
+    assert.are.same({ 2, 5, 6, 9, 10 }, rows(buf, #src))
+    local got = items(buf, 0, #src - 1)
+    assert.are.same({ "4-10:SlopTodoFix!", "10-23:SlopTodoFixText" }, got[4], "clipped at the block end")
+    assert.are.same({ "1-11:SlopTodoPerf!", "11-21:SlopTodoPerfText" }, got[9])
+    -- jumps use the same check
+    api.nvim_win_set_cursor(0, { 1, 0 })
+    local stops = {}
+    while todo.jump_next({ wrap = false }) do
+      stops[#stops + 1] = api.nvim_win_get_cursor(0)[1]
+    end
+    assert.are.same({ 2, 5, 6, 9, 10 }, stops)
+    -- an edit that removes the line opening the block: the lines below are code again
+    api.nvim_buf_set_lines(buf, 7, 8, false, { "" })
+    assert.are.same({ 2, 5, 6 }, rows(buf, #src))
+  end)
+
+  it("without a parser: php's line comments ('commentstring' is a block), no default leftovers in java", function()
+    local php = { "<?php", "// TODO: line", "# FIX: hash", "/* NOTE: block */", "$s = 'HACK: string';" }
+    local buf = open("a.php", table.concat(php, "\n") .. "\n")
+    if vim.treesitter.get_parser(buf, nil, { error = false }) then
+      return pending("a php parser is installed")
+    end
+    assert.equal("/* %s */", vim.bo[buf].commentstring)
+    assert.are.same({ 2, 3, 4 }, rows(buf, #php))
+    -- java's 'comments' is the global default with a prefix: its "%", "#" and "XCOMM" are no Java comments
+    local java = { "int r = i % 2 == 0 ? WARN(i) : INFO(i);", "// TODO: line", "/**", " * FIX: javadoc", " */" }
+    buf = open("A.java", table.concat(java, "\n") .. "\n")
+    if vim.treesitter.get_parser(buf, nil, { error = false }) then
+      return pending("a java parser is installed")
+    end
+    assert.are.same({ 2, 4 }, rows(buf, #java))
+    -- a list bullet ('comments' "fb:-") is no comment leader
+    local py = { "x = 1  # TODO: trailing", "- NOTE: a bullet", "s = 'FIX: string'" }
+    buf = open("a.py", table.concat(py, "\n") .. "\n")
+    if vim.treesitter.get_parser(buf, nil, { error = false }) then
+      return pending("a python parser is installed")
+    end
+    assert.are.same({ 1 }, rows(buf, #py))
+  end)
+
+  it("markdown: an HTML comment counts although the bundled grammar has no comment node", function()
+    local md = {
+      "# Title",
+      "",
+      "<!-- TODO: an html comment -->", -- 3
+      "",
+      "<!--",
+      "FIX: over several lines", -- 6
+      "-->",
+      "",
+      "NOTE: prose is no comment",
+      "",
+      "<div>HACK: html, but no comment</div>",
+    }
+    local buf = open("a.md", table.concat(md, "\n") .. "\n")
+    assert.truthy(vim.treesitter.get_parser(buf, nil, { error = false }), "bundled markdown parser")
+    assert.are.same({ 3, 6 }, rows(buf, #md))
+    assert.are.same({ "4-11:SlopTodoTodo!", "11-27:SlopTodoTodoText" }, items(buf, 0, #md - 1)[2], "clipped at -->")
+    api.nvim_win_set_cursor(0, { 1, 0 })
+    assert.is_true(todo.jump_next())
+    assert.are.same({ 3, 5 }, api.nvim_win_get_cursor(0))
+  end)
+
+  it("the wide badge takes a whole character on each side, and no tab", function()
+    local buf = open("w.lua", "--\tTODO: after a tab\n-- ✓TODO: after a multibyte character\n-- NOTE:日本 wide\n")
+    local got = items(buf, 0, 2)
+    assert.equal("3-9:SlopTodoTodo!", got[0][1], "the tab (up to 'tabstop' cells) is no part of the badge")
+    assert.equal("3-12:SlopTodoTodo!", got[1][1], "from the first byte of the character before the keyword")
+    assert.equal("2-11:SlopTodoNote!", got[2][1], "to the last byte of the character after the colon")
+  end)
+
+  it("a fold opened in a buffer that fits the window: signs of the rows it shows are placed / removed", function()
+    local L = { "local M = {}", "function M.f()" }
+    for i = 1, 6 do
+      L[#L + 1] = ("  local v%d = %d -- TODO: item %d"):format(i, i, i)
+    end
+    vim.list_extend(L, { "end", "return M" })
+    local buf = open("f.lua", table.concat(L, "\n") .. "\n")
+    local function lines()
+      vim.cmd("redraw")
+      return vim.tbl_map(function(s)
+        return s[1] + 1
+      end, signs(buf))
+    end
+    -- the buffer fits in the window: its row range is the same with the fold open or closed
+    assert.truthy(api.nvim_buf_line_count(buf) < api.nvim_win_get_height(0))
+    todo.disable()
+    vim.wo.foldmethod = "manual"
+    vim.cmd("3,8fold")
+    todo.enable() -- first drawn with the fold closed
+    assert.are.same({ 3 }, lines(), "the rows inside the closed fold are not drawn")
+    vim.cmd("normal! zR")
+    assert.are.same({ 3, 4, 5, 6, 7, 8 }, lines())
+    vim.cmd("normal! zM")
+    vim.cmd([[silent 3,8s/TODO: item/done item/]])
+    lines()
+    vim.cmd("normal! zR")
+    assert.are.same({}, lines(), "no todo left")
+  end)
+
+  it("a buffer that is no longer drawn (grown past max_filesize, a 'buftype') loses its signs", function()
+    local buf = open("g.lua", "-- TODO: one\nlocal x = 1\n-- FIX: two\n", { max_filesize = 2000 })
+    assert.equal(2, #signs(buf))
+    local big = {}
+    for i = 1, 100 do
+      big[i] = ("local v%d = %q"):format(i, ("x"):rep(40))
+    end
+    api.nvim_buf_set_lines(buf, -1, -1, false, big)
+    vim.cmd("redraw")
+    assert.are.same({}, items(buf, 0, 2))
+    assert.are.same({}, signs(buf))
+    require("slop").setup({ todo = {} }) -- the limit is lifted
+    vim.cmd("redraw")
+    assert.equal(2, #signs(buf))
+    vim.bo[buf].buftype = "nofile"
+    api.nvim_buf_set_lines(buf, 1, 2, false, { "local x = 2" })
+    vim.cmd("redraw")
+    assert.are.same({}, signs(buf))
+    vim.bo[buf].buftype = ""
+  end)
+
   it("comments_only = false highlights anywhere", function()
     local buf = open("a.lua", 'local s = "TODO: in a string"\n', { highlight = { comments_only = false } })
     assert.not_nil(items(buf, 0, 0)[0])

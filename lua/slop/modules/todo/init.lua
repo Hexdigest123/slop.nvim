@@ -49,15 +49,46 @@ local api = {}
 ---@field keywords? string|string[]   "TODO,FIX" or { "TODO", "FIX" }; a group name includes its aliases
 ---@field open? boolean               qf(): open the quickfix window (default true)
 
---- Search the project (async); `cb(results, err?)` runs on the main loop.
+--- Search the project (async); `cb(results, err?)` runs on the main loop. Returns a handle whose `cancel()` stops
+--- the search (its process is killed, `cb` is not called).
 ---@param opts? slop.todo.ListOpts
 ---@param cb fun(results: slop.todo.Result[], err?: string)
+---@return slop.todo.Search?
 function api.search(opts, cb)
   if not ready() then
-    return cb({}, "todo is not loaded")
+    cb({}, "todo is not loaded")
+    return nil
   end
   opts = opts or {}
-  require("slop.modules.todo.search").run(opts, words_for(opts.keywords), cb)
+  return require("slop.modules.todo.search").run(opts, words_for(opts.keywords), cb)
+end
+
+local SLICE_MS = 8
+local QF_BATCH = 1000 -- items added to the quickfix list per call
+
+--- Run `fn(i)` for i = 1..n, then `done()`, on the main loop and in slices of SLICE_MS per tick: redacting and
+--- formatting tens of thousands of results takes over a second.
+---@param n integer
+---@param fn fun(i: integer)
+---@param done fun()
+---@param stop? fun(): boolean  give up (the list is no longer wanted)
+local function sliced(n, fn, done, stop)
+  local i = 0
+  local function step()
+    if stop and stop() then
+      return
+    end
+    local deadline = vim.uv.hrtime() + SLICE_MS * 1e6
+    while i < n do
+      i = i + 1
+      fn(i)
+      if i % 16 == 0 and i < n and vim.uv.hrtime() >= deadline then
+        return vim.schedule(step)
+      end
+    end
+    done()
+  end
+  step()
 end
 
 local shown_cache = setmetatable({}, { __mode = "k" }) ---@type table<slop.todo.Result, string[]>
@@ -82,30 +113,79 @@ local function shown(r)
   return c[1], c[2]
 end
 
+local format_cache = setmetatable({}, { __mode = "k" }) ---@type table<slop.todo.Result, slop.picker.Chunks>
+
+--- Picker line of a result (computed once: the picker asks for every item on every key typed).
 ---@param r slop.todo.Result
 ---@param root string
 ---@return slop.picker.Chunks
 local function format(r, root)
-  local g = state.kw and state.kw.groups[r.group]
-  local hl = g and g.hl or "Comment"
-  local rel = vim.fs.relpath(root, r.path) or vim.fn.fnamemodify(r.path, ":~")
-  local _, message = shown(r)
-  return {
-    { (g and g.icon ~= "" and g.icon or "") .. r.keyword, hl },
-    { " " },
-    { ("%s:%d"):format(rel, r.lnum), "SlopDim" },
-    { " " .. message },
-  }
+  local chunks = format_cache[r]
+  if not chunks then
+    local g = state.kw and state.kw.groups[r.group]
+    local hl = g and g.hl or "Comment"
+    local rel = require("slop.modules.todo.search").relative(root, r.path) or vim.fn.fnamemodify(r.path, ":~")
+    local _, message = shown(r)
+    chunks = {
+      { (g and g.icon ~= "" and g.icon or "") .. r.keyword, hl },
+      { " " },
+      { ("%s:%d"):format(rel, r.lnum), "SlopDim" },
+      { " " .. message },
+    }
+    format_cache[r] = chunks
+  end
+  return chunks
+end
+
+local PREVIEW_MAX = 1024 * 1024 -- bytes read in full: what the search reads (`search.args` can raise rg's limit)
+local PREVIEW_TAIL = 200 -- lines read below the todo of a bigger file
+
+---@type {path: string, mtime: integer, size: integer, lines: string[]}?
+local previewed -- the file last read for the preview (the picker asks again on every move of the selection)
+
+--- Preview of a result: the file's text redacted like the list (the picker would show the file as it is on disk,
+--- the secret the list hides included; every line of a blocked file is the placeholder).
+---@param r slop.todo.Result
+---@return slop.picker.Preview
+local function preview(r)
+  local stat = vim.uv.fs_stat(r.path)
+  if not stat or stat.type ~= "file" then
+    return { path = r.path, lnum = r.lnum } -- nothing to read: the picker says why
+  end
+  local big = stat.size > PREVIEW_MAX
+  local p = previewed
+  if big or not p or p.path ~= r.path or p.mtime ~= stat.mtime.sec or p.size ~= stat.size then
+    local ok, lines
+    if big then
+      ok, lines = pcall(vim.fn.readfile, r.path, "", r.lnum + PREVIEW_TAIL)
+    else
+      ok, lines = pcall(vim.fn.readfile, r.path)
+    end
+    if not ok then
+      return { lines = { ("(%s)"):format((tostring(lines):gsub("^Vim:", ""))) } }
+    end
+    for i, l in ipairs(lines) do
+      if l:find("\n", 1, true) then
+        lines[i] = (l:gsub("\n", "\0")) -- readfile() spells NUL "\n", a buffer line "\0"
+      end
+    end
+    lines = (require("slop.core.secrets").redact_lines(r.path, lines, 0))
+    p = { path = r.path, mtime = stat.mtime.sec, size = stat.size, lines = lines }
+    previewed = not big and p or nil
+  end
+  return { lines = p.lines, path = r.path, lnum = r.lnum }
 end
 
 ---@param r slop.todo.Result
 ---@param action? string
 local function open(r, action)
   local cmd = ({ vsplit = "vsplit", split = "split", tab = "tabedit" })[action or ""] or "edit"
-  if vim.fs.normalize(vim.api.nvim_buf_get_name(0)) ~= r.path or cmd ~= "edit" then
+  if vim.fs.normalize(vim.api.nvim_buf_get_name(0), { expand_env = false }) ~= r.path or cmd ~= "edit" then
+    -- The path is an argument, never part of an Ex command line: a file name may hold a line break with a command
+    -- after it ("x\nlua ..."), and fnameescape() does not stop that line from running.
     -- E37 ('nohidden' + modified buffer), E325 (swap file, "Abort"): an error message, not an exception from the
     -- picker's scheduled callback
-    local ok, err = pcall(vim.cmd, cmd .. " " .. vim.fn.fnameescape(r.path))
+    local ok, err = pcall(vim.cmd[cmd], { args = { r.path }, magic = { file = false, bar = false } })
     if not ok then
       local msg = tostring(err)
       log().notify(msg:match("E%d+: .*$") or msg, vim.log.levels.ERROR)
@@ -124,14 +204,23 @@ function api.list(opts)
     return
   end
   opts = opts or {}
-  local root = opts.root or require("slop.core.project").root()
+  local root = require("slop.modules.todo.search").root(opts.root)
   local o = vim.tbl_extend("force", opts, { root = root })
+  local search ---@type slop.todo.Search?
+  local closed = false
   require("slop.core.ui.picker").pick(function(cb)
-    api.search(o, function(results, err)
+    search = api.search(o, function(results, err)
       if err then
         log().notify(err, vim.log.levels.ERROR)
       end
-      cb(results)
+      -- the picker formats every item at once when it gets them: have that done before, a slice at a time
+      sliced(#results, function(i)
+        format(results[i], root)
+      end, function()
+        cb(results)
+      end, function()
+        return closed
+      end)
     end)
   end, {
     prompt = "Todo",
@@ -139,11 +228,14 @@ function api.list(opts)
     format = function(r)
       return format(r, root)
     end,
-    preview = function(r)
-      return { path = r.path, lnum = r.lnum }
-    end,
+    preview = preview,
     actions = { ["<C-v>"] = "vsplit", ["<C-s>"] = "split", ["<C-t>"] = "tab" },
     on_select = function(r, action)
+      -- closed (picked or cancelled): a search that is still running has nobody to report to
+      closed = true
+      if search then
+        search.cancel()
+      end
       if r then
         open(r, action)
       end
@@ -153,22 +245,40 @@ end
 
 --- Put the project's todos in the quickfix list (and open it unless opts.open == false).
 ---@param opts? slop.todo.ListOpts
+---@return slop.todo.Search?
 function api.qf(opts)
   opts = opts or {}
-  api.search(opts, function(results, err)
+  return api.search(opts, function(results, err)
     if err then
       return log().notify(err, vim.log.levels.ERROR)
     end
-    local items = {}
-    for _, r in ipairs(results) do
-      items[#items + 1] = { filename = r.path, lnum = r.lnum, col = r.col, text = vim.trim((shown(r))) }
+    -- the list is made with the first batch and grows by its id (the user may make another one meanwhile): one
+    -- setqflist() of tens of thousands of items blocks for a few 100 ms
+    local id ---@type integer?
+    local batch = {}
+    local function flush()
+      if not id then
+        vim.fn.setqflist({}, " ", { title = "slop todo", items = batch })
+        id = vim.fn.getqflist({ id = 0 }).id
+      elseif #batch > 0 then
+        vim.fn.setqflist({}, "a", { id = id, items = batch })
+      end
+      batch = {}
     end
-    vim.fn.setqflist({}, " ", { title = "slop todo", items = items })
-    if #items == 0 then
-      log().notify("no todo comments found", vim.log.levels.INFO)
-    elseif opts.open ~= false then
-      vim.cmd("botright copen")
-    end
+    sliced(#results, function(i)
+      local r = results[i]
+      batch[#batch + 1] = { filename = r.path, lnum = r.lnum, col = r.col, text = vim.trim((shown(r))) }
+      if #batch >= QF_BATCH then
+        flush()
+      end
+    end, function()
+      flush()
+      if #results == 0 then
+        log().notify("no todo comments found", vim.log.levels.INFO)
+      elseif opts.open ~= false then
+        vim.cmd("botright copen")
+      end
+    end)
   end)
 end
 

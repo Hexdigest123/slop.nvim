@@ -21,6 +21,11 @@ local uv = vim.uv
 ---@field root? string                       default: core.project root of the current buffer
 ---@field backend? "auto"|"rg"|"git"|"lua"   default: config search.backend
 
+---@class slop.todo.Search
+---@field cancelled boolean
+---@field cancel fun()   stop the search: its process is killed and its callback is not called
+---@field proc? vim.SystemObj
+
 local MAX_FILE = 1024 * 1024
 local LUA_BUDGET_MS = 8
 local SKIP_DIRS = { node_modules = true }
@@ -35,6 +40,36 @@ local function skipped(rel)
     end
   end
   return false
+end
+
+--- A normalized absolute path. Never through the environment: a file may be called "$HOME.lua" or "posts.$id.tsx",
+--- and vim.fs.normalize() would put the variable's value there.
+---@param path string
+---@return string
+local function normalize(path)
+  return vim.fs.normalize(path, { expand_env = false })
+end
+
+--- The root a search runs in: `root` (absolute, "~" expanded) or the project root of the current buffer.
+---@param root? string
+---@return string
+function M.root(root)
+  if not root then
+    return require("slop.core.project").root()
+  end
+  return normalize(vim.fn.fnamemodify(root, ":p"))
+end
+
+--- `path` relative to `root` (both normalized), nil outside of it. (vim.fs.relpath() expands "$NAME" in both.)
+---@param root string
+---@param path string
+---@return string?
+function M.relative(root, path)
+  local prefix = root:sub(-1) == "/" and root or root .. "/"
+  if path:sub(1, #prefix) == prefix then
+    return path:sub(#prefix + 1)
+  end
+  return nil
 end
 
 --- Backend actually used for `want` in `root`.
@@ -75,33 +110,119 @@ local function add(out, path, lnum, line, words)
   end
 end
 
---- Parse NUL-separated grep output: `path\0lnum:text` (rg --null) or `path\0lnum\0text` (git grep -z).
+---@param a slop.todo.Result
+---@param b slop.todo.Result
+local function order(a, b)
+  if a.lnum ~= b.lnum then
+    return a.lnum < b.lnum
+  end
+  return a.col < b.col
+end
+
+--- Collects results per file and hands them out sorted by path, line, column. Every backend reports a file's lines
+--- in order, so sorting the files is enough (one table.sort() over 50 000 results blocks for a few 100 ms).
+---@param words table<string, slop.todo.Group>
+local function collector(words)
+  local files = {} ---@type table<string, {list: slop.todo.Result[], last: integer, sorted: boolean}>
+  local paths = {} ---@type string[]
+  local C = {}
+
+  ---@param path string  absolute, normalized
+  ---@param lnum integer
+  ---@param line string
+  function C.add(path, lnum, line)
+    local f = files[path]
+    if not f then
+      f = { list = {}, last = 0, sorted = true }
+      files[path], paths[#paths + 1] = f, path
+    end
+    if lnum < f.last then
+      f.sorted = false
+    end
+    f.last = lnum
+    add(f.list, path, lnum, line, words)
+  end
+
+  ---@return slop.todo.Result[]
+  function C.results()
+    table.sort(paths)
+    local out = {}
+    for _, path in ipairs(paths) do
+      local f = files[path]
+      if not f.sorted then
+        table.sort(f.list, order)
+      end
+      for _, r in ipairs(f.list) do
+        out[#out + 1] = r
+      end
+    end
+    return out
+  end
+
+  return C
+end
+
+--- The file a grep record names. A name may hold a line break, and rg prints lines that are no record (a warning
+--- about a binary file): what precedes the NUL back to the previous record is the name, minus leading lines that do
+--- not belong to an existing file.
+---@param root string
+---@param raw string
+---@return string path  absolute, normalized
+local function record_path(root, raw)
+  local function abs(p)
+    return normalize(p:sub(1, 1) == "/" and p or vim.fs.joinpath(root, (p:gsub("^%./", ""))))
+  end
+  local rest = raw
+  while true do
+    local path = abs(rest)
+    local nl = rest:find("\n", 1, true)
+    if not nl or uv.fs_stat(path) then
+      return path
+    end
+    rest = rest:sub(nl + 1)
+  end
+end
+
+--- Parser of NUL-separated grep output: `path\0lnum:text` (rg --null) or `path\0lnum\0text` (git grep -z), one
+--- record per line. Returns a function that parses up to `budget_ms` (nil: everything) and says whether it is done.
+---@param stdout string
+---@param root string
+---@param words table<string, slop.todo.Group>
+---@return fun(budget_ms?: number): boolean done, fun(): slop.todo.Result[] results
+local function parser(stdout, root, words)
+  -- not line by line: a file name may contain a line break
+  local records = stdout:gmatch("([^%z]-)%z(%d+)[:%z]([^\n]*)\n?")
+  local found = collector(words)
+  local resolved = {} ---@type table<string, string>  name as printed -> path
+  local function step(budget_ms)
+    local deadline = budget_ms and uv.hrtime() + budget_ms * 1e6
+    local n = 0
+    for raw, lnum, text in records do
+      local path = resolved[raw]
+      if not path then
+        path = record_path(root, raw)
+        resolved[raw] = path
+      end
+      found.add(path, tonumber(lnum) --[[@as integer]], (text:gsub("\r$", "")))
+      n = n + 1
+      if deadline and n % 32 == 0 and uv.hrtime() >= deadline then
+        return false
+      end
+    end
+    return true
+  end
+  return step, found.results
+end
+
+--- Parse NUL-separated grep output (see parser()).
 ---@param stdout string
 ---@param root string
 ---@param words table<string, slop.todo.Group>
 ---@return slop.todo.Result[]
 function M.parse(stdout, root, words)
-  local out = {}
-  for l in vim.gsplit(stdout, "\n", { plain = true, trimempty = true }) do
-    local path, lnum, text = l:match("^(.-)%z(%d+)[:%z](.*)$")
-    if path then
-      path = path:sub(1, 1) == "/" and path or vim.fs.joinpath(root, (path:gsub("^%./", "")))
-      add(out, vim.fs.normalize(path), tonumber(lnum) --[[@as integer]], (text:gsub("\r$", "")), words)
-    end
-  end
-  return out
-end
-
----@param a slop.todo.Result
----@param b slop.todo.Result
-local function order(a, b)
-  if a.path ~= b.path then
-    return a.path < b.path
-  end
-  if a.lnum ~= b.lnum then
-    return a.lnum < b.lnum
-  end
-  return a.col < b.col
+  local step, results = parser(stdout, root, words)
+  step()
+  return results()
 end
 
 --- Command line of a grep backend.
@@ -129,30 +250,28 @@ end
 ---@param root string
 ---@return slop.todo.Result[]
 local function filter(results, root)
-  local big = {} ---@type table<string, boolean>
+  local drop = {} ---@type table<string, boolean>
   return vim.tbl_filter(function(r)
-    if skipped(vim.fs.relpath(root, r.path) or r.path) then
-      return false
-    end
-    if big[r.path] == nil then
+    if drop[r.path] == nil then
       local stat = uv.fs_stat(r.path)
-      big[r.path] = stat ~= nil and stat.size > MAX_FILE
+      drop[r.path] = skipped(M.relative(root, r.path) or r.path) or (stat ~= nil and stat.size > MAX_FILE)
     end
-    return not big[r.path]
+    return not drop[r.path]
   end, results)
 end
 
 --- Files git searches (tracked + untracked, minus ignored), relative to `root`; nil outside a repository.
 ---@param root string
+---@param job slop.todo.Search
 ---@param cb fun(files: string[]?)
-local function git_files(root, cb)
+local function git_files(root, job, cb)
   if vim.fn.executable("git") ~= 1 or not vim.fs.root(root, ".git") then
     return vim.schedule(function()
       cb(nil)
     end)
   end
   local cmd = { "git", "ls-files", "--cached", "--others", "--exclude-standard", "-z" }
-  local ok = pcall(vim.system, cmd, { cwd = root }, function(res)
+  local ok, proc = pcall(vim.system, cmd, { cwd = root }, function(res)
     vim.schedule(function()
       if res.code ~= 0 then
         return cb(nil)
@@ -166,7 +285,9 @@ local function git_files(root, cb)
       cb(files)
     end)
   end)
-  if not ok then
+  if ok then
+    job.proc = proc
+  else
     vim.schedule(function()
       cb(nil)
     end)
@@ -178,9 +299,10 @@ end
 --- ignored files are skipped like with rg / git grep.
 ---@param root string
 ---@param words table<string, slop.todo.Group>
+---@param job slop.todo.Search
 ---@param cb fun(results: slop.todo.Result[])
-local function walk(root, words, cb)
-  local out = {}
+local function walk(root, words, job, cb)
+  local found = collector(words)
   local quick = {}
   for w in pairs(words) do
     quick[#quick + 1] = w
@@ -217,11 +339,11 @@ local function walk(root, words, cb)
     for line in vim.gsplit(data, "\n", { plain = true }) do
       lnum = lnum + 1
       if line:find("[:(]") then
-        add(out, path, lnum, (line:gsub("\r$", "")), words)
+        found.add(path, lnum, (line:gsub("\r$", "")))
       end
     end
   end
-  git_files(root, function(files)
+  git_files(root, job, function(files)
     local iter
     if files then
       local i = 0
@@ -238,11 +360,14 @@ local function walk(root, words, cb)
       })
     end
     local function step()
+      if job.cancelled then
+        return -- (a walk of a big tree goes on for minutes)
+      end
       local deadline = uv.hrtime() + LUA_BUDGET_MS * 1e6
       while uv.hrtime() < deadline do
         local ok, rel, kind = pcall(iter)
         if not ok or not rel then
-          return cb(out)
+          return cb(found.results())
         end
         if kind == "file" then
           scan(rel)
@@ -254,48 +379,79 @@ local function walk(root, words, cb)
   end)
 end
 
---- Search the project for todos (async). `cb` runs on the main loop with sorted results (+ error message).
+--- Search the project for todos (async). `cb` runs on the main loop with sorted results (+ error message), unless
+--- the search was cancelled (`cancel()` of the returned handle) before.
 ---@param opts slop.todo.SearchOpts
 ---@param words table<string, slop.todo.Group>
 ---@param cb fun(results: slop.todo.Result[], err?: string)
+---@return slop.todo.Search
 function M.run(opts, words, cb)
   local cfg = require("slop.config").get("todo")
-  local root = opts.root or require("slop.core.project").root()
+  local root = M.root(opts.root)
   local backend = M.backend(opts.backend or cfg.search.backend, root)
+  local job = { cancelled = false } ---@type slop.todo.Search
+  function job.cancel()
+    job.cancelled = true
+    if job.proc then
+      -- rg over a big tree (a root that fell back to $HOME) runs on for minutes, for results nobody waits for
+      pcall(job.proc.kill, job.proc, "sigterm")
+    end
+  end
   local function done(results, err)
-    table.sort(results, order)
-    cb(results, err)
+    if not job.cancelled then
+      cb(results, err)
+    end
   end
   if next(words) == nil then
-    return vim.schedule(function()
+    vim.schedule(function()
       done({})
     end)
+    return job
   end
   if backend == "lua" then
-    return walk(root, words, done)
+    walk(root, words, job, done)
+    return job
   end
   local cmd = M.cmd(backend, words, cfg.search.args)
   -- LC_ALL=C: git's [:alnum:] is locale-aware ("éTODO:" would not match), keywords.match's %w is not
   local env = backend == "git" and { LC_ALL = "C" } or nil
-  local ok, err = pcall(vim.system, cmd, { cwd = root, text = true, env = env }, function(res)
+  local ok, proc = pcall(vim.system, cmd, { cwd = root, text = true, env = env }, function(res)
     vim.schedule(function()
-      local results = M.parse(res.stdout or "", root, words)
-      -- rg: 1 = no match, 2 = error (partial output still counts); git grep: 1 = no match, 128 = not a repo
-      if #results == 0 and res.code ~= 0 and res.code ~= 1 then
-        if backend == "git" then
-          return walk(root, words, done)
-        end
-        local msg = vim.trim(res.stderr or "")
-        return done({}, ("%s failed (exit %d)%s"):format(cmd[1], res.code, msg ~= "" and ": " .. msg or ""))
+      if job.cancelled then
+        return
       end
-      done(backend == "git" and filter(results, root) or results)
+      job.proc = nil
+      local step, results = parser(res.stdout or "", root, words)
+      -- a slice per main-loop tick: tens of thousands of matches take a few 100 ms to parse
+      local function parse()
+        if job.cancelled then
+          return
+        end
+        if not step(LUA_BUDGET_MS) then
+          return vim.schedule(parse)
+        end
+        local list = results()
+        -- rg: 1 = no match, 2 = error (partial output still counts); git grep: 1 = no match, 128 = not a repo
+        if #list == 0 and res.code ~= 0 and res.code ~= 1 then
+          if backend == "git" then
+            return walk(root, words, job, done)
+          end
+          local msg = vim.trim(res.stderr or "")
+          return done({}, ("%s failed (exit %d)%s"):format(cmd[1], res.code, msg ~= "" and ": " .. msg or ""))
+        end
+        done(backend == "git" and filter(list, root) or list)
+      end
+      parse()
     end)
   end)
-  if not ok then
+  if ok then
+    job.proc = proc
+  else
     vim.schedule(function()
-      done({}, tostring(err))
+      done({}, tostring(proc))
     end)
   end
+  return job
 end
 
 return M

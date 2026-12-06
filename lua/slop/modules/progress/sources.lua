@@ -27,6 +27,23 @@ local function recent(item, t)
   return item.status == "running" and math.abs(t - item.started) <= cfg.dedupe_ms
 end
 
+--- Key part of an LSP progress token / a message id: both are `integer | string`, and 1 is not "1".
+---@param id any
+---@return string
+local function token(id)
+  return (type(id) == "number" and "n:" or "s:") .. tostring(id)
+end
+
+--- A percentage as the window shows it: an integer in 0..100 (servers also send floats and values out of range).
+---@param v any
+---@return integer?
+local function percentage(v)
+  if type(v) ~= "number" or v ~= v then
+    return nil
+  end
+  return math.max(0, math.min(100, math.floor(v)))
+end
+
 -- LSP -----------------------------------------------------------------------------------------------
 
 ---@param ev {data?: {client_id: integer, params: lsp.ProgressParams}}
@@ -36,7 +53,7 @@ function M.lsp(ev)
     return
   end
   local value = data.params.value
-  if type(value) ~= "table" or not value.kind then
+  if type(value) ~= "table" or type(value.kind) ~= "string" then
     return
   end
   local client = vim.lsp.get_client_by_id(data.client_id)
@@ -44,17 +61,30 @@ function M.lsp(ev)
   if ignored(group) then
     return
   end
-  local key = ("lsp:%s:%s"):format(tostring(data.client_id), tostring(data.params.token))
+  local key = ("lsp:%s:%s"):format(tostring(data.client_id), token(data.params.token))
   -- optional fields a server sends as JSON null arrive as vim.NIL (truthy userdata): keep real strings/numbers only
   local title = type(value.title) == "string" and value.title or nil
   local message = type(value.message) == "string" and value.message or nil
-  local percent = type(value.percentage) == "number" and value.percentage or nil
+  local percent = percentage(value.percentage)
   if value.kind == "end" then
     -- `end` of a task we never saw: nothing to show
     if store.get(key) and store.finish(key, "success", { message = message }) then
       on_change(true)
     end
     return
+  end
+  if value.kind ~= "begin" then
+    -- Only a `begin` starts (or restarts) a task: a report nobody will ever `end` would spin for good.
+    local item = store.get(key)
+    if item then
+      if item.status ~= "running" then
+        return -- late: it arrived after the `end`
+      end
+    elseif value.title == nil then
+      -- Unknown token. Neovim copies the title of the pending `begin` into every report: with one, the begin was
+      -- only missed here (module loaded or window cleared mid-task); without, the task ended or never began.
+      return
+    end
   end
   local fields = { origin = "lsp", group = group, client_id = data.client_id, title = title }
   if value.kind == "begin" then
@@ -115,11 +145,23 @@ function M.native(ev)
     title = type(d.title) == "string" and d.title or "",
     message = text,
   }
-  local key = "native:" .. tostring(d.id)
+  local key = "native:" .. token(d.id)
   local status = STATUS[d.status] or "running"
+  if source == "nvim" then
+    -- Neovim's own messages come from synchronous code (a file write): the window cannot be drawn before the
+    -- operation is over, and one that fails sends no final message (E212: "running" for good). Only the final
+    -- state is a task.
+    if status == "running" then
+      return
+    end
+    local old = store.get(key)
+    if old and old.status ~= "running" then
+      store.remove(key) -- the same id while the last one lingers (the next :w): a new task, not a second finish
+    end
+  end
   local created = false
   if status == "running" then
-    fields.percent = (type(d.percent) == "number" and d.percent > 0) and d.percent or nil
+    fields.percent = (type(d.percent) == "number" and d.percent > 0) and percentage(d.percent) or nil
     local item
     item, created = store.update(key, fields)
     if created and source == "slop" then
@@ -254,9 +296,29 @@ end
 
 -- Lifecycle ---------------------------------------------------------------------------------------
 
+--- Does the config (still) track a task? `ignore` and `sources` may change with a later setup().
+---@param item slop.progress.Item
+---@return boolean
+local function tracked(item)
+  if ignored(item.group) then
+    return false
+  elseif item.origin == "lsp" then
+    return cfg.sources.lsp
+  elseif item.origin == "native" then
+    return cfg.sources.native and not (cfg.sources.lsp and vim.tbl_contains(cfg.lsp_mirror_sources, item.group))
+  end
+  return true
+end
+
 ---@param c table             merged module config
 function M.configure(c)
   cfg = c
+  -- the events of a task the new config drops are no longer handled: it would never be seen to end
+  for _, item in ipairs(store.items()) do
+    if not tracked(item) then
+      store.remove(item.key)
+    end
+  end
   M.suppress_echo(c.suppress_echo)
 end
 

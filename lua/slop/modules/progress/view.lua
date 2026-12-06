@@ -18,10 +18,25 @@ local state = {
   queued = false,
   drawn = nil, ---@type string?  last buffer content (skip identical redraws)
   sweep = nil, ---@type fun(): boolean?
+  restyle = false, -- the window's config and options have to be applied again (new window, new config)
 }
 
 local NS = api.nvim_create_namespace("slop.progress")
 local WINHL = "Normal:SlopProgressNormal,NormalFloat:SlopProgressNormal,FloatBorder:SlopProgressBorder"
+
+-- Options of the window, whatever the user's are: a new float takes over what `:set` / `vim.o` set in the window it
+-- is opened from. With 'foldmethod' "indent" the right-aligned lines are folds (closed at the default 'foldlevel'),
+-- 'scrollbind' scrolls the tasks out of the window with the user's text, 'rightleft' mirrors them.
+local WO = {
+  winhighlight = WINHL,
+  wrap = false,
+  foldenable = false,
+  foldmethod = "manual",
+  scrollbind = false,
+  cursorbind = false,
+  rightleft = false,
+  winbar = "",
+}
 
 local ICON_HL = {
   success = "SlopProgressDone",
@@ -34,6 +49,7 @@ local ICON_HL = {
 function M.configure(c, sweep)
   cfg = c
   state.sweep = sweep or state.sweep
+  state.restyle = true -- an open window takes a new border / zindex / winblend with its next draw
   if state.ticker then
     state.ticker:stop()
     state.ticker = nil
@@ -210,10 +226,16 @@ end
 
 ---@return integer
 local function buffer()
-  if state.buf and api.nvim_buf_is_valid(state.buf) then
-    return state.buf
+  local buf = state.buf
+  if buf and api.nvim_buf_is_valid(buf) then
+    -- ":bdelete" (":%bd|e#") keeps a buffer valid but unloads it and resets its options: drawn into again it would
+    -- be a normal, modified "[No Name]" buffer that makes :q fail (E37 / E162)
+    if api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "nofile" then
+      return buf
+    end
+    pcall(api.nvim_buf_delete, buf, { force = true })
   end
-  local buf = api.nvim_create_buf(false, true)
+  buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].undolevels = -1
   vim.bo[buf].filetype = "slopprogress"
@@ -274,13 +296,17 @@ local function draw(lines)
     state.drawn = drawn
   end
   local win = state.win
-  if win and api.nvim_win_is_valid(win) and api.nvim_win_get_tabpage(win) ~= api.nvim_get_current_tabpage() then
-    assert(M.close(), "progress window busy")
-    win = nil
+  if win and api.nvim_win_is_valid(win) then
+    -- on another tabpage, or showing something else (its buffer had to be replaced): a new window
+    if api.nvim_win_get_tabpage(win) ~= api.nvim_get_current_tabpage() or api.nvim_win_get_buf(win) ~= buf then
+      assert(M.close(), "progress window busy")
+      win = nil
+    end
   end
   if win and api.nvim_win_is_valid(win) then
     local cur = api.nvim_win_get_config(win)
-    if cur.width ~= conf.width or cur.height ~= conf.height or cur.row ~= conf.row or cur.col ~= conf.col then
+    local moved = cur.width ~= conf.width or cur.height ~= conf.height or cur.row ~= conf.row or cur.col ~= conf.col
+    if moved or state.restyle then
       conf.style = nil
       api.nvim_win_set_config(win, conf)
     end
@@ -288,9 +314,15 @@ local function draw(lines)
     conf.noautocmd = true
     win = api.nvim_open_win(buf, false, conf)
     state.win = win
-    vim.wo[win].winhighlight = WINHL
-    vim.wo[win].winblend = cfg.window.winblend
-    vim.wo[win].wrap = false
+    state.restyle = true
+  end
+  if state.restyle then
+    local o = { win = win, scope = "local" }
+    for name, value in pairs(WO) do
+      api.nvim_set_option_value(name, value, o)
+    end
+    api.nvim_set_option_value("winblend", cfg.window.winblend, o)
+    state.restyle = false
   end
 end
 
@@ -432,7 +464,7 @@ function M.stop()
   if state.buf and api.nvim_buf_is_valid(state.buf) then
     pcall(api.nvim_buf_delete, state.buf, { force = true })
   end
-  state.buf, state.visible, state.drawn, cfg = nil, true, nil, nil
+  state.buf, state.visible, state.drawn, state.restyle, cfg = nil, true, nil, false, nil
 end
 
 return M

@@ -1,5 +1,6 @@
---- progress: the task model (no UI). Items are keyed per source ("lsp:<client>:<token>", "native:<id>",
---- "ai:<id>"); finished items linger `linger` ms, then drop out. Every finished item goes to the history ring.
+--- progress: the task model (no UI). Items are keyed per source ("lsp:<client>:<s|n>:<token>", "native:<s|n>:<id>",
+--- "ai:<id>"; s|n = string or number token); finished items linger `linger` ms, then drop out. Every finished item goes
+--- to the history ring.
 ---@class slop.progress.store
 local M = {}
 
@@ -108,6 +109,8 @@ function M.update(key, fields)
   end
   if item.status ~= "running" then
     item.status, item.finished, item.ms, item.time = "running", nil, nil, nil
+    -- a new run: the percentage of the finished one (100 after a success) is not its progress
+    item.percent = nil
     item.started = M.now()
   end
   apply(item, fields)
