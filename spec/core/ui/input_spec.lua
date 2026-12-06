@@ -183,4 +183,57 @@ describe("core.ui.input", function()
     assert.equal(1, #marks)
     hd:close()
   end)
+
+  it("keeps its buffer: a command that would edit another buffer in the prompt window fails", function()
+    local events = {}
+    local other = api.nvim_create_buf(true, false)
+    local hd = input.open({
+      on_submit = function(t)
+        events[#events + 1] = "submit:" .. t
+      end,
+      on_cancel = function()
+        events[#events + 1] = "cancel"
+      end,
+    })
+    hd:set_text("make it @faster")
+    vim.cmd.stopinsert()
+    -- (gf on an @file token, <C-^>, <C-o> and :bnext end in the same place)
+    for _, cmd in ipairs({ "enew", "buffer " .. other, "bnext" }) do
+      local ok, err = pcall(vim.cmd, cmd)
+      assert.is_false(ok, cmd)
+      assert.matches("E1513", err)
+    end
+    assert.equal(hd.buf, api.nvim_win_get_buf(hd.win))
+    assert.equal("make it @faster", hd:text())
+    assert.same({}, events)
+    h.feed("<C-s>") -- and its keys still work
+    assert.same({ "submit:make it @faster" }, events)
+  end)
+
+  it("a history file with entries of the wrong type does not break the prompt", function()
+    local path = require("slop.core.project").state("ui", "input_history.json")
+    h.write(path, '{"bad": "not a list", "obj": {"a": 1}, "mixed": [1, "kept", {"x": 1}, null, "too"]}')
+    assert.same({}, input.history("bad"))
+    assert.same({}, input.history("obj"))
+    assert.same({ "kept", "too" }, input.history("mixed"))
+    local got
+    local hd = input.open({
+      history = "bad",
+      on_submit = function(t)
+        got = t
+      end,
+    })
+    hd:set_text("first")
+    h.feed("<C-s>") -- (adding to a history that was a string threw, and on_submit never ran)
+    assert.equal("first", got)
+    assert.same({ "first" }, input.history("bad"))
+    hd = input.open({ history = "mixed", on_submit = function() end })
+    vim.cmd.stopinsert()
+    h.feed("<Up>")
+    assert.equal("kept", hd:text())
+    h.feed("<Up>")
+    assert.equal("too", hd:text())
+    hd:close()
+    assert.same({ "kept", "too" }, vim.json.decode(h.read(path)).mixed) -- written back clean
+  end)
 end)

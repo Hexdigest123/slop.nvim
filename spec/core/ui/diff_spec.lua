@@ -584,5 +584,877 @@ describe("core.ui.diff", function()
       assert.not_equal("", vim.fn.maparg("<leader>y", "n"))
       hd:close()
     end)
+
+    it("act on the rows of the review only: the lines next to it keep their keys", function()
+      local l = {}
+      for i = 1, 30 do
+        l[i] = "line " .. i
+      end
+      local buf = new_buf(l)
+      api.nvim_set_current_buf(buf)
+      local refined = 0
+      local hd = diff.show(buf, { 20, 22 }, { "AI 21", "AI 22" }, {
+        on_refine = function()
+          refined = refined + 1
+        end,
+      })
+      assert.same({ 20, 22 }, hd:range()) -- lines 21-22
+      for _, lnum in ipairs({ 20, 23 }) do
+        api.nvim_win_set_cursor(0, { lnum, 0 })
+        h.feed("<C-r>") -- redo (nothing to redo), not refine
+        assert.equal(0, refined, "line " .. lnum)
+        h.feed("grZ") -- native gr{char}, not reject
+        assert.equal("Zine " .. lnum, lines(buf)[lnum])
+        h.feed("gA")
+        assert.is_true(hd:is_active(), "line " .. lnum)
+        assert.equal("pending", hd:hunks()[1].state)
+      end
+      api.nvim_win_set_cursor(0, { 22, 0 })
+      h.feed("<C-r>")
+      assert.equal(1, refined)
+      hd:close()
+    end)
+
+    it("keymaps = false maps no review key at all", function()
+      local buf = new_buf({ "a" })
+      api.nvim_set_current_buf(buf)
+      local hd = diff.show(buf, { 0, 1 }, { "b" }, { keymaps = false, on_refine = function() end })
+      for _, lhs in ipairs({ "ga", "gr", "gA", "gR", "]h", "[h", "<C-r>" }) do
+        assert.equal("", vim.fn.maparg(lhs, "n"), lhs)
+      end
+      local hint
+      for _, m in ipairs(decor(buf)) do
+        hint = m[4].virt_text and m[4].virt_text[1][1] or hint
+      end
+      assert.equal("hunk 1/1", vim.trim(hint)) -- no keys to advertise
+      assert.is_true(hd:accept(1)) -- the handle still works
+    end)
+
+    it("a reject that cannot change the buffer says so instead of running the native key", function()
+      local notes, notify = {}, vim.notify
+      vim.notify = function(msg)
+        notes[#notes + 1] = msg
+      end
+      local buf = new_buf({ "one", "two", "three" })
+      api.nvim_set_current_buf(buf)
+      local hd = diff.show(buf, { 1, 2 }, { "TWO" })
+      vim.bo[buf].modifiable = false
+      api.nvim_win_set_cursor(0, { 2, 0 })
+      h.feed("gR")
+      h.feed("gr")
+      vim.notify = notify
+      assert.equal(2, #notes)
+      assert.matches("could not be restored", notes[1])
+      assert.matches("modifiable", notes[1])
+      assert.equal("n", api.nvim_get_mode().mode) -- (the native gR would be Virtual Replace mode)
+      assert.is_true(hd:is_active())
+      vim.bo[buf].modifiable = true
+      h.feed("gR")
+      assert.same({ "one", "two", "three" }, lines(buf))
+      assert.is_false(hd:is_active())
+    end)
+  end)
+
+  describe("undo", function()
+    local function changed(buf)
+      api.nvim_exec_autocmds("TextChanged", { buf = buf })
+    end
+
+    it("u after rejecting hunks brings them back, the last one first; then it withdraws the preview", function()
+      local buf = new_buf({ "a", "b", "c", "d", "e" })
+      api.nvim_set_current_buf(buf)
+      local done
+      local hd = diff.show(buf, { 0, 5 }, { "A", "b", "C", "d", "E" }, {
+        on_done = function(r)
+          done = r
+        end,
+      })
+      break_undo()
+      assert.is_true(hd:reject(1))
+      assert.is_true(hd:reject(3))
+      assert.same({ "a", "b", "C", "d", "e" }, lines(buf))
+      break_undo()
+      vim.cmd("silent undo") -- undoes the whole block: the rejects were joined to the preview
+      changed(buf)
+      assert.same({ "a", "b", "C", "d", "E" }, lines(buf))
+      assert.equal("rejected", hd:hunks()[1].state)
+      assert.equal("pending", hd:hunks()[3].state)
+      assert.equal(hd:hunks()[3], hd:hunk_at(4))
+      assert.same({ "c", "e" }, virt_texts(buf))
+      assert.same({ 5, 0 }, api.nvim_win_get_cursor(0)) -- on the hunk that came back
+      vim.cmd("silent undo")
+      changed(buf)
+      assert.same({ "A", "b", "C", "d", "E" }, lines(buf))
+      assert.equal("pending", hd:hunks()[1].state)
+      assert.same({ "a", "c", "e" }, virt_texts(buf))
+      assert.same({ 0, 5 }, hd:range())
+      assert.is_true(hd:is_active())
+      assert.is_nil(done)
+      -- a hunk that came back can be rejected again, and that is still one undo block with the preview
+      assert.is_true(hd:reject(2))
+      assert.same({ "A", "b", "c", "d", "E" }, lines(buf))
+      vim.cmd("silent undo")
+      changed(buf)
+      assert.same({ "A", "b", "C", "d", "E" }, lines(buf))
+      -- no rejected hunk left: u withdraws the preview
+      vim.cmd("silent undo")
+      changed(buf)
+      assert.equal("rejected", done)
+      assert.same({ "a", "b", "c", "d", "e" }, lines(buf))
+      assert.same({}, decor(buf))
+      assert.same({}, diff.list(buf))
+      assert.is_false(vim.bo[buf].modified)
+    end)
+
+    it("u brings back pure insertions and deletions at the end of the buffer too", function()
+      local buf = new_buf({ "a", "b", "c", "d" })
+      api.nvim_set_current_buf(buf)
+      local hd = diff.show(buf, { 0, 4 }, { "new", "a", "b" }) -- inserts "new", deletes "c", "d" at the end
+      assert.equal(2, #hd:hunks())
+      assert.is_true(hd:reject(2))
+      assert.is_true(hd:reject(1))
+      assert.same({ "a", "b", "c", "d" }, lines(buf))
+      assert.is_false(hd:is_active()) -- every hunk rejected: closed, the review is one undo block
+      vim.cmd("silent undo")
+      changed(buf)
+      assert.same({ "a", "b", "c", "d" }, lines(buf))
+
+      local hd2 = diff.show(buf, { 0, 4 }, { "new", "a", "b" })
+      break_undo()
+      assert.is_true(hd2:reject(2))
+      assert.same({ "new", "a", "b", "c", "d" }, lines(buf))
+      vim.cmd("silent undo")
+      changed(buf)
+      assert.same({ "new", "a", "b" }, lines(buf))
+      assert.equal("pending", hd2:hunks()[2].state)
+      assert.same({ "c", "d" }, vim.list_slice(virt_texts(buf), 1, 2))
+      assert.is_true(hd2:reject(2))
+      assert.is_true(hd2:reject(1))
+      assert.same({ "a", "b", "c", "d" }, lines(buf))
+    end)
+
+    it("u closes the review when the buffer was changed after the preview, as before", function()
+      local buf = new_buf({ "a", "b", "c", "tail" })
+      api.nvim_set_current_buf(buf)
+      local done
+      local hd = diff.show(buf, { 0, 3 }, { "A", "b", "C" }, {
+        on_done = function(r)
+          done = r
+        end,
+      })
+      assert.is_true(hd:reject(1)) -- joined to the preview
+      break_undo()
+      api.nvim_buf_set_lines(buf, 3, 4, false, { "TAIL" })
+      break_undo()
+      vim.cmd("silent undo")
+      changed(buf)
+      assert.is_true(hd:is_active())
+      vim.cmd("silent undo") -- not only our block has been undone since the preview: nothing is written again
+      changed(buf)
+      assert.equal("rejected", done)
+      assert.same({ "a", "b", "c", "tail" }, lines(buf))
+    end)
+  end)
+
+  describe("tracking", function()
+    local notes
+    local notify = vim.notify
+    before_each(function()
+      notes = {}
+      vim.notify = function(msg)
+        notes[#notes + 1] = msg
+      end
+    end)
+    after_each(function()
+      vim.wait(10) -- (what a test's last changes scheduled is reported to that test)
+      vim.notify = notify
+    end)
+
+    local ORIG = { "def f(a):", "    return a", "", "def g(b):", "    return b" }
+    local AI = { "def f( a ):", "    x = a+1", "    return x" } -- for lines 1-2
+    local FORMATTED = { "def f(a):", "    x = a + 1", "    return x", "", "def g(b):", "    return b" }
+
+    ---@return integer buf, table hd, {done: string?}
+    local function review()
+      local buf = new_buf(ORIG)
+      api.nvim_set_current_buf(buf)
+      vim.bo[buf].commentstring = "# %s"
+      local res = {}
+      local hd = diff.show(buf, { 0, 2 }, AI, {
+        hints = false,
+        on_done = function(r)
+          res.done = r
+        end,
+      })
+      break_undo(buf)
+      return buf, hd, res
+    end
+
+    --- The hunk covers exactly rows [0, 3), and rejecting it gives the original text.
+    local function assert_whole(buf, hd, res)
+      for row = 0, 2 do
+        assert.equal(hd:hunks()[1], hd:hunk_at(row), "row " .. row)
+      end
+      assert.is_nil(hd:hunk_at(3))
+      assert.same({ 0, 3 }, hd:range())
+      assert.is_true(hd:reject_all())
+      assert.same(ORIG, lines(buf))
+      assert.equal("rejected", res.done)
+      assert.same({}, notes)
+    end
+
+    it("whole-line edits of a formatter at the start of a hunk keep it whole", function()
+      local buf, hd, res = review()
+      -- what vim.lsp.buf.format() does with a server's answer (gopls sends whole lines)
+      vim.lsp.util.apply_text_edits({
+        {
+          range = { start = { line = 0, character = 0 }, ["end"] = { line = 2, character = 0 } },
+          newText = "def f(a):\n    x = a + 1\n",
+        },
+      }, buf, "utf-8")
+      assert.same(FORMATTED, lines(buf))
+      assert_whole(buf, hd, res)
+    end)
+
+    it("a formatter's edit that changes the number of lines in a hunk moves its end", function()
+      local buf, hd, res = review()
+      api.nvim_buf_set_lines(buf, 0, 3, false, { "def f(a):", "    return a + 1" }) -- exactly the hunk: 3 -> 2
+      assert.equal(hd:hunks()[1], hd:hunk_at(1))
+      assert.is_nil(hd:hunk_at(2))
+      assert.is_true(hd:reject_all())
+      assert.same(ORIG, lines(buf))
+      assert.equal("rejected", res.done)
+    end)
+
+    it("gcc on the first or the last line of a hunk keeps it whole (also after undo and redo)", function()
+      for _, lnum in ipairs({ 1, 3 }) do
+        local buf, hd, res = review()
+        api.nvim_win_set_cursor(0, { lnum, 0 })
+        h.feed("gcc")
+        assert.matches("^%s*# ", lines(buf)[lnum])
+        break_undo(buf)
+        vim.cmd("silent undo")
+        vim.cmd("silent redo")
+        assert.matches("^%s*# ", lines(buf)[lnum])
+        assert_whole(buf, hd, res)
+      end
+    end)
+
+    it(":move of a hunk's line within the hunk keeps it whole; moved out, the line is not part of it", function()
+      local buf, hd, res = review()
+      api.nvim_win_set_cursor(0, { 1, 0 })
+      vim.cmd("silent move +1")
+      assert.same({ "    x = a+1", "def f( a ):", "    return x" }, vim.list_slice(lines(buf), 1, 3))
+      assert_whole(buf, hd, res)
+
+      local buf2, hd2 = review()
+      api.nvim_win_set_cursor(0, { 3, 0 })
+      vim.cmd("silent move $") -- the hunk's last line to the end of the buffer
+      assert.equal("    return x", lines(buf2)[6])
+      assert.equal(hd2:hunks()[1], hd2:hunk_at(1))
+      assert.is_nil(hd2:hunk_at(2))
+      assert.is_true(hd2:reject_all())
+      assert.same({ "def f(a):", "    return a", "", "def g(b):", "    return b", "    return x" }, lines(buf2))
+    end)
+
+    it("a line pasted over a line of a hunk (Vp) replaces it in the hunk", function()
+      local buf, hd, res = review()
+      api.nvim_win_set_cursor(0, { 5, 0 })
+      h.feed("yy3GVp") -- "def g(b):" over the hunk's last line
+      assert.equal("def g(b):", lines(buf)[3])
+      assert_whole(buf, hd, res)
+    end)
+
+    it("a rewrite of the whole buffer with as many lines keeps the hunks where they are", function()
+      local buf, hd, res = review()
+      api.nvim_buf_set_lines(buf, 0, -1, false, FORMATTED) -- formatter.nvim, one full-document TextEdit
+      assert_whole(buf, hd, res)
+    end)
+
+    it("a full-document TextEdit (what most servers answer a format request with) keeps the hunks", function()
+      local buf, hd, res = review()
+      -- vim.lsp.util.apply_text_edits() writes one row more than there was and deletes the last line again
+      vim.lsp.util.apply_text_edits({
+        {
+          range = { start = { line = 0, character = 0 }, ["end"] = { line = 6, character = 0 } },
+          newText = table.concat(FORMATTED, "\n") .. "\n",
+        },
+      }, buf, "utf-8")
+      assert.same(FORMATTED, lines(buf))
+      assert_whole(buf, hd, res)
+    end)
+
+    it("a hunk is found again in a rewrite that added and removed lines around it", function()
+      local orig = { "import a", "", "", "def f(a):", "    return a", "x = [1,", "     2]", "def g(b):" }
+      local buf = new_buf(orig)
+      api.nvim_set_current_buf(buf)
+      local done
+      local hd = diff.show(buf, { 3, 5 }, { "def f( a ):", "    x = a+1", "    return x" }, {
+        on_done = function(r)
+          done = r
+        end,
+      })
+      break_undo(buf)
+      -- a formatter: one blank line less above the hunk, a list joined below it, the hunk's own lines re-spaced
+      api.nvim_buf_set_lines(buf, 0, -1, false, {
+        "import a",
+        "",
+        "def f(a):",
+        "    x = a + 1",
+        "    return x",
+        "x = [1, 2]",
+        "def g(b):",
+      })
+      break_undo(buf)
+      for row = 0, 6 do
+        assert.equal(row >= 2 and row <= 4, hd:hunk_at(row) ~= nil, "row " .. row)
+      end
+      assert.same({ 2, 5 }, hd:range())
+      assert.same({}, notes)
+      assert.is_true(hd:reject_all())
+      assert.same({ "import a", "", "def f(a):", "    return a", "x = [1, 2]", "def g(b):" }, lines(buf))
+      assert.equal("rejected", done)
+
+      -- the like of the hunk twice in the rewritten rows: nobody can tell which one it is
+      local twice = new_buf({ "a", "x", "b", "c" })
+      local hd2 = diff.show(twice, { 1, 2 }, { "same()" })
+      break_undo(twice)
+      api.nvim_buf_set_lines(twice, 0, -1, false, { "a", "same()", "same()", "b", "c" })
+      assert.is_nil(hd2:hunk_at(1))
+      assert.equal("accepted", hd2:hunks()[1].state)
+    end)
+
+    it("a formatter's rewrite of the whole document keeps hunks, deleted lines and the region", function()
+      local file = {
+        "local M = {}",
+        "",
+        "local function helper(a, b)",
+        "  if a then",
+        "    return b",
+        "  end",
+        "  return a",
+        "end",
+        "",
+        "function M.first(x)",
+        "  local y = helper(x, 1)",
+        "  print(y)",
+        "  if y then",
+        "    print(y)",
+        "  end",
+        "  return y",
+        "end",
+        "",
+        "function M.second(x)",
+        "  return helper(x, 2)",
+        "end",
+        "",
+        "return M",
+      }
+      -- M.first(): a line goes, a block comes in (it ends with an `end`, and so does the line after it), one changes
+      local proposed = {
+        "function M.first(x)",
+        "  local y = helper(x, 1)",
+        "  if y then",
+        "    print(y)",
+        "    if x then",
+        "      print(x)",
+        "    end",
+        "  end",
+        "  return y or x",
+        "end",
+      }
+      --- 4 spaces, a blank line more at the top, one less before M.second(), a call split in two
+      local function format(text)
+        local out = {}
+        for i, l in ipairs(text) do
+          local ind = l:match("^ *")
+          l = ind:rep(2) .. l:sub(#ind + 1)
+          if l:find("local y = helper(x, 1)", 1, true) then
+            out[#out + 1] = l:gsub("x, 1%)$", "")
+            out[#out + 1] = ind:rep(4) .. "x, 1)"
+          elseif not (l == "" and (text[i + 1] or ""):find("M.second", 1, true)) then
+            out[#out + 1] = l
+          end
+          if i == 1 then
+            out[#out + 1] = ""
+          end
+        end
+        return out
+      end
+      local function bare(text)
+        return (table.concat(text):gsub("%s+", ""))
+      end
+      for _, how in ipairs({ "nvim_buf_set_lines", "TextEdit" }) do
+        notes = {}
+        local buf = new_buf(file)
+        api.nvim_set_current_buf(buf)
+        local hd = diff.show(buf, { 9, 17 }, proposed, { hints = false })
+        assert.equal(3, #hd:hunks())
+        break_undo(buf)
+        local formatted = format(lines(buf))
+        if how == "TextEdit" then
+          vim.lsp.util.apply_text_edits({
+            {
+              range = { start = { line = 0, character = 0 }, ["end"] = { line = #lines(buf), character = 0 } },
+              newText = table.concat(formatted, "\n") .. "\n",
+            },
+          }, buf, "utf-8")
+        else
+          api.nvim_buf_set_lines(buf, 0, -1, false, formatted)
+        end
+        break_undo(buf)
+        assert.same(formatted, lines(buf))
+        assert.equal("        x, 1)", formatted[13])
+        local rows = {}
+        for i, hunk in ipairs(hd:hunks()) do
+          assert.equal("pending", hunk.state, how)
+          rows[i] = { hd:_rows(hunk) }
+        end
+        -- the deleted line above `if y then`, the block, the changed return
+        assert.same({ { 13, 13 }, { 15, 18 }, { 19, 20 } }, rows, how)
+        assert.same({ 10, 21 }, hd:range(), how)
+        assert.same({}, notes)
+        assert.is_true(hd:reject(1))
+        assert.equal("  print(y)", lines(buf)[14], how)
+        assert.is_true(hd:reject_all())
+        -- (the old lines come back as they were: with 2 spaces)
+        assert.equal(bare(format(file)), bare(lines(buf)), how)
+        assert.equal(#format(file), #lines(buf), how)
+      end
+    end)
+
+    it("a review that only deletes lines is found again by the lines around them", function()
+      local file = { "local M = {}", "", "function M.a()", "  return 1", "end", "" }
+      vim.list_extend(file, { "function M.b()", "  return 2", "end" })
+      for _, how in ipairs({ "nvim_buf_set_lines", "TextEdit" }) do
+        notes = {}
+        local buf = new_buf(file)
+        api.nvim_set_current_buf(buf)
+        local hd = diff.show(buf, { 2, 6 }, {}, { hints = false }) -- M.a() and the blank line after it go
+        break_undo(buf)
+        assert.same({ "local M = {}", "", "function M.b()", "  return 2", "end" }, lines(buf))
+        assert.equal(hd:hunks()[1], hd:hunk_at(2))
+        -- the formatter: a comment line and a blank line more at the top, 4 spaces
+        local formatted = { "-- module", "local M = {}", "", "", "function M.b()", "    return 2", "end" }
+        if how == "TextEdit" then
+          vim.lsp.util.apply_text_edits({
+            {
+              range = { start = { line = 0, character = 0 }, ["end"] = { line = 5, character = 0 } },
+              newText = table.concat(formatted, "\n") .. "\n",
+            },
+          }, buf, "utf-8")
+        else
+          api.nvim_buf_set_lines(buf, 0, -1, false, formatted)
+        end
+        break_undo(buf)
+        assert.same(formatted, lines(buf))
+        assert.equal("pending", hd:hunks()[1].state, how)
+        assert.is_nil(hd:hunk_at(2), how)
+        assert.equal(hd:hunks()[1], hd:hunk_at(3), how) -- (one blank line above it, as before)
+        assert.same({ 3, 3 }, hd:range(), how)
+        assert.same({}, notes)
+        assert.is_true(hd:reject_all())
+        assert.same({
+          "-- module",
+          "local M = {}",
+          "",
+          "function M.a()",
+          "  return 1",
+          "end",
+          "",
+          "",
+          "function M.b()",
+          "    return 2",
+          "end",
+        }, lines(buf), how)
+      end
+    end)
+
+    it("commenting lines around the end of a hunk (gc) keeps it", function()
+      local buf, hd, res = review()
+      api.nvim_win_set_cursor(0, { 2, 0 })
+      h.feed("gc3j") -- lines 2-5: two of the hunk, two after it
+      assert.matches("^#", lines(buf)[2])
+      assert.matches("^# def g", lines(buf)[5])
+      for row = 0, 2 do
+        assert.equal(hd:hunks()[1], hd:hunk_at(row), "row " .. row)
+      end
+      assert.is_nil(hd:hunk_at(3))
+      assert.same({ 0, 3 }, hd:range())
+      assert.same({}, notes)
+      assert.is_true(hd:reject_all())
+      -- (the lines after the hunk stay commented)
+      local now = lines(buf)
+      assert.same({ "def f(a):", "    return a" }, vim.list_slice(now, 1, 2))
+      assert.same({ "# def g(b):", "    return b" }, vim.list_slice(now, 4, 5))
+      assert.equal(5, #now)
+      assert.equal("rejected", res.done)
+    end)
+
+    it("range() is nil while nobody can tell where the region is; its hunks are still reviewed", function()
+      local orig = { "alpha()", "beta()", "gamma()", "delta()", "epsilon()", "zeta()", "eta()" }
+      local buf = new_buf(orig)
+      api.nvim_set_current_buf(buf)
+      local proposed = { "beta()", "gamma()", "a_new_line_that_is_long_enough(1, 2)", "epsilon()", "zeta()" }
+      local hd = diff.show(buf, { 1, 6 }, proposed, { hints = false })
+      break_undo(buf)
+      assert.same({ 1, 6 }, hd:range())
+      -- every line of the region but the hunk's becomes another line, and there are more of them
+      api.nvim_buf_set_lines(buf, 0, -1, false, {
+        "alpha()",
+        "BETA",
+        "x1",
+        "GAMMA",
+        "a_new_line_that_is_long_enough(1, 2)",
+        "EPSILON",
+        "x2",
+        "x3",
+        "ZETA",
+        "eta()",
+      })
+      break_undo(buf)
+      assert.is_true(hd:is_active())
+      assert.equal(hd:hunks()[1], hd:hunk_at(4))
+      assert.is_nil(hd:range())
+      assert.same({}, notes)
+      -- the rewrite undone: the region is the one it was
+      vim.cmd("silent undo")
+      api.nvim_exec_autocmds("TextChanged", { buf = buf })
+      assert.same({ 1, 6 }, hd:range())
+      vim.cmd("silent redo")
+      api.nvim_exec_autocmds("TextChanged", { buf = buf })
+      assert.is_nil(hd:range())
+      api.nvim_win_set_cursor(0, { 5, 0 })
+      h.feed("gr")
+      assert.equal("delta()", lines(buf)[5])
+      assert.is_false(hd:is_active())
+    end)
+
+    it("several changes at once (nothing asks for the rows in between) are followed like one by one", function()
+      -- deleted lines, a line-wise rewrite of the row they are drawn at, then a line put exactly there
+      local function run(read)
+        local buf = new_buf({ "a", "b", "c", "d" })
+        api.nvim_set_current_buf(buf)
+        local hd = diff.show(buf, { 0, 4 }, { "a", "c", "d" }, { hints = false })
+        break_undo(buf)
+        api.nvim_buf_set_lines(buf, 1, 2, false, { "C" })
+        if read then
+          assert.equal(hd:hunks()[1], hd:hunk_at(1))
+        end
+        api.nvim_buf_set_lines(buf, 1, 1, false, { "new" })
+        assert.equal(hd:hunks()[1], hd:hunk_at(1))
+        assert.is_true(hd:reject_all())
+        return lines(buf)
+      end
+      assert.same({ "a", "b", "new", "C", "d" }, run(true))
+      assert.same({ "a", "b", "new", "C", "d" }, run(false))
+
+      -- the line after a hunk joined to its last line (the hunk ends inside that line now), then that line split
+      -- again further right: the new line is not the hunk's
+      local function joined(read)
+        local buf = new_buf({ "o1", "o2", "o3", "o4", "o5", "o6" })
+        api.nvim_set_current_buf(buf)
+        local hd = diff.show(buf, { 0, 4 }, { "n1", "n2", "n3", "n4" }, { hints = false })
+        break_undo(buf)
+        api.nvim_buf_set_text(buf, 2, 2, 4, 0, { "zz" }) -- "n3", "n4", "o5" -> "n3zzo5"
+        if read then
+          assert.is_nil(hd:hunk_at(3))
+        end
+        api.nvim_buf_set_text(buf, 2, 5, 2, 6, { "", "X" })
+        assert.same({ "n1", "n2", "n3zzo", "X", "o6" }, lines(buf))
+        assert.equal(hd:hunks()[1], hd:hunk_at(2))
+        assert.is_nil(hd:hunk_at(3))
+        assert.is_true(hd:reject_all())
+        return lines(buf)
+      end
+      assert.same({ "o1", "o2", "o3", "o4", "X", "o6" }, joined(true))
+      assert.same({ "o1", "o2", "o3", "o4", "X", "o6" }, joined(false))
+    end)
+
+    it("undo and redo typed ahead (no TextChanged in between) leave the hunks where they belong", function()
+      for _, between in ipairs({ "nothing", "TextChanged" }) do
+        local buf, hd, res = review()
+        -- one undo block: two lines put in above the review, its first line rewritten as a whole
+        api.nvim_buf_set_lines(buf, 0, 0, false, { "import a", "import b" })
+        api.nvim_buf_set_lines(buf, 2, 3, false, { "def f(a):" })
+        break_undo(buf)
+        assert.same({ 2, 5 }, hd:range())
+        vim.cmd("silent undo")
+        if between == "TextChanged" then
+          api.nvim_exec_autocmds("TextChanged", { buf = buf })
+          assert.same({ 0, 3 }, hd:range())
+        end
+        vim.cmd("silent redo")
+        api.nvim_exec_autocmds("TextChanged", { buf = buf })
+        assert.same({ 2, 5 }, hd:range(), between)
+        for row = 0, 6 do
+          assert.equal(row >= 2 and row <= 4, hd:hunk_at(row) ~= nil, between .. ", row " .. row)
+        end
+        assert.same({}, notes)
+        assert.is_true(hd:reject_all())
+        assert.same(vim.list_extend({ "import a", "import b" }, ORIG), lines(buf), between)
+        assert.equal("rejected", res.done)
+      end
+    end)
+
+    it("the output of a filter (:%!fmt) is followed like a rewrite", function()
+      local buf, hd, res = review()
+      vim.cmd([[silent %!sed -e 's/( a )/(a)/' -e 's/a+1/a + 1/']])
+      assert.same(FORMATTED, lines(buf))
+      assert_whole(buf, hd, res)
+
+      -- also when it is undone and redone before anything else happens (typed ahead: no TextChanged in between)
+      buf, hd, res = review()
+      vim.cmd([[silent %!sed -e 's/( a )/(a)/' -e 's/a+1/a + 1/']])
+      break_undo(buf)
+      vim.cmd("silent undo")
+      vim.cmd("silent redo")
+      assert.same(FORMATTED, lines(buf))
+      assert_whole(buf, hd, res)
+    end)
+
+    it("undo far back, to a state whose rows are not remembered any more, leaves the hunks to Nvim's marks", function()
+      local orig = { "o1", "o2", "o3", "o4", "o5", "o6", "tail" }
+      local buf = new_buf(orig)
+      api.nvim_set_current_buf(buf)
+      local hd = diff.show(buf, { 0, 4 }, { "o1", "n1", "n2", "o4" }, { hints = false })
+      break_undo(buf)
+      local before = vim.fn.undotree(buf).seq_cur
+      assert.equal(hd:hunks()[1], hd:hunk_at(1))
+      assert.equal(hd:hunks()[1], hd:hunk_at(2))
+      -- one change: the first line of the hunk goes with the line above it, the line below it is rewritten
+      api.nvim_buf_set_lines(buf, 0, 2, false, {})
+      api.nvim_buf_set_lines(buf, 1, 2, false, { "O4" })
+      break_undo(buf)
+      assert.equal(hd:hunks()[1], hd:hunk_at(0))
+      assert.is_nil(hd:hunk_at(1))
+      -- more changes than undo states are remembered (each one is looked at, as when they are typed)
+      local states = diff._states
+      diff._states = 20
+      for i = 1, 30 do
+        api.nvim_buf_set_lines(buf, -2, -1, false, { "tail " .. i })
+        break_undo(buf)
+        assert.equal(hd:hunks()[1], hd:hunk_at(0))
+      end
+      diff._states = states
+      vim.cmd("silent undo " .. before)
+      api.nvim_exec_autocmds("TextChanged", { buf = buf })
+      assert.same({ "o1", "n1", "n2", "o4", "o5", "o6", "tail" }, lines(buf))
+      assert.is_nil(hd:hunk_at(0))
+      assert.equal(hd:hunks()[1], hd:hunk_at(1))
+      assert.equal(hd:hunks()[1], hd:hunk_at(2))
+      assert.is_nil(hd:hunk_at(3))
+      assert.is_true(hd:reject_all())
+      assert.same(orig, lines(buf))
+    end)
+
+    it("a hunk rewritten beyond tracking is given up (kept, reported); undoing the rewrite brings it back", function()
+      local orig = { "one", "two", "three", "four", "five", "six", "seven", "eight" }
+      local buf = new_buf(orig)
+      api.nvim_set_current_buf(buf)
+      local done
+      local hd = diff.show(buf, { 0, 8 }, { "one", "TWO", "three", "four", "five", "six", "SEVEN", "eight" }, {
+        on_done = function(r)
+          done = r
+        end,
+      })
+      assert.equal(2, #hd:hunks())
+      break_undo(buf)
+      -- four lines become five: where "TWO" went cannot be known from the change
+      api.nvim_buf_set_lines(buf, 0, 4, false, { "ONE", "two and", "a half", "THREE", "FOUR" })
+      break_undo(buf)
+      assert.is_nil(hd:hunk_at(1))
+      assert.equal("accepted", hd:hunks()[1].state)
+      assert.equal(hd:hunks()[2], hd:hunk_at(7)) -- the other hunk moved along
+      vim.wait(200, function()
+        return #notes > 0
+      end)
+      assert.equal(1, #notes)
+      assert.matches("1 review hunk", notes[1])
+      assert.is_true(hd:is_active())
+      assert.is_true(hd:reject(2))
+      assert.same({ "ONE", "two and", "a half", "THREE", "FOUR", "five", "six", "seven", "eight" }, lines(buf))
+      assert.equal("partial", done)
+
+      -- undo of the rewrite while the review is open: the hunk is back under review
+      local buf2 = new_buf(orig)
+      api.nvim_set_current_buf(buf2)
+      local hd2 = diff.show(buf2, { 0, 8 }, { "one", "TWO", "three", "four", "five", "six", "SEVEN", "eight" })
+      break_undo(buf2)
+      api.nvim_buf_set_lines(buf2, 0, 4, false, { "ONE", "two and", "a half", "THREE", "FOUR" })
+      break_undo(buf2)
+      assert.equal("accepted", hd2:hunks()[1].state)
+      vim.cmd("silent undo")
+      api.nvim_exec_autocmds("TextChanged", { buf = buf2 })
+      assert.equal("pending", hd2:hunks()[1].state)
+      assert.equal(hd2:hunks()[1], hd2:hunk_at(1))
+      -- redo of the rewrite: given up again (it would cover all the rewritten rows otherwise), and back with `u`
+      vim.cmd("silent redo")
+      api.nvim_exec_autocmds("TextChanged", { buf = buf2 })
+      assert.equal("accepted", hd2:hunks()[1].state)
+      for row = 0, 4 do
+        assert.is_nil(hd2:hunk_at(row), "row " .. row)
+      end
+      vim.cmd("silent undo")
+      api.nvim_exec_autocmds("TextChanged", { buf = buf2 })
+      assert.equal(hd2:hunks()[1], hd2:hunk_at(1))
+      assert.is_true(hd2:reject_all())
+      assert.same(orig, lines(buf2))
+    end)
+
+    it("rows that no longer hold a hunk's text after a rewrite (:sort) are not taken for it", function()
+      local orig = { "delta", "alpha", "charlie", "bravo", "echo", "foxtrot" }
+      local buf = new_buf(orig)
+      api.nvim_set_current_buf(buf)
+      local hd = diff.show(buf, { 0, 1 }, { "DELTA 1", "DELTA 2" })
+      break_undo(buf)
+      vim.cmd("silent sort")
+      local sorted = lines(buf)
+      assert.equal("DELTA 1", sorted[1])
+      assert.equal("alpha", sorted[3])
+      break_undo(buf)
+      -- as many rows as before, but rows 0-1 are "DELTA 1", "DELTA 2" only by the luck of this order: move them
+      vim.cmd("silent sort!")
+      assert.is_nil(hd:hunk_at(0))
+      assert.equal("accepted", hd:hunks()[1].state)
+      assert.is_true(hd:reject_all())
+      assert.same(vim.fn.reverse(sorted), lines(buf)) -- nothing was replaced
+    end)
+
+    it("hunks emptied by one deletion come back in their order", function()
+      for _, order in ipairs({ { 1, 2 }, { 2, 1 }, {} }) do
+        local buf = new_buf({ "keep1", "a", "keep2", "b", "keep3" })
+        api.nvim_set_current_buf(buf)
+        local hd = diff.show(buf, { 0, 5 }, { "keep1", "A", "keep2", "B", "keep3" }, { hints = false })
+        break_undo(buf)
+        api.nvim_win_set_cursor(0, { 2, 0 })
+        h.feed("3dd") -- "A", "keep2", "B"
+        break_undo(buf)
+        assert.same({ "keep1", "keep3" }, lines(buf))
+        for _, i in ipairs(order) do
+          assert.is_true(hd:reject(i))
+        end
+        hd:reject_all()
+        assert.same({ "keep1", "a", "b", "keep3" }, lines(buf), vim.inspect(order))
+      end
+    end)
+
+    it("a reload of the buffer from its file closes the review and leaves the new text alone", function()
+      local dir = h.tmpdir("diff-reload")
+      local path = dir .. "/f.txt"
+      local orig = { "one", "two", "three", "four", "five", "six" }
+      vim.fn.writefile(orig, path)
+      vim.cmd("edit " .. vim.fn.fnameescape(path))
+      local buf = api.nvim_get_current_buf()
+      vim.o.autoread = true
+      local done
+      local hd = diff.show(buf, { 1, 2 }, { "TWO a", "TWO b", "TWO c", "TWO d" }, {
+        on_done = function(r)
+          done = r
+        end,
+      })
+      vim.cmd("silent write") -- the preview is on disk
+      -- the file is put back outside (git checkout, git stash): 'autoread' reloads the unmodified buffer
+      vim.fn.writefile(orig, path)
+      local st = assert(vim.uv.fs_stat(path))
+      vim.uv.fs_utime(path, st.atime.sec + 10, st.mtime.sec + 10)
+      vim.cmd("silent! checktime")
+      assert.same(orig, lines(buf))
+      assert.is_false(hd:is_active())
+      api.nvim_win_set_cursor(0, { 2, 0 })
+      h.feed("gR") -- (rows 1-4 would have been replaced by "two")
+      assert.is_true(hd:reject_all())
+      assert.same(orig, lines(buf))
+      vim.wait(500, function()
+        return done ~= nil
+      end)
+      assert.equal("rejected", done)
+      assert.same({}, diff.list(buf))
+      assert.same({}, decor(buf))
+      assert.equal("", vim.fn.maparg("gR", "n"))
+      assert.matches("reloaded", notes[1] or "")
+      vim.cmd("bwipeout!")
+    end)
+  end)
+
+  describe("display", function()
+    local function numbered(n)
+      local l = {}
+      for i = 1, n do
+        l[i] = "line " .. i
+      end
+      return l
+    end
+
+    it("the removed lines above buffer line 1 are shown when a window comes to the top", function()
+      local buf = new_buf(numbered(100))
+      api.nvim_set_current_buf(buf)
+      vim.cmd("normal! G") -- e.g. ggVG<leader>aa: the answer arrives with the window at the end
+      diff.show(buf, { 0, 2 }, { "NEW" }, { title = "slop test" })
+      vim.cmd("normal! gg")
+      assert.equal(0, vim.fn.winsaveview().topfill)
+      diff._show_top(buf, api.nvim_get_current_win()) -- what WinScrolled runs for a window that got there
+      assert.equal(3, vim.fn.winsaveview().topfill) -- the title and two removed lines
+      -- ]h to that hunk shows them as well
+      vim.cmd("normal! G")
+      h.feed("]h")
+      assert.equal(1, api.nvim_win_get_cursor(0)[1])
+      assert.equal(3, vim.fn.winsaveview().topfill)
+      diff.close_all(buf)
+    end)
+
+    it("opens the folds over a review; ]h opens the fold of the hunk it goes to", function()
+      local buf = new_buf(numbered(40))
+      api.nvim_set_current_buf(buf)
+      vim.cmd("10,20fold")
+      assert.equal(10, vim.fn.foldclosed(12))
+      local hd = diff.show(buf, { 11, 14 }, { "NEW 12", "NEW 13", "NEW 14", "NEW 14b" })
+      assert.equal(-1, vim.fn.foldclosed(12))
+      vim.cmd("normal! zM")
+      assert.equal(10, vim.fn.foldclosed(12))
+      api.nvim_win_set_cursor(0, { 1, 0 })
+      h.feed("]h")
+      assert.equal(12, api.nvim_win_get_cursor(0)[1])
+      assert.equal(-1, vim.fn.foldclosed(12))
+      hd:close()
+    end)
+
+    it("jump = true puts the cursor of someone looking at the buffer on the first hunk", function()
+      local buf = new_buf(numbered(40))
+      api.nvim_set_current_buf(buf)
+      vim.cmd("20,30fold")
+      api.nvim_win_set_cursor(0, { 3, 0 })
+      local hd = diff.show(buf, { 24, 25 }, { "NEW 25" }, { jump = true })
+      assert.same({ 25, 0 }, api.nvim_win_get_cursor(0))
+      assert.equal(-1, vim.fn.foldclosed(25))
+      vim.cmd("normal! ''") -- a jump: back where the cursor was
+      assert.equal(3, api.nvim_win_get_cursor(0)[1])
+      hd:close()
+      -- a deletion at the end of the buffer: the last line, below which the removed lines are drawn
+      local hd2 = diff.show(buf, { 38, 40 }, {}, { jump = true })
+      assert.same({ 38, 0 }, api.nvim_win_get_cursor(0))
+      hd2:close()
+      -- at the top of the buffer the removed lines are in view
+      vim.cmd("normal! G")
+      local hd3 = diff.show(buf, { 0, 1 }, { "NEW 1" }, { jump = true })
+      assert.same({ 1, 0 }, api.nvim_win_get_cursor(0))
+      assert.equal(1, vim.fn.winsaveview().topfill)
+      hd3:close()
+      -- not the cursor of another buffer, and not under someone who is typing
+      local other = new_buf(numbered(10))
+      api.nvim_win_set_cursor(0, { 7, 0 })
+      local hd4 = diff.show(other, { 3, 4 }, { "NEW 4" }, { jump = true })
+      assert.equal(buf, api.nvim_get_current_buf())
+      assert.same({ 7, 0 }, api.nvim_win_get_cursor(0))
+      hd4:close()
+      _G.slop_test_jump = function()
+        _G.slop_test_handle = diff.show(buf, { 19, 20 }, { "NEW 20" }, { jump = true })
+      end
+      api.nvim_win_set_cursor(0, { 2, 0 })
+      h.feed("i<Cmd>lua _G.slop_test_jump()<CR>typed<Esc>")
+      assert.equal("typedline 2", lines(buf)[2])
+      _G.slop_test_handle:close()
+      _G.slop_test_jump, _G.slop_test_handle = nil, nil
+    end)
   end)
 end)

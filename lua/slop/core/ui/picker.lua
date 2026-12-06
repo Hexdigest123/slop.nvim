@@ -107,6 +107,38 @@ end
 ---@field index integer                  index in the original list
 ---@field text string
 ---@field positions integer[]            0-based BYTE offsets of matched characters
+---@field chars? integer[]               the same as character indices, until a row is drawn (builtin picker)
+
+--- Byte offsets (0-based) of the characters matchfuzzypos() reports.
+---@param text string
+---@param chars integer[]
+---@return integer[]
+local function byte_positions(text, chars)
+  if not text:find("[\128-\255]") then
+    return chars -- ASCII: a character is a byte
+  end
+  local pos = {}
+  for _, cidx in ipairs(chars) do
+    local b = vim.fn.byteidx(text, cidx)
+    pos[#pos + 1] = b >= 0 and b or cidx
+  end
+  return pos
+end
+
+--- Fuzzy-filter prepared entries (`{ text, index }`, in the order of `items`). The matched positions stay
+--- character indices (`chars`): only the rows that get drawn need byte offsets.
+---@param entries {text: string, index: integer}[]
+---@param items any[]
+---@param query string
+---@return slop.picker.Match[]
+local function fuzzy(entries, items, query)
+  local res = vim.fn.matchfuzzypos(entries, query, { key = "text" })
+  local out = {}
+  for i, e in ipairs(res[1]) do
+    out[i] = { item = items[e.index], index = e.index, text = e.text, chars = res[2][i] or {} }
+  end
+  return out
+end
 
 --- Pure fuzzy filter (matchfuzzypos). Empty query keeps the original order.
 ---@param items any[]
@@ -125,14 +157,9 @@ function M.filter(items, query, opts)
     end
     return out
   end
-  local res = vim.fn.matchfuzzypos(entries, query, { key = "text" })
-  for i, e in ipairs(res[1]) do
-    local pos = {}
-    for _, cidx in ipairs(res[2][i] or {}) do
-      local b = vim.fn.byteidx(e.text, cidx)
-      pos[#pos + 1] = b >= 0 and b or cidx
-    end
-    out[i] = { item = items[e.index], index = e.index, text = e.text, positions = pos }
+  out = fuzzy(entries, items, query)
+  for _, m in ipairs(out) do
+    m.positions, m.chars = byte_positions(m.text, m.chars), nil
   end
   return out
 end
@@ -433,14 +460,31 @@ local function pick_builtin(items, opts)
   local finish = once(opts)
 
   local state = {
-    items = type(items) == "table" and items or {},
+    items = {},
+    entries = {}, ---@type {text: string, index: integer}[]  what matchfuzzypos() filters, one per item
+    hls = {}, ---@type table<integer, table[]>  the highlights of an item's chunks
+    all = {}, ---@type slop.picker.Match[]  every item in order: the matches of an empty query
     loading = type(items) == "function",
     matches = {}, ---@type slop.picker.Match[]
+    query = nil, ---@type string?  the query `matches` was filtered with
     sel = 1,
+    top = 0, -- matches above the first row of the list window
     marks = {}, ---@type table<integer, boolean>
     closing = false,
     preview_tick = 0,
   }
+
+  --- `format` (the caller's code) and the flattening run once per item, not once per item and key.
+  local function set_items(list)
+    state.items, state.entries, state.hls, state.all = list, {}, {}, {}
+    state.query = nil -- (nothing is filtered yet: no narrowing from an older list)
+    for i, item in ipairs(list) do
+      local text, hls = flatten(formatted(item, opts))
+      state.entries[i] = { text = text, index = i }
+      state.hls[i] = hls
+      state.all[i] = { item = item, index = i, text = text, positions = {} }
+    end
+  end
   local L = layout(opts.preview ~= nil)
   local handles = {}
 
@@ -518,7 +562,7 @@ local function pick_builtin(items, opts)
         title = "Preview",
         zindex = 60,
         responsive = false,
-        wo = { wrap = false, number = true, cursorline = true },
+        wo = { wrap = false, number = true, cursorline = true, winfixbuf = true },
         on_close = on_close,
       })
     end
@@ -532,7 +576,7 @@ local function pick_builtin(items, opts)
       height = const(L.list.height),
       zindex = 60,
       responsive = false,
-      wo = { wrap = false, cursorline = false },
+      wo = { wrap = false, cursorline = false, winfixbuf = true },
       on_close = on_close,
     })
     handles.prompt = float.open({
@@ -546,6 +590,9 @@ local function pick_builtin(items, opts)
       title_pos = "left",
       zindex = 61,
       responsive = false,
+      -- winfixbuf: `:e`, `<C-^>` or `gf` in the prompt would put another buffer into the float and wipe the prompt
+      -- (its keys and autocmds with it), leaving the picker open with nothing to close it
+      wo = { winfixbuf = true },
       on_close = on_close,
     })
   end)
@@ -579,63 +626,112 @@ local function pick_builtin(items, opts)
     if not api.nvim_buf_is_valid(list_buf) then
       return
     end
+    local n = #state.matches
     local lines = {}
     if state.loading then
       lines = { "  loading…" }
-    elseif #state.matches == 0 then
+    elseif n == 0 then
       lines = { "  (no matches)" }
     else
-      for i, m in ipairs(state.matches) do
+      -- only the rows the window shows are written and highlighted (this runs on every key, also for a list of
+      -- 50000 todos): `top` scrolls them so that the selection stays in view
+      local height = handles.list:is_valid() and api.nvim_win_get_height(handles.list.win) or L.list.height
+      height = math.max(1, height)
+      if state.sel <= state.top then
+        state.top = state.sel - 1
+      elseif state.sel > state.top + height then
+        state.top = state.sel - height
+      end
+      state.top = math.max(0, math.min(state.top, n - height))
+      for row = 1, math.min(height, n - state.top) do
+        local m = state.matches[state.top + row]
         local mark = opts.multi and (state.marks[m.index] and "● " or "  ") or ""
-        lines[i] = mark .. m.text
+        lines[row] = mark .. m.text
       end
     end
     vim.bo[list_buf].modifiable = true
     api.nvim_buf_set_lines(list_buf, 0, -1, false, lines)
     vim.bo[list_buf].modifiable = false
     api.nvim_buf_clear_namespace(list_buf, ns, 0, -1)
-    if state.loading or #state.matches == 0 then
+    if state.loading or n == 0 then
       api.nvim_buf_set_extmark(list_buf, ns, 0, 0, { end_col = #lines[1], hl_group = "SlopDim" })
     else
-      for i, m in ipairs(state.matches) do
+      for row = 1, #lines do
+        local m = state.matches[state.top + row]
         local prefix = opts.multi and #(state.marks[m.index] and "● " or "  ") or 0
-        local _, hls = flatten(formatted(m.item, opts))
-        for _, h in ipairs(hls) do
-          pcall(api.nvim_buf_set_extmark, list_buf, ns, i - 1, h[1] + prefix, {
+        for _, h in ipairs(state.hls[m.index] or {}) do
+          pcall(api.nvim_buf_set_extmark, list_buf, ns, row - 1, h[1] + prefix, {
             end_col = h[2] + prefix,
             hl_group = h[3],
             priority = 100,
           })
         end
+        m.positions = m.positions or byte_positions(m.text, m.chars or {})
         for _, p in ipairs(m.positions) do
           local len = #(vim.fn.strcharpart(m.text:sub(p + 1), 0, 1))
-          pcall(api.nvim_buf_set_extmark, list_buf, ns, i - 1, p + prefix, {
+          pcall(api.nvim_buf_set_extmark, list_buf, ns, row - 1, p + prefix, {
             end_col = p + prefix + math.max(len, 1),
             hl_group = "SlopMatch",
             priority = 110,
           })
         end
       end
-      api.nvim_buf_set_extmark(list_buf, ns, state.sel - 1, 0, { line_hl_group = "SlopSelected", priority = 90 })
+      local row = state.sel - state.top
+      api.nvim_buf_set_extmark(list_buf, ns, row - 1, 0, { line_hl_group = "SlopSelected", priority = 90 })
       if handles.list:is_valid() then
-        pcall(api.nvim_win_set_cursor, handles.list.win, { state.sel, 0 })
+        pcall(api.nvim_win_set_cursor, handles.list.win, { row, 0 })
       end
     end
     if handles.prompt:is_valid() then
-      local footer = state.loading and "…" or ("%d/%d"):format(#state.matches, #state.items)
+      local footer = state.loading and "…" or ("%d/%d"):format(n, #state.items)
       handles.prompt:update({ footer = footer, footer_pos = "right" })
     end
   end
 
+  local function typed()
+    return api.nvim_buf_is_valid(prompt_buf) and (api.nvim_buf_get_lines(prompt_buf, 0, 1, false)[1] or "") or ""
+  end
+
   local function refresh()
-    local query = api.nvim_buf_is_valid(prompt_buf) and (api.nvim_buf_get_lines(prompt_buf, 0, 1, false)[1] or "") or ""
-    state.matches = state.loading and {} or M.filter(state.items, query, opts)
-    state.sel = 1
+    local query, last = typed(), state.query
+    state.query = query
+    if state.loading then
+      state.matches = {}
+    elseif vim.trim(query) == "" then
+      state.matches = state.all
+    else
+      local pool = state.entries
+      if last and vim.trim(last) ~= "" and #query > #last and vim.startswith(query, last) then
+        -- typed on: what matches the longer query matched the shorter one. Filter those only, in the order of
+        -- the items (matchfuzzypos() keeps it among equal scores).
+        local keep = {}
+        for _, m in ipairs(state.matches) do
+          keep[m.index] = true
+        end
+        pool = {}
+        for i, e in ipairs(state.entries) do
+          if keep[i] then
+            pool[#pool + 1] = e
+          end
+        end
+      end
+      state.matches = fuzzy(pool, state.items, query)
+    end
+    state.sel, state.top = 1, 0
     render_list()
     render_preview()
   end
 
+  --- The list is filtered on TextChangedI, which does not fire while typed keys are waiting: a <CR> right behind
+  --- the query (fast typing on a slow list, a paste, a macro, a mapping) would act on the list of an older query.
+  local function catch_up()
+    if state.query ~= typed() then
+      refresh()
+    end
+  end
+
   local function move(delta)
+    catch_up()
     local n = #state.matches
     if n == 0 then
       return
@@ -649,6 +745,7 @@ local function pick_builtin(items, opts)
     if state.closing then
       return
     end
+    catch_up()
     local m = current()
     if not m then
       return
@@ -717,6 +814,7 @@ local function pick_builtin(items, opts)
     maps[#maps + 1] = {
       { "<C-Space>" },
       function()
+        catch_up()
         local m = current()
         if m then
           state.marks[m.index] = not state.marks[m.index] or nil
@@ -763,6 +861,9 @@ local function pick_builtin(items, opts)
     if opts.initial and opts.initial ~= "" then
       api.nvim_buf_set_lines(prompt_buf, 0, -1, false, { (opts.initial:gsub("\n", " ")) })
     end
+    if type(items) == "table" then
+      set_items(items)
+    end
     refresh()
 
     if state.loading then
@@ -771,7 +872,7 @@ local function pick_builtin(items, opts)
           if state.closing then
             return
           end
-          state.items = list or {}
+          set_items(list or {})
           state.loading = false
           refresh()
         end)

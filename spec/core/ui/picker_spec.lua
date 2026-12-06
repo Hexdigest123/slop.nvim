@@ -390,6 +390,131 @@ describe("core.ui.picker", function()
       assert.are.same({ "a", "b" }, got.item)
     end)
 
+    it("keys right behind the typed query act on the filtered list (no TextChangedI while keys wait)", function()
+      -- feedkeys("…", "x") is typeahead from start to end, like a mapping, a macro, a paste or fast typing on a
+      -- slow list: the filter autocmd has not run when <CR> arrives
+      local _, got = open({ "docs", "explain", "fix", "tests" })
+      h.feed("ifix<CR>")
+      wait_for(function()
+        return got.called == 1
+      end)
+      assert.equal("fix", got.item)
+      local items = { "one", "two", "three" }
+      local second = picker.filter(items, "t")[2].item
+      _, got = open(items, { actions = { ["<C-v>"] = "vsplit" } })
+      h.feed("it<C-n><C-v>")
+      wait_for(function()
+        return got.called == 1
+      end)
+      assert.equal(second, got.item)
+      assert.equal("vsplit", got.action)
+      local hd
+      hd, got = open({ "a", "b", "c" }, { multi = true })
+      h.feed("ic<C-Space>")
+      assert.is_true(hd._state.marks[3])
+      hd.close()
+    end)
+
+    it("its windows keep their buffers (:enew in the prompt would leave a picker nothing can close)", function()
+      local hd, got = open({ "a", "b" })
+      vim.cmd.stopinsert()
+      local ok, err = pcall(vim.cmd, "enew")
+      assert.is_false(ok)
+      assert.matches("E1513", err)
+      assert.equal(hd._bufs.prompt, vim.api.nvim_win_get_buf(hd._handles.prompt.win))
+      assert.is_true(vim.wo[hd._handles.list.win].winfixbuf)
+      h.feed("<Esc>")
+      wait_for(function()
+        return got.called == 1
+      end)
+      assert.is_nil(got.item)
+    end)
+
+    it("writes only the rows the list window shows, scrolled with the selection", function()
+      local items = {}
+      for i = 1, 500 do
+        items[i] = ("item %03d"):format(i)
+      end
+      local formatted = 0
+      local hd, got = open(items, {
+        format = function(it)
+          formatted = formatted + 1
+          return { { it, "Title" } }
+        end,
+      })
+      local height = vim.api.nvim_win_get_height(hd._handles.list.win)
+      assert.is_true(height > 2 and height < 100)
+      local function shown()
+        return vim.api.nvim_buf_get_lines(hd._bufs.list, 0, -1, false)
+      end
+      local ns = require("slop.core.util").ns("picker")
+      local function selected_row()
+        for _, m in ipairs(vim.api.nvim_buf_get_extmarks(hd._bufs.list, ns, 0, -1, { details = true })) do
+          if m[4].line_hl_group == "SlopSelected" then
+            return m[2] + 1
+          end
+        end
+      end
+      assert.equal(500, #hd._state.matches)
+      assert.equal(height, #shown())
+      assert.equal("item 001", shown()[1])
+      assert.equal(1, selected_row())
+      for _ = 1, height + 4 do
+        hd._move(1)
+      end
+      -- the selection went past the last row: the rows scrolled, it is the last one
+      assert.equal(height + 5, hd._state.sel)
+      assert.equal(height, #shown())
+      assert.equal(("item %03d"):format(height + 5), shown()[height])
+      assert.equal(height, selected_row())
+      hd._move(-1)
+      assert.equal(height - 1, selected_row())
+      -- wrapping around
+      type_query(hd, "")
+      hd._move(-1)
+      assert.equal(500, hd._state.sel)
+      assert.equal("item 500", shown()[height])
+      assert.equal(height, selected_row())
+      hd._move(1)
+      assert.equal("item 001", shown()[1])
+      assert.equal(1, selected_row())
+      -- a filtered list shorter than the window
+      type_query(hd, "item 042")
+      assert.are.same({ "item 042" }, shown())
+      type_query(hd, "item 04")
+      local n = #picker.filter(items, "item 04")
+      assert.is_true(n > 1 and n < 500)
+      assert.equal(math.min(n, height), #shown())
+      -- `format` ran once per item, not once per item and key
+      assert.equal(500, formatted)
+      hd._move(1)
+      assert.equal(2, selected_row())
+      local expected = hd._state.matches[2].item
+      hd._accept()
+      wait_for(function()
+        return got.called == 1
+      end)
+      assert.equal(expected, got.item)
+    end)
+
+    it("typing on filters only what matched so far, with the result of a full filter", function()
+      local items = {}
+      for i = 1, 400 do
+        items[i] = ({ "alpha", "beta", "gamma", "delta", "été", "a b" })[i % 6 + 1] .. "/" .. i
+      end
+      local hd = open(items)
+      local function indices(matches)
+        return vim.tbl_map(function(m)
+          return m.index
+        end, matches)
+      end
+      for _, q in ipairs({ "a", "al", "al 1", "al 12", "al 1", "é", "ét1", "" }) do
+        type_query(hd, q)
+        assert.are.same(indices(picker.filter(items, q)), indices(hd._state.matches), q)
+      end
+      hd.close()
+    end)
+
     it("multi-select highlights stay aligned on marked lines", function()
       local hd = open({ "alpha", "beta" }, {
         multi = true,

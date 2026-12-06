@@ -87,6 +87,27 @@ local function history_paths(buf)
   return read, project
 end
 
+--- The history as read from its file: only lists of strings count. A hand-edited or foreign file must not break
+--- the prompt (walking it with <Up>, adding to it on submit).
+---@param data any
+---@return table<string, string[]>
+local function sane(data)
+  local out = {}
+  for key, list in pairs(type(data) == "table" and data or {}) do
+    if type(key) == "string" and type(list) == "table" then
+      -- (in index order: a JSON null leaves a hole, which ends ipairs())
+      local at = vim.tbl_filter(function(k)
+        return type(k) == "number" and type(list[k]) == "string"
+      end, vim.tbl_keys(list))
+      table.sort(at)
+      out[key] = vim.tbl_map(function(k)
+        return list[k]
+      end, at)
+    end
+  end
+  return out
+end
+
 local function load(buf)
   local path, project = history_paths(buf)
   if not path then
@@ -94,7 +115,7 @@ local function load(buf)
   end
   if not cache[path] then
     local data = vim.uv.fs_stat(path) and project.read_json(path) or nil
-    cache[path] = type(data) == "table" and data or {}
+    cache[path] = sane(data)
   end
   return cache[path], path
 end
@@ -282,7 +303,9 @@ function M.open(opts)
     enter = true,
     close_on_leave = true,
     responsive = not opts.anchor,
-    wo = { wrap = true, linebreak = true, cursorline = false },
+    -- winfixbuf: `gf` on an @file token, `<C-^>`, `<C-o>` or `:bnext` in the prompt would put another buffer into
+    -- the float: the prompt (bufhidden=wipe) and what was typed would be gone, its keys with it
+    wo = { wrap = true, linebreak = true, cursorline = false, winfixbuf = true },
   }
   if opts.anchor then
     float_opts.relative = "region"
@@ -324,7 +347,7 @@ function M.open(opts)
     local ok, err = pcall(function()
       if text then
         if opts.history then
-          add_history(opts.history, text, hist_buf)
+          pcall(add_history, opts.history, text, hist_buf) -- (the history is never in the way of the submit)
         end
         opts.on_submit(text)
       elseif opts.on_cancel then
