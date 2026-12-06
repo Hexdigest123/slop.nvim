@@ -1,4 +1,4 @@
---- Edit UI: dimmed in-flight region, spinner/status virt_lines, result sinks (float, scratch).
+--- Edit UI: region tracking, dimmed in-flight region, spinner/status virt_lines, result sinks (float, scratch).
 ---@class slop.edit.ui
 local M = {}
 
@@ -13,42 +13,246 @@ local function ns_status()
 end
 M.ns_region = ns_region
 
---- Region extmark: tracks edits, dims the text while the request runs.
----@param buf integer
----@param range slop.Range
----@return integer
-function M.region_mark(buf, range)
-  return util.region_mark(buf, ns_region(), range, {
-    hl_group = "SlopEditRegion",
-    priority = 150,
-    invalidate = true,
-  })
+local function log()
+  return require("slop.core.log").scope("edit")
 end
 
---- Normalise the tracked range of a whole-line region to whole lines. An end at column 0 is the start of the next
---- line (a line break typed at the end of the region, its last line deleted), unless the region's last line is an
---- empty line (then only when the region grew past its `rows` lines).
----@param buf integer
+local function line_len(buf, row)
+  return #(api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or "")
+end
+
+-- Region tracking -----------------------------------------------------------------------------------
+-- A region is followed by three extmarks:
+--   mark  a range (start left gravity, end right gravity): it grows with whatever replaces its text or is typed
+--         into it, and it is invalidated when all of its text is deleted
+--   head  a point on its first position, right gravity: whole lines inserted in front of an intact first line push
+--         it down, which tells them from text that replaced that line
+--   tail  a point on its last position, left gravity: what is typed behind an intact last line (a line break and
+--         more) leaves it at the end of that line
+-- The two points are invalidated when the line they are on is deleted. The range alone cannot tell text added
+-- next to the region from text that replaced its first or last line: it would take both in.
+
+---@class slop.edit.Track
+---@field buf integer
+---@field ns integer
+---@field linewise boolean
+---@field lines string[]                   the region's text when it was marked
+---@field empty_last boolean               whole-line region whose last line is empty
+---@field mark? integer
+---@field head? integer
+---@field tail? integer
+---@field at? slop.Range                   where range() saw the region last
+---@field hl? string                       highlight group of the region while it is tracked
+---@field dim? integer                     the extmark that draws it (kept on range())
+
+---@param t slop.edit.Track
 ---@param r slop.Range
----@param empty_last? boolean  the region's last line was empty
----@param rows? integer        the region's line count
----@return slop.Range
-function M.whole_lines(buf, r, empty_last, rows)
-  if r[4] == 0 and r[3] > r[1] and (not empty_last or r[3] - r[1] + 1 > (rows or math.huge)) then
+local function dim(t, r)
+  if not t.hl then
+    return
+  end
+  local ok, id = pcall(api.nvim_buf_set_extmark, t.buf, t.ns, r[1], r[2], {
+    id = t.dim,
+    end_row = r[3],
+    end_col = r[4],
+    hl_group = t.hl,
+    priority = 150,
+    strict = false,
+  })
+  if ok then
+    t.dim = id
+  end
+end
+
+---@param t slop.edit.Track
+local function undim(t)
+  if t.dim then
+    pcall(api.nvim_buf_del_extmark, t.buf, t.ns, t.dim)
+    t.dim = nil
+  end
+end
+
+---@param t slop.edit.Track
+---@param r slop.Range
+local function place(t, r)
+  t.mark = util.region_mark(t.buf, t.ns, r, { invalidate = true })
+  local point = { right_gravity = true, invalidate = true, strict = false }
+  t.head = api.nvim_buf_set_extmark(t.buf, t.ns, r[1], r[2], point)
+  point.right_gravity = false
+  t.tail = api.nvim_buf_set_extmark(t.buf, t.ns, r[3], r[4], point)
+  dim(t, r)
+end
+
+---@param t slop.edit.Track
+local function unplace(t)
+  if api.nvim_buf_is_valid(t.buf) then
+    for _, id in ipairs({ t.mark or false, t.head or false, t.tail or false }) do
+      if id then
+        pcall(api.nvim_buf_del_extmark, t.buf, t.ns, id)
+      end
+    end
+    undim(t)
+  end
+  t.mark, t.head, t.tail, t.dim = nil, nil, nil, nil
+end
+
+--- Position of an extmark, also of one that was invalidated (it stays where its text was).
+---@param t slop.edit.Track
+---@param id integer?
+---@return slop.Range? range, boolean gone  gone: invalidated or missing
+local function raw(t, id)
+  if not id then
+    return nil, true
+  end
+  local ok, m = pcall(api.nvim_buf_get_extmark_by_id, t.buf, t.ns, id, { details = true })
+  if not ok or type(m) ~= "table" or not m[1] then
+    return nil, true
+  end
+  local d = m[3] or {}
+  return { m[1], m[2], d.end_row or m[1], d.end_col or m[2] }, d.invalid == true
+end
+
+--- Whole lines of the range of a whole-line region. An end at column 0 is the start of the next line (a line break
+--- typed at the end of the region, its last line deleted), unless the region's last line is an empty line: then
+--- only when the region grew past its line count or that empty line was deleted.
+---@param t slop.edit.Track
+---@param r slop.Range
+---@param tail_gone boolean
+---@return slop.Range?
+local function whole(t, r, tail_gone)
+  local lc = api.nvim_buf_line_count(t.buf)
+  if r[4] == 0 and r[3] > r[1] and (not t.empty_last or r[3] - r[1] + 1 > #t.lines or tail_gone) then
     r[3] = r[3] - 1
   end
-  r[2], r[4] = 0, #(api.nvim_buf_get_lines(buf, r[3], r[3] + 1, false)[1] or "")
+  -- (the mark of a deleted last line of the buffer stays behind the new last line)
+  r[3] = math.min(r[3], lc - 1)
+  if r[1] > r[3] then
+    return nil
+  end
+  r[2], r[4] = 0, line_len(t.buf, r[3])
   return r
 end
 
----@param buf integer
----@param id integer?
+--- The range without what was added right next to the region (see the marks above).
+---@param t slop.edit.Track
+---@param r slop.Range
 ---@return slop.Range?
-function M.region(buf, id)
-  if not id then
+local function trimmed(t, r)
+  local head, head_gone = raw(t, t.head)
+  local tail, tail_gone = raw(t, t.tail)
+  -- lines in front: the head is still the start of its line, further down than the range begins
+  local above = head ~= nil and not head_gone and head[2] == 0 and head[1] > r[1]
+  -- lines behind: the tail is still the end of its line, further up than the range ends
+  local below = tail ~= nil and not tail_gone and tail[1] < r[3] and tail[2] == line_len(t.buf, tail[1])
+  if t.linewise then
+    local w = whole(t, r, tail_gone)
+    if not w then
+      return nil
+    end
+    if #t.lines == 1 and head_gone and tail_gone then
+      return nil -- the region's only line was deleted: the range holds what was typed behind it before
+    end
+    if above and head and head[1] <= w[3] then
+      w[1] = head[1]
+    end
+    if below and tail and not t.empty_last and tail[1] >= w[1] and tail[1] < w[3] then
+      w[3] = tail[1]
+      w[4] = line_len(t.buf, w[3])
+    end
+    return w
+  end
+  if above and head and head[1] <= r[3] then
+    r[1], r[2] = head[1], 0
+  end
+  if below and tail and tail[2] > 0 and (tail[1] > r[1] or (tail[1] == r[1] and tail[2] >= r[2])) then
+    r[3], r[4] = tail[1], tail[2]
+  end
+  return r
+end
+
+--- The region's text was deleted. When the very same text stands there again, that is the region: mark it anew.
+--- Undo then redo of the change that typed the text does this (redo does not bring extmarks back): the dead range
+--- mark then spans the text again. So does a rewrite of more than the region that leaves it where it was (redo of
+--- a bigger change, a filter over the whole buffer): the text is looked for where the region was seen last.
+---@param t slop.edit.Track
+---@param r slop.Range  where the invalidated range mark is now
+---@return slop.Range?
+local function revive(t, r)
+  local lc = api.nvim_buf_line_count(t.buf)
+  if t.linewise and r[1] <= lc - 1 then
+    if r[4] == 0 and r[3] > r[1] then
+      r[3] = r[3] - 1
+    end
+    r[3] = math.min(r[3], lc - 1)
+    r[2], r[4] = 0, line_len(t.buf, r[3])
+  end
+  for _, c in ipairs({ r, t.at or false }) do
+    local ok, text = pcall(function()
+      return c and c[3] <= lc - 1 and util.range_text(t.buf, c)
+    end)
+    if ok and text and vim.deep_equal(text, t.lines) then
+      local found = { c[1], c[2], c[3], c[4] }
+      unplace(t)
+      place(t, found)
+      return found
+    end
+  end
+  return nil
+end
+
+--- Track `range` of `buf` through edits. `opts.hl` dims it (the highlight follows range()).
+---@param buf integer
+---@param range slop.Range
+---@param linewise boolean
+---@param opts? {ns?: integer, hl?: string}
+---@return slop.edit.Track
+function M.track(buf, range, linewise, opts)
+  opts = opts or {}
+  local lines = util.range_text(buf, range)
+  ---@type slop.edit.Track
+  local t = {
+    buf = buf,
+    ns = opts.ns or ns_region(),
+    linewise = linewise == true,
+    lines = lines,
+    empty_last = linewise == true and lines[#lines] == "",
+    at = { range[1], range[2], range[3], range[4] },
+    hl = opts.hl,
+  }
+  place(t, range)
+  return t
+end
+
+--- Where the tracked region is now (whole lines for a whole-line region); nil when it was deleted.
+---@param t slop.edit.Track?
+---@return slop.Range?
+function M.range(t)
+  if not t or not t.mark or not util.buf_valid(t.buf) then
     return nil
   end
-  return util.mark_range(buf, ns_region(), id)
+  local r, gone = raw(t, t.mark)
+  if r then
+    if gone then
+      r = revive(t, r)
+    else
+      r = trimmed(t, r)
+    end
+  end
+  if r then
+    t.at = { r[1], r[2], r[3], r[4] }
+    dim(t, r)
+  else
+    undim(t)
+  end
+  return r
+end
+
+--- Stop tracking (removes the marks).
+---@param t slop.edit.Track?
+function M.untrack(t)
+  if t then
+    unplace(t)
+  end
 end
 
 local function truncate(s, width)
@@ -86,7 +290,7 @@ end
 
 ---@class slop.edit.StatusView
 ---@field buf integer
----@field mark integer?
+---@field track slop.edit.Track?
 ---@field status_id integer?
 ---@field agent string
 ---@field status string
@@ -101,7 +305,7 @@ function M.render_status(v, frame)
   if not util.buf_valid(v.buf) then
     return
   end
-  local r = M.region(v.buf, v.mark)
+  local r = M.range(v.track)
   if not r then
     return
   end
@@ -130,18 +334,14 @@ function M.render_status(v, frame)
   end
 end
 
---- Remove the region mark and status lines of a request.
----@param v {buf: integer, mark: integer?, status_id: integer?}
+--- Remove the region marks and status lines of a request.
+---@param v {buf: integer, track: slop.edit.Track?, status_id: integer?}
 function M.clear(v)
-  if api.nvim_buf_is_valid(v.buf) then
-    if v.mark then
-      pcall(api.nvim_buf_del_extmark, v.buf, ns_region(), v.mark)
-    end
-    if v.status_id then
-      pcall(api.nvim_buf_del_extmark, v.buf, ns_status(), v.status_id)
-    end
+  M.untrack(v.track)
+  if api.nvim_buf_is_valid(v.buf) and v.status_id then
+    pcall(api.nvim_buf_del_extmark, v.buf, ns_status(), v.status_id)
   end
-  v.mark, v.status_id = nil, nil
+  v.track, v.status_id = nil, nil
 end
 
 --- A short-lived error line at `row`.
@@ -164,72 +364,160 @@ function M.flash_error(buf, row, msg)
   end
 end
 
---- Markdown answer in a float (explain sink).
----@param title string
----@param text string
----@return slop.float.Handle?
-function M.show_float(title, text)
-  local lines = vim.split(vim.trim(text), "\n", { plain = true })
-  local buf = api.nvim_create_buf(false, true)
-  api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].bufhidden = "wipe"
-  vim.bo[buf].filetype = "markdown"
-  vim.bo[buf].modifiable = false
-  local float = require("slop.core.ui.float")
-  local width = math.max(40, math.min(100, vim.o.columns - 10))
-  local height = math.max(3, math.min(#lines + 1, math.floor(vim.o.lines * 0.7)))
-  local ok, h = pcall(float.open, {
-    buf = buf,
-    title = title,
-    width = width,
-    height = function()
-      return height
-    end,
-    close_keys = { "q", "<Esc>" },
-    wo = { wrap = true, linebreak = true, conceallevel = 2 },
-  })
-  if not ok then
-    require("slop.core.log").scope("edit").error("cannot open float: %s", h)
-    return nil
+-- Result windows --------------------------------------------------------------------------------------
+-- A result arrives whenever the agent is done: the user may be typing then (in the buffer, in the prompt of another
+-- edit, on the command line). A window taking the focus would get their keystrokes, and a prompt that loses the
+-- focus is cancelled. So result windows open only while the user is idle, and wait for that otherwise.
+
+local waiting = {} ---@type fun()[]
+local idle_group ---@type integer?
+
+--- Is the user in the middle of something a new window would disturb? Anything but Normal mode in a normal
+--- window: Insert/Visual/Operator-pending/Cmdline mode, a prompt, a float (prompt, picker, another result), the
+--- command-line window (no window can be opened from it).
+---@return boolean
+function M.busy()
+  local mode = api.nvim_get_mode()
+  if mode.blocking or (mode.mode ~= "n" and mode.mode ~= "nt") then
+    return true
   end
-  return h
+  if vim.fn.getcmdwintype() ~= "" then
+    return true
+  end
+  return api.nvim_win_get_config(0).relative ~= ""
 end
 
---- Lines in a named scratch buffer (core.ui.scratch), opened in a vsplit.
+local function flush()
+  while #waiting > 0 and not M.busy() do
+    local ok, err = pcall(table.remove(waiting, 1))
+    if not ok then
+      log().error("showing a result failed: %s", err)
+    end
+  end
+  if #waiting == 0 and idle_group then
+    pcall(api.nvim_del_augroup_by_id, idle_group)
+    idle_group = nil
+  end
+end
+
+--- Run `fn` now when the user is idle, else as soon as they are (in the order of the calls).
+---@param fn fun()
+---@return boolean now
+function M.when_idle(fn)
+  if #waiting == 0 and not M.busy() then
+    fn()
+    return true
+  end
+  waiting[#waiting + 1] = fn
+  if not idle_group then
+    idle_group = util.augroup("edit.idle", true)
+    -- whatever ends being busy: leaving a mode, a prompt or the command-line window; moving on in Normal mode
+    local events = { "ModeChanged", "WinEnter", "WinClosed", "CmdwinLeave", "CursorMoved", "CursorHold" }
+    api.nvim_create_autocmd(events, {
+      group = idle_group,
+      desc = "slop: show edit results once the user is idle",
+      callback = function()
+        vim.schedule(flush) -- (after the event: the mode and the current window are settled then)
+      end,
+    })
+  end
+  return false
+end
+
+--- Markdown answer in a float (explain sink). Opens (and takes the focus) when the user is idle.
+---@param title string
+---@param text string
+---@return boolean shown  false: it waits for the user to be idle
+function M.show_float(title, text)
+  local lines = vim.split(vim.trim(text), "\n", { plain = true })
+  local function open()
+    local buf = api.nvim_create_buf(false, true)
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    vim.bo[buf].bufhidden = "wipe"
+    vim.bo[buf].filetype = "markdown"
+    vim.bo[buf].modifiable = false
+    local float = require("slop.core.ui.float")
+    local width = math.max(40, math.min(100, vim.o.columns - 10))
+    local height = math.max(3, math.min(#lines + 1, math.floor(vim.o.lines * 0.7)))
+    local ok, h = pcall(float.open, {
+      buf = buf,
+      title = title,
+      width = width,
+      height = function()
+        return height
+      end,
+      close_keys = { "q", "<Esc>" },
+      wo = { wrap = true, linebreak = true, conceallevel = 2 },
+    })
+    if not ok then
+      pcall(api.nvim_buf_delete, buf, { force = true })
+      log().error("cannot open float: %s", h)
+    end
+  end
+  return M.when_idle(open)
+end
+
+--- Lines in a named scratch buffer (core.ui.scratch), shown in a vsplit. The buffer exists at once; its window
+--- opens when the user is idle and takes the focus only with `opts.enter`. Never throws: a result must not be lost
+--- (nor a failing request left unfinished) because no window can be opened.
 ---@param name string
 ---@param lines string[]
 ---@param filetype? string
----@param opts? {modifiable?: boolean, secret_path?: string}
----@return integer? buf
+---@param opts? {modifiable?: boolean, secret_path?: string, enter?: boolean}
+---@return integer? buf, boolean shown  shown = false: its window waits for the user to be idle
 function M.show_scratch(name, lines, filetype, opts)
   opts = opts or {}
-  local ok, res = pcall(function()
-    local scratch = require("slop.core.ui.scratch")
-    local buf = scratch.open(name, {
-      filetype = filetype,
-      layout = "vsplit",
-      enter = true,
-      modifiable = opts.modifiable ~= false,
-      secret_path = opts.secret_path,
-    })
-    scratch.set_lines(buf, lines)
-    return buf
+  local has_scratch, scratch = pcall(require, "slop.core.ui.scratch")
+  local ok, buf = pcall(function()
+    if has_scratch then
+      local id = scratch.get(name, {
+        filetype = filetype,
+        modifiable = opts.modifiable ~= false,
+        secret_path = opts.secret_path,
+      })
+      scratch.set_lines(id, lines)
+      return id
+    end
+    -- fallback when core.ui.scratch is unavailable
+    local id = api.nvim_create_buf(false, true)
+    vim.bo[id].buftype = "nofile"
+    vim.bo[id].bufhidden = "hide"
+    vim.bo[id].swapfile = false
+    pcall(api.nvim_buf_set_name, id, "slop://" .. name)
+    api.nvim_buf_set_lines(id, 0, -1, false, lines)
+    if filetype then
+      vim.bo[id].filetype = filetype
+    end
+    return id
   end)
-  if ok then
-    return res
+  if not ok then
+    log().error("cannot create the buffer slop://%s: %s", name, buf)
+    return nil, false
   end
-  -- fallback when core.ui.scratch is unavailable
-  vim.cmd("botright vnew")
-  local buf = api.nvim_get_current_buf()
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "hide"
-  vim.bo[buf].swapfile = false
-  pcall(api.nvim_buf_set_name, buf, "slop://" .. name)
-  api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  if filetype then
-    vim.bo[buf].filetype = filetype
+  local function open()
+    if not api.nvim_buf_is_valid(buf) then
+      return
+    end
+    local shown, err = pcall(function()
+      if has_scratch then
+        scratch.open(name, { layout = "vsplit", enter = opts.enter == true })
+      else
+        api.nvim_open_win(buf, opts.enter == true, { split = "right", win = -1 })
+      end
+    end)
+    if not shown then
+      -- e.g. E36 (no room for another window)
+      log().notify(
+        ("no window could be opened for slop://%s (%s); see it with :buffer %d"):format(
+          name,
+          (tostring(err):gsub("^.-(E%d+:)", "%1")),
+          buf
+        ),
+        vim.log.levels.WARN
+      )
+    end
   end
-  return buf
+  return buf, M.when_idle(open)
 end
 
 return M

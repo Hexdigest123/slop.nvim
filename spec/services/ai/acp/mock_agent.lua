@@ -4,6 +4,7 @@
 --   {
 --     "init": { ...initialize result... } | omitted (defaults below), "init_exit": code, "init_garbage": true,
 --     "auth_fail": true,
+--     "session_new_raw": {...},            -- session/new is answered with this message as it is (malformed replies)
 --     "turns": [ [action, ...], ... ],     -- one list per session/prompt, in arrival order
 --     "default_turn": [action, ...],       -- used when "turns" is exhausted
 --     "by_prompt": { "<exact prompt text>": [action, ...] }   -- wins over "turns"
@@ -17,6 +18,8 @@
 --   {"request": {"method": "...", "params": {...}}}          -> generic agent->client request, waits
 --   {"replace_region": "upper"|"same"|"lower"}               -> answers <slop:replacement> of the prompt's region
 --   {"sleep": ms} {"wait_cancel": true} {"stderr": "text"} {"stdout_garbage": "text"} {"exit": code}
+--   {"orphan": secs}        -> starts `sleep secs` that inherits our stderr and outlives us (its pid is logged)
+--   {"final_no_newline": true} -> answers the prompt without the final newline, then exits
 --   {"stop": "end_turn"|...} {"error": {"code": n, "message": "..."}}   (default: stop end_turn)
 -- Every received message and every answer to our own requests is appended to $SLOP_MOCK_LOG (NDJSON).
 local uv = vim.uv
@@ -142,6 +145,14 @@ local function run_turn(id, sid, actions)
         sessionUpdate = "agent_message_chunk",
         content = { type = "text", text = "Done.\n<slop:replacement>\n" .. region .. "\n</slop:replacement>\n" },
       })
+    elseif a.orphan then
+      -- what `stdio: ["pipe", "pipe", "inherit"]` gives a child of a real agent (an MCP or language server)
+      local _, pid = uv.spawn("sleep", { args = { tostring(a.orphan) }, stdio = { nil, nil, 2 } }, function() end)
+      log({ event = "orphan", pid = pid })
+    elseif a.final_no_newline then
+      io.stdout:write(vim.json.encode({ jsonrpc = "2.0", id = id, result = { stopReason = "end_turn" } }))
+      io.stdout:flush()
+      os.exit(0)
     elseif a.sleep then
       sleep(a.sleep)
     elseif a.wait_cancel then
@@ -217,6 +228,10 @@ local function handle(msg)
       else
         send({ id = msg.id, result = vim.empty_dict() })
       end
+    elseif m == "session/new" and plan.session_new_raw then
+      local reply = vim.deepcopy(plan.session_new_raw)
+      reply.id = msg.id
+      send(reply)
     elseif m == "session/new" then
       sessions = sessions + 1
       send({

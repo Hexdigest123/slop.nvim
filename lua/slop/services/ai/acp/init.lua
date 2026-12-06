@@ -131,13 +131,37 @@ local function buffer_for(path)
   end
 end
 
+--- `path` with its symlinks resolved. A path that does not exist (a buffer that was never written) is resolved as far
+--- as it exists: its directory may be reached through a link as well, like the root it is compared with.
+---@param path string  normalized
+---@return string
+local function resolve(path)
+  local real = vim.uv.fs_realpath(path)
+  if real then
+    return normalize(real)
+  end
+  local dir, rest = path, {}
+  while true do
+    local parent = vim.fs.dirname(dir)
+    if not parent or parent == dir then
+      return path
+    end
+    table.insert(rest, 1, vim.fs.basename(dir))
+    dir = parent
+    real = vim.uv.fs_realpath(dir)
+    if real then
+      return (normalize(real):gsub("/+$", "")) .. "/" .. table.concat(rest, "/")
+    end
+  end
+end
+
 --- Is `path` inside `root`? Symlinks are resolved for both, so a link can't escape the root.
 ---@param path string
 ---@param root string
 ---@return boolean
 local function inside(path, root)
-  local real = vim.uv.fs_realpath(path) or path
-  local base = vim.uv.fs_realpath(root) or root
+  local real = resolve(path)
+  local base = resolve(normalize(root))
   base = base:gsub("/+$", "")
   return real == base or real:sub(1, #base + 1) == base .. "/"
 end
@@ -191,10 +215,83 @@ local function redact_spans(secrets, src, lines)
   return out
 end
 
+--- Do format-specific rules (a cloak rule for this file name) say what is secret in the file? Providers without
+--- `match_path` (rules for any text) say nothing about a file's format.
+---@param secrets slop.secrets
+---@param path string
+---@param real? string
+---@return boolean
+local function has_rules(secrets, path, real)
+  for _, p in ipairs(secrets.providers()) do
+    if p.spans and type(p.match_path) == "function" then
+      for _, src in ipairs({ path, real }) do
+        local ok, yes = pcall(p.match_path, src)
+        if ok and yes then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+-- lines that only hold a file's structure: brackets and separators, YAML document marks, PEM armour
+local STRUCT = "^[%s%[%]{}%(%),;]*$"
+local ARMOUR = "^%s*%-%-%-%-%-[%u%d ]+%-%-%-%-%-%s*$"
+
+--- Is `value` no value at all (nothing, an opening bracket, a YAML block scalar mark)?
+---@param value string
+---@return boolean
+local function structural(value)
+  return value:find(STRUCT) ~= nil or value:find("^%s*[|>][%-+%d]*%s*$") ~= nil
+end
+
+--- What may be shown of a blocked file whose format no rule knows: its structure, never a value. A `key = value` /
+--- `key: value` line keeps its key, a section header and brackets stay, every other text (values, list items,
+--- comments, key material) becomes the placeholder. Coarse on purpose: what is a secret in such a file is unknown.
+---@param lines string[]
+---@param ph string
+---@return string[]
+local function redact_values(lines, ph)
+  local out = {}
+  for i, l in ipairs(lines) do
+    local indent, body = l:match("^(%s*)(.-)%s*$")
+    if body == "" or body == ph or l:find(STRUCT) or l:find(ARMOUR) or body == "---" or body == "..." then
+      out[i] = l
+    elseif body:find("^%[%[?[%w_][^%[%],]*%]%]?$") then
+      out[i] = l -- [section] / [[table]] (a JSON array on one line has quotes or commas)
+    else
+      -- what may stand before a key: a comment leader, YAML list dashes, `export`, an opening bracket
+      local lead, rest = body:match("^([#;/%-%s{%[,]*)(.*)$")
+      local exp = rest:match("^export%s+")
+      if exp then
+        lead, rest = lead .. exp, rest:sub(#exp + 1)
+      end
+      local key, sep, value = rest:match("^(\"[^\"]*\")(%s*[:=]%s*)(.*)$")
+      if not key then
+        key, sep, value = rest:match("^('[^']*')(%s*[:=]%s*)(.*)$")
+      end
+      if not key then
+        key, sep, value = rest:match("^([%w_.%-/@$]+)(%s*[:=]%s*)(.*)$")
+      end
+      if not key then
+        out[i] = indent .. lead .. (rest ~= "" and ph or "")
+      elseif structural(value) then
+        out[i] = l
+      else
+        out[i] = indent .. lead .. key .. sep .. ph
+      end
+    end
+  end
+  return out
+end
+
 --- Default `fs/read_text_file` handler: live buffer first (unsaved state), else disk; `line` is 1-based,
---- `limit` a line count. Redacted with core.secrets. Blocked paths are refused unless config
---- `secrets.agent_reads = "allow"` (their secret values are still redacted); paths outside `opts.root`
---- (default core.project.root()) are refused unless `opts.read_outside_root` is set; binary files are refused.
+--- `limit` a line count. Redacted with core.secrets, by the rules of the name and (for a symlink) of its target.
+--- Blocked paths are refused unless config `secrets.agent_reads = "allow"`: then they are served redacted by their
+--- cloak rules, private keys and token detectors, and a blocked file without rules of its own keeps only its
+--- structure (see redact_values). Paths outside `opts.root` (default core.project.root()) are refused unless
+--- `opts.read_outside_root` is set; binary files are refused.
 ---@param params {path: string, line?: integer, limit?: integer}
 ---@param opts? {root?: string, read_outside_root?: boolean}
 ---@return string? text, table? err
@@ -215,14 +312,15 @@ function M.read_text_file(params, opts)
     end
   end
   local secrets = require("slop.core.secrets")
-  -- a symlink with an innocent name must not expose a blocked file (globs and cloak rules match on names)
-  local real = vim.uv.fs_realpath(path)
+  -- a symlink with an innocent name must not expose a blocked file (globs and cloak rules match on names). The
+  -- resolved name also is the one Nvim gives the buffer of a file below a linked directory.
+  local real = resolve(path)
   local blocked = is_blocked(secrets, path, real)
   if blocked and not blocked_reads_allowed() then
     return nil, { code = -32603, message = "slop: reading this file is refused by the secrets policy: " .. path }
   end
   local lines
-  local buf = buffer_for(path) or (real and buffer_for(real))
+  local buf = buffer_for(path) or (real ~= path and buffer_for(real))
   if buf then
     lines = api.nvim_buf_get_lines(buf, 0, -1, false)
   else
@@ -251,11 +349,23 @@ function M.read_text_file(params, opts)
       return nil, { code = -32603, message = "slop: binary file: " .. path }
     end
   end
+  -- a link is redacted by the rules of its name and of the file it resolves to (rules match on names)
+  local other = real ~= path and real or nil
   if blocked then
     -- only with secrets.agent_reads = "allow": redact_lines() would replace every line of a blocked file
-    lines = redact_spans(secrets, real or path, lines)
+    lines = redact_spans(secrets, path, lines)
+    if other then
+      lines = redact_spans(secrets, other, lines)
+    end
+    if not has_rules(secrets, path, other) then
+      -- blocked by its name only: nothing says which of its values are secret, so none is shown
+      lines = redact_values(lines, secrets.placeholder())
+    end
   else
-    lines = secrets.redact_lines(real or path, lines, 0)
+    lines = secrets.redact_lines(path, lines, 0)
+    if other then
+      lines = secrets.redact_lines(other, lines, 0)
+    end
   end
   local first = math.max(1, tonumber(params.line) or 1)
   local last = #lines

@@ -45,13 +45,17 @@ answer as an inline diff you accept or reject hunk by hunk.
      the prompt history. `#preset` and `@file` complete as you type
      (also `<C-x><C-u>`). The region is tracked while the prompt (or the
      preset picker) is open: changes elsewhere in the buffer, such as another
-     request's preview, move it along; if the region is deleted nothing is
-     sent. Keys queued behind the edit key (a macro, a mapping such as
+     request's preview, move it along (lines it adds right above or below
+     the region stay out of it); if the region is deleted nothing is sent.
+     Keys queued behind the edit key (a macro, a mapping such as
      `<leader>aa#fix<C-s>`) go to the prompt.
 3. While the agent works the region is dimmed and a status line above it
    shows a spinner, the agent's latest activity ("Read foo.lua", "thinking",
    "writing") and the elapsed time. The statusline shows the native progress
-   message (|progress-message|) and the busy flag.
+   message (|progress-message|) and the busy flag. The prompt goes out when
+   the agent's session is open, and describes the region as it is then (its
+   text, its line numbers, the lines around it): what you change while the
+   agent starts is part of the request.
 4. The answer is applied as an inline diff: changed lines are real text
    highlighted with `SlopDiffAdd`, the removed lines are shown above them as
    virtual lines (`SlopDiffDelete`). Review with:
@@ -60,27 +64,57 @@ answer as an inline diff you accept or reject hunk by hunk.
      `]h` / `[h` next / previous hunk          `<C-r>` refine
    The whole review is one undo step: `u` after accepting restores the
    original text. Rejecting everything right away leaves the buffer exactly
-   as it was (not even 'modified'). Undoing a reject brings its hunk back for
-   review (redo rejects it again). A new review over rows another review
-   still has pending takes those hunks over: their text stays, and the new
-   review starts from it.
+   as it was (not even 'modified'). While the review is open, `u` takes back
+   the last reject: its hunk is under review again. With no rejected hunk
+   left, `u` withdraws the whole preview and the review closes. A reject
+   made after you changed the buffer yourself is an undo step of its own:
+   `u` brings its hunk back (for review, as long as the review is open),
+   redo rejects it again. A new review over rows another review still has
+   pending takes those hunks over: their text stays, and the new review
+   starts from it.
    The diff keys are buffer-local, exist only while a review is shown and
    are mapped with |:map-nowait|, so they act at once. `ga`, `gr`, `gA`,
    `gR` and `<C-r>` act only when the cursor is inside a hunk or the review
-   region, `]h` / `[h` move between the pending hunks; anywhere else the
-   keys keep their normal meaning (`<C-r>` redoes, `gR` starts Virtual
-   Replace mode, ...). While a review is shown, `gr` shadows the default LSP
-   maps `grn`, `grr`, `gra`, `gri`, `grt` and `grx` (Nvim 0.11+) in that
-   buffer; set another `reject` key under `edit.keymaps.diff` if you use them
-   during reviews.
+   region (for lines that were only removed: on the line they are drawn
+   above, at the end of the buffer on the last line), `]h` / `[h` move
+   between the pending hunks; anywhere else, also on the lines right above
+   and below the review, the keys keep their normal meaning (`<C-r>` redoes,
+   `gR` starts Virtual Replace mode, ...). While a review is shown, `gr`
+   shadows the default LSP maps `grn`, `grr`, `gra`, `gri`, `grt` and `grx`
+   (Nvim 0.11+) in that buffer; set another `reject` key under
+   `edit.keymaps.diff` if you use them during reviews.
 5. `<C-r>` (refine) asks for changes in the same agent session: the shown
-   diff is withdrawn and the agent's new answer is shown instead.
+   diff is withdrawn and the agent's new answer is shown instead. Refine
+   needs that session, a buffer it can change and the rows of the review:
+   when the agent process is gone (it crashed, or its command changed in
+   `ai.agents`), the buffer is not 'modifiable', or another change rewrote
+   the review's lines beyond recognition (a formatter, a filter), refine
+   says so and the shown diff stays for you to accept or reject.
+
+                                                          *slop-edit-tracking*
+The region is tracked while the request runs, so you can go on editing.
+Lines you add right above or below it are not part of it: `O` on its first
+line, `o` on its last, a paste, <CR> at the end of its last line and
+whatever you type from there. What you type into the region is.
 
 Conflict guard: if you change the region while the request is running, the
 answer is diffed against the current text, a warning line is shown and the
 diff is never applied automatically (even with `apply = "auto"`). If the
 region was deleted, or the buffer is no longer 'modifiable', the request
-fails and the answer goes to a scratch buffer instead.
+fails and the answer goes to a scratch buffer instead. Replacing all of the
+region's text at once (`cc` on a one-line region, a filter over the buffer)
+deletes it; a region whose very text is back in place, as after undo and
+redo, is found again.
+
+                                                           *slop-edit-results*
+Results never interrupt you. The diff of an edit only changes the buffer.
+The windows of the other results (the float of `explain`, the buffer of
+`tests`, the raw answer of a failed request) open while you are in Normal
+mode in a normal window; while you type, select, sit in a prompt or in the
+command-line window they wait until you are done, and a message tells you
+that the answer is ready. The raw answer of a failed request opens beside
+your window without taking the focus. When no window can be opened (no
+room), the message names the buffer (`:buffer N`).
 
 ==============================================================================
 3. KEYMAPS                                                  *slop-edit-keymaps*
@@ -97,7 +131,9 @@ Defaults (set any of them to `false` under `edit.keymaps` to disable):
 Diff review keys live under `edit.keymaps.diff` (buffer-local while a diff is
 shown, see |slop-edit-workflow| step 4): `accept = "ga"`, `reject = "gr"`,
 `accept_all = "gA"`, `reject_all = "gR"`, `next = "]h"`, `prev = "[h"`,
-`refine = "<C-r>"`.
+`refine = "<C-r>"`. Each of them can be `false`, and `diff = false` maps
+none of them (reviews are then driven through the Lua API of the diff,
+|slop-edit-diff|).
 
 <Plug> mappings: `<Plug>(slop-edit-edit)`, `<Plug>(slop-edit-preset)`,
 `<Plug>(slop-edit-agent)`, `<Plug>(slop-edit-cancel)`.
@@ -108,7 +144,12 @@ shown, see |slop-edit-workflow| step 4): `accept = "ga"`, `reject = "gr"`,
 :[range]Slop edit [run] [instruction]                         *:Slop-edit*
     Edit the [range] (whole lines), else the scope at the cursor. Without an
     instruction the prompt float opens. `run` is the default subcommand, so
-    `:'<,'>Slop edit make this faster` works.
+    `:'<,'>Slop edit make this faster` works. An instruction that starts
+    with the word `run`, `preset` or `agent` needs the explicit `run`
+    (`:Slop edit run run the tests first`): those words are subcommands
+    with arguments. `list ...` and `cancel ...` are instructions unless
+    they are the subcommands below (`list` alone; `cancel`, `cancel all`,
+    `cancel {id}`).
 
 :[range]Slop edit preset [name]
     Run a preset (picker without a name).
@@ -117,8 +158,9 @@ shown, see |slop-edit-workflow| step 4): `accept = "ga"`, `reject = "gr"`,
     Switch the agent used by new requests for this session (picker without a
     name). The configured default is `edit.agent`.
 
-:Slop edit cancel [all]
-    Cancel the request under the cursor / the only one / pick one, or all.
+:Slop edit cancel [all|{id}]
+    Cancel the request under the cursor / the only one / pick one, or all,
+    or the one with that id (`:Slop edit list` shows the ids).
 
 :Slop edit list
     List running and in-review requests.
@@ -137,7 +179,9 @@ Start the instruction with `#name` (completed in the prompt) or use
   `refactor`   refactor for readability
   `optimize`   optimize for performance
 
-Text after `#name` is added as extra instructions. Presets are data; add or
+Text after `#name` is added as extra instructions. A name may hold any
+characters (`fix.types`, `add types`); in the prompt the longest preset name
+that follows the `#` and ends at a blank is taken. Presets are data; add or
 override them in `edit.presets` (`false` removes one): >lua
     edit = {
       presets = {
@@ -166,8 +210,10 @@ Rules files: every existing file of `edit.rules_files` under the project root
 (default `.nvim/rules.md`, `AGENTS.md`, `CLAUDE.md`) is included.
 
 @file: `@path/to/file` in the instruction attaches that file (relative to the
-project root, or absolute). The live buffer content is used when the file is
-loaded; files over 100 KiB are truncated; blocked files (|slop-secrets|) are
+project root, absolute, or `~/...`; nothing else is expanded: `$NAME` and a
+`~` elsewhere are part of the file name). The live buffer content is used
+when the file is loaded; files over 100 KiB are truncated; blocked files
+(|slop-secrets|) are
 skipped with a warning, also through a symlink with another name (rules
 files too). Agents that support embedded context receive the files as
 `resource` blocks, others inline.
@@ -194,22 +240,38 @@ Optional per-agent fields: `env` (added to the inherited environment),
 One agent process per agent name is started on first use and kept running;
 each request gets its own session (`session/new`), so requests are independent
 and run concurrently. The process (its whole process group) is stopped when
-Neovim exits.
+Neovim exits. When it exits on its own, the requests it was working on fail
+at once (also while a child of it, such as an MCP server, still holds its
+output open: such a leftover in its process group is stopped as well) and
+the next request starts it again. It runs in the project root of the first
+request (in another directory that exists, should that one be gone); every
+session names its own project root.
+
+A finished request closes its session with `session/close` when the agent
+announces that capability (`sessionCapabilities.close`). ACP v1 has no other
+way to end a session: an agent without it keeps one session per request
+until its process ends, and what a session costs there is the agent's
+matter. Restarting Neovim (or changing the agent's `cmd`) starts it afresh.
 
 Replacement-text protocol:
 - slop advertises only the `fs.readTextFile` client capability. Reads are
   served from loaded buffers (unsaved text) or disk, redacted, and refused for
   blocked files (also through a symlink with another name), for binary files
-  and for paths outside the project root (symlinks resolved).
+  and for paths outside the project root (symlinks resolved, also the linked
+  directory a not yet written buffer lies in). A symlink is redacted by the
+  rules of its own name and of the file it points to.
   Set `read_outside_root = true` on an agent in `ai.agents` to lift the root
   limit for that agent.
 - `secrets.agent_reads` (|slop-config|) decides whether slop's own file reads
   serve blocked files. `"deny"` (default) refuses them as described here.
-  `"allow"` serves them with their secret values redacted (cloak rules,
-  private keys, token detectors). It never grants a permission request that
-  touches a blocked file: with that permission the agent would read the file
-  with its own tools, unredacted. Edits, moves and deletes of blocked files
-  are always rejected.
+  `"allow"` serves them redacted: a file that has cloak rules of its own
+  (`.env`, `.netrc`, `.npmrc`, ...) by those rules, private keys and token
+  detectors included; any other blocked file (`credentials.json`,
+  `secrets.yaml`, `.pypirc`, a kube config) with every value replaced, so
+  that only its keys, section names and brackets remain. It never grants a
+  permission request that touches a blocked file: with that permission the
+  agent would read the file with its own tools, unredacted. Edits, moves and
+  deletes of blocked files are always rejected.
 - The prompt asks for exactly one `<slop:replacement>...</slop:replacement>`
   block containing the new region text. When the answer mentions the tag in
   its prose, the block that is actually closed is used.
@@ -220,13 +282,20 @@ Replacement-text protocol:
   kind and paths of its earlier `tool_call` updates, not just the permission
   request); a blocked path anywhere rejects it, whatever the tool kind.
 - Fallbacks when the agent ignores the protocol: the diff of a rejected edit
-  of this file (a fragment of the region, or the whole file), then the last
-  fenced code block, else an error and the raw answer in a scratch buffer.
+  of this file, then the last fenced code block, else an error and the raw
+  answer in a scratch buffer. A diff is used when it is a fragment that
+  occurs exactly once in the region, or the whole file (its text before and
+  after the region unchanged; for a region that reaches the first or the
+  last line of the buffer its old text must be the buffer's). A fragment
+  that is not found, or more than once, is skipped, and an edit the agent
+  repeats after the rejection counts once.
 - The replacement is validated: CRLF removed, a code fence around the whole
   block removed (unless the region itself is one fenced block), a trailing
   newline of whole-line regions dropped (kept when the region's own last line
-  is empty), the base indentation restored if the agent dropped it, answers
-  containing `<redacted>` (or nested tags) refused.
+  is empty), the base indentation restored if the agent dropped it (the
+  lines the answer shares with the region tell; a line at column 0 alone,
+  such as a label or a heredoc, does not), answers containing `<redacted>`
+  (or nested tags) refused.
 
                                                              *slop-edit-modes*
 Permission modes: some agents start sessions in a mode that approves actions
@@ -319,13 +388,31 @@ These are shared with other modules (rest uses the diff for AI gen/fix).
 `require("slop.core.ui.diff")`
   show({buf}, {range}, {new_lines}, {opts}) -> handle
       Applied preview of replacing rows `[range[1], range[2])` (0-based,
-      end-exclusive; equal = insertion) of any buffer. {opts}: `keymaps`,
-      `on_refine(handle)`, `on_done(result, handle)`, `conflict`, `title`,
-      `hints` (default true), `jump` (default false).
+      end-exclusive; equal = insertion) of any buffer. {opts}: `keymaps`
+      (a table of review keys, each may be `false`; `false` instead of the
+      table maps no review key at all), `on_refine(handle)`,
+      `on_done(result, handle)`, `conflict`, `title`, `hints` (default
+      true), `jump` (default false).
   handle: `:hunks()`, `:accept(i?)`, `:reject(i?)`, `:accept_all()`,
       `:reject_all()`, `:next()`, `:prev()`, `:close()` (rejects pending),
       `:is_active()`, `:range()`, `:hunk_at(row)`.
+      `:reject()`, `:reject_all()` and `:close()` return `ok, err`: `false`
+      and the reason when the old lines could not be put back (the buffer
+      is not 'modifiable'). The hunks then stay pending and the review
+      open.
+      `:range()` is the rows of the whole preview (end-exclusive). It is
+      nil once the review is closed, and while a change that rewrote its
+      lines left no way to tell where it is (its hunks are still known:
+      `:hunk_at(row)`).
   compute({old}, {new}) -> hunks (pure)   list({buf})   close_all({buf}?)
+  A review follows the changes made to its lines, also those that rewrite
+  whole lines: a formatter on `:w`, `gc`, `:move`, a filter. A hunk such a
+  change rewrote into other text is given up with a warning: it is kept as
+  it is, like an accepted hunk, and comes back for review when that change
+  is undone while the review is still open (with no pending hunk left the
+  review ends). Reloading the buffer from its file (`:checktime` after a
+  change from outside, `:edit!`) closes the review: the text is as loaded.
+  Closed folds over the pending hunks of a review are opened.
   Review keys (buffer-local while a review is shown) are mapped with
   |:map-nowait|; while a review is shown `gr` shadows the 0.11+ default LSP
   maps `grn`, `grr`, `gra`, `gri`, `grt` and `grx`. `ga`, `gr`, `gA`, `gR`
@@ -371,6 +458,8 @@ over stdio) usable by any module:
       })
     end)
 <
+`session:is_open()` tells whether a session can still take a prompt (false
+once it was closed or its agent process is gone).
 Also: `acp.get(name)`, `acp.clients()`, `acp.stop_all()`,
 `acp.decide(req, policy?)`, `acp.read_text_file(params)`, `acp.text()`,
 `acp.resource()`, `acp.resource_link()`, `acp.block_text(block)`,

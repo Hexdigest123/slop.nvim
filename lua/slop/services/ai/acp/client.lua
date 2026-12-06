@@ -37,8 +37,9 @@ local function mode_state(t)
     if type(opt) == "table" and opt.category == "mode" and opt.type == "select" and type(opt.id) == "string" then
       local values = {}
       for _, o in ipairs(type(opt.options) == "table" and opt.options or {}) do
-        for _, v in ipairs(type(o.options) == "table" and o.options or { o }) do
-          if type(v.value) == "string" then
+        -- (an option, or a group of options; anything else an agent puts here is skipped)
+        for _, v in ipairs(type(o) == "table" and type(o.options) == "table" and o.options or { o }) do
+          if type(v) == "table" and type(v.value) == "string" then
             values[#values + 1] = { id = v.value, name = v.name, description = v.description }
           end
         end
@@ -71,7 +72,8 @@ local function pick_ask_mode(available)
     end
   end
   for _, v in ipairs(available) do
-    local text = ((v.name or "") .. " " .. (v.description or "")):lower()
+    local name = type(v.name) == "string" and v.name or ""
+    local text = (name .. " " .. (type(v.description) == "string" and v.description or "")):lower()
     if
       text:find("always ask", 1, true)
       or text:find("ask before", 1, true)
@@ -109,6 +111,13 @@ Session.__index = Session
 ---@return boolean
 function Session:is_busy()
   return self._turn ~= nil
+end
+
+--- Can the session still take a prompt? False once it was closed or its agent process is gone (sessions do not
+--- survive a restart of the agent).
+---@return boolean
+function Session:is_open()
+  return not self._closed and self.client.sessions[self.id] == self and self.client:is_running()
 end
 
 ---@param turn slop.acp.Turn
@@ -238,10 +247,12 @@ function Client:stderr_tail(n)
 end
 
 local function fmt_err(prefix, err, tail)
-  local msg = type(err) == "table" and (err.message or vim.inspect(err)) or tostring(err)
+  -- (agents are not always exact about JSON-RPC: `message` may be missing or no string)
+  local msg = type(err) == "table" and (type(err.message) == "string" and err.message or vim.inspect(err))
+    or tostring(err)
   local s = prefix .. msg
   tail = tail or (type(err) == "table" and err.stderr) or ""
-  if tail ~= "" then
+  if type(tail) == "string" and tail ~= "" then
     s = s .. "\n" .. tail
   end
   return s
@@ -409,11 +420,27 @@ function Client:start(cb)
       s._closed = true
     end
   end
+  local cwd = self._opts.cwd
+  if cwd and not vim.uv.fs_stat(cwd) then
+    -- the directory the client was created in is gone (a removed worktree, a temporary checkout): the process only
+    -- needs one that exists, every session brings its own cwd
+    local ok, root = pcall(function()
+      return require("slop.core.project").root()
+    end)
+    cwd = nil
+    for _, dir in ipairs({ ok and root or false, vim.fn.getcwd(), vim.uv.os_homedir() or false }) do
+      if dir and vim.uv.fs_stat(dir) then
+        cwd = dir
+        break
+      end
+    end
+    self._opts.cwd = cwd
+  end
   local rpc, err
   rpc, err = rpc_mod.spawn({
     cmd = self.config.cmd,
     env = self.config.env,
-    cwd = self._opts.cwd,
+    cwd = cwd,
     name = self.agent,
     timeout = self.config.timeout,
     methods = self:_methods(),
@@ -506,28 +533,47 @@ function Client:new_session(opts, cb)
       cb(nil, err)
       return
     end
-    local cwd = vim.fs.normalize(vim.fn.fnamemodify(opts.cwd or self._opts.cwd or vim.fn.getcwd(), ":p"))
+    local cwd = vim.fn.fnamemodify(opts.cwd or self._opts.cwd or vim.fn.getcwd(), ":p")
+    cwd = vim.fs.normalize(cwd, { expand_env = false }) -- (a `$` in a directory name is no variable)
     if #cwd > 1 then
       cwd = cwd:gsub("/$", "")
     end
     self:request("session/new", { cwd = cwd, mcpServers = {} }, function(result, serr)
-      if serr or type(result) ~= "table" or type(result.sessionId) ~= "string" then
-        cb(nil, fmt_err(("agent %s: session/new failed: "):format(self.agent), serr or "no sessionId"))
-        return
+      -- the caller is told exactly once, whatever the agent answered (a result we choke on must not leave it waiting)
+      local told = false
+      local function tell(session, err)
+        if not told then
+          told = true
+          cb(session, err)
+        end
       end
-      local session = setmetatable({
-        id = result.sessionId,
-        client = self,
-        cwd = cwd,
-        read_text_file = opts.read_text_file,
-        _perms = {},
-        _tools = {},
-        _closed = false,
-      }, Session)
-      self.sessions[session.id] = session
-      self:_apply_mode(session, result, function()
-        cb(session, nil)
+      local ok, perr = pcall(function()
+        if serr or type(result) ~= "table" or type(result.sessionId) ~= "string" then
+          tell(nil, fmt_err(("agent %s: session/new failed: "):format(self.agent), serr or "no sessionId"))
+          return
+        end
+        local session = setmetatable({
+          id = result.sessionId,
+          client = self,
+          cwd = cwd,
+          read_text_file = opts.read_text_file,
+          _perms = {},
+          _tools = {},
+          _closed = false,
+        }, Session)
+        self.sessions[session.id] = session
+        local mok, merr = pcall(self._apply_mode, self, session, result, function()
+          tell(session, nil)
+        end)
+        if not mok then
+          -- the mode catalogue is malformed: the session itself is fine (as when a mode switch fails)
+          log().warn("agent %s: could not read the session modes (%s)", self.agent, tostring(merr))
+          tell(session, nil)
+        end
       end)
+      if not ok then
+        tell(nil, ("agent %s: session/new failed: %s"):format(self.agent, tostring(perr)))
+      end
     end)
   end)
 end

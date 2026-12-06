@@ -89,32 +89,75 @@ local function cut_file(text, before, after)
   end
 end
 
---- Apply ACP diffs ({path, oldText, newText}) of rejected edits for our file to the region.
+--- Occurrences of `sub` in `s` (plain text, not overlapping).
+---@param s string
+---@param sub string
+---@return integer
+local function count(s, sub)
+  local n, init = 0, 1
+  while true do
+    local a, b = s:find(sub, init, true)
+    if not a then
+      return n
+    end
+    n, init = n + 1, b + 1
+  end
+end
+
+--- The new text of the region, when a diff replaces the whole file. A fragment that is not found in the region
+--- must not pass for one: with nothing of the file around the region on one side (a region up to the first or the
+--- last line, or the whole buffer) any text "keeps" that side, so the diff's old text has to be the file as we know
+--- it; with text on both sides, the new text keeping both is evidence enough.
+---@param old string?  the diff's old text (nil: the file is new to the agent, its new text is the whole file)
+---@param new string
+---@param ctx slop.edit.ReplaceCtx
+---@return string?
+local function whole_file(old, new, ctx)
+  local before, after = ctx.file_before, ctx.file_after
+  if not before or not after then
+    return nil
+  end
+  if old and (before == "" or after == "") then
+    local file = before .. ctx.old_text .. after
+    if old ~= file and old ~= file .. "\n" then
+      return nil
+    end
+  end
+  -- whole-file contents usually end with the file's final newline, which buffer text never has
+  return new:sub(-1) == "\n" and cut_file(new:sub(1, -2), before, after) or cut_file(new, before, after)
+end
+
+--- Apply ACP diffs ({path, oldText, newText}) of rejected edits for our file to the region: a fragment that occurs
+--- exactly once in the region is replaced there, a diff of the whole file is cut down to the region; anything else
+--- (a fragment that is not there, or more than once) is skipped. A repeated diff counts once: agents retry a
+--- rejected edit.
 ---@param diffs table[]
 ---@param ctx slop.edit.ReplaceCtx
 ---@return string?
 function M.from_diffs(diffs, ctx)
   local region = ctx.old_text
   local applied = false
+  local seen = {} ---@type table<string, true>
   for _, d in ipairs(diffs or {}) do
     if
       type(d) == "table"
       and type(d.newText) == "string"
-      and (not ctx.path or not d.path or vim.fs.normalize(d.path) == ctx.path)
+      and (not ctx.path or not d.path or vim.fs.normalize(d.path, { expand_env = false }) == ctx.path)
     then
-      local old = type(d.oldText) == "string" and d.oldText or nil
-      local before, after = ctx.file_before, ctx.file_after
-      if old and old ~= "" and select(2, region:gsub(vim.pesc(old), "")) == 1 then
-        local s, e = region:find(old, 1, true)
-        region = region:sub(1, s - 1) .. d.newText .. region:sub(e + 1)
-        applied = true
-      elseif before and after then
-        -- whole-file contents usually end with the file's final newline, which buffer text never has
-        local cut = d.newText:sub(-1) == "\n" and cut_file(d.newText:sub(1, -2), before, after)
-          or cut_file(d.newText, before, after)
-        if cut then
-          region = cut
+      local old = type(d.oldText) == "string" and d.oldText ~= "" and d.oldText or nil
+      local key = (old or "") .. "\0" .. d.newText
+      if not seen[key] then
+        seen[key] = true
+        if old and count(region, old) == 1 then
+          local s, e = region:find(old, 1, true)
+          region = region:sub(1, s - 1) .. d.newText .. region:sub(e + 1)
           applied = true
+        else
+          local cut = whole_file(old, d.newText, ctx)
+          if cut then
+            region = cut
+            applied = true
+          end
         end
       end
     end
@@ -160,6 +203,51 @@ local function min_indent(lines)
   return best
 end
 
+--- Did the agent drop the base indentation `base` of `old` in `new`? A line at column 0 alone does not say so: a
+--- label, a preprocessor line or the body of a heredoc belongs there. The lines both texts share tell: they kept
+--- their indentation, or lost exactly `base`. The first line counts most (an edit usually keeps it, and it stands
+--- where the region's first line stood); without any shared line, a first line at column 0 means dropped.
+---@param old string[]
+---@param new string[]
+---@param base string
+---@return boolean
+local function dropped_indent(old, new, base)
+  local indents = {} ---@type table<string, table<string, true>>  text -> its indentations in `old`
+  local old_first ---@type {[1]: string, [2]: string}?  indentation and text of the first line with text
+  for _, l in ipairs(old) do
+    local ind, text = l:match("^([ \t]*)(.-)%s*$")
+    if text ~= "" then
+      old_first = old_first or { ind, text }
+      indents[text] = indents[text] or {}
+      indents[text][ind] = true
+    end
+  end
+  local kept, dropped = 0, 0
+  local first ---@type {[1]: string, [2]: string}?
+  for _, l in ipairs(new) do
+    local ind, text = l:match("^([ \t]*)(.-)%s*$")
+    if text ~= "" then
+      first = first or { ind, text }
+      local known = indents[text]
+      if known and known[ind] then
+        kept = kept + 1
+      elseif known and known[base .. ind] then
+        dropped = dropped + 1
+      end
+    end
+  end
+  if not first or not old_first then
+    return false
+  end
+  if first[2] == old_first[2] then
+    return base .. first[1] == old_first[1]
+  end
+  if kept ~= dropped then
+    return dropped > kept
+  end
+  return first[1] == ""
+end
+
 --- Re-indent `new` to the base indentation of `old` when the agent dropped it entirely.
 ---@param old string[]
 ---@param new string[]
@@ -167,6 +255,9 @@ end
 function M.reindent(old, new)
   local base_old, base_new = min_indent(old), min_indent(new)
   if not base_old or base_old == "" or not base_new or base_new ~= "" then
+    return new
+  end
+  if not dropped_indent(old, new, base_old) then
     return new
   end
   local out = {}

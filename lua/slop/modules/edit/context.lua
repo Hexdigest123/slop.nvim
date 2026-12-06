@@ -23,6 +23,26 @@ end
 ---@field text string
 ---@field filetype? string
 
+--- Normalized path, nothing expanded: `$NAME` in a file name is part of the name ("routes/$id.tsx"), no variable.
+---@param path string
+---@return string
+local function norm(path)
+  return vim.fs.normalize(path, { expand_env = false })
+end
+
+--- The file a name in an instruction stands for: absolute, in the home directory (`~/...`), else below `root` (as
+--- services.ai.context reads it). vim.fs.normalize alone takes every leading "~" for the home directory.
+---@param path string
+---@param root string
+---@return string
+local function resolve(path, root)
+  local home = path == "~" or path:sub(1, 2) == "~/"
+  if not home and path:sub(1, 1) ~= "/" and not path:match("^%a:[/\\]") then
+    path = vim.fs.joinpath(root, path)
+  end
+  return norm(path)
+end
+
 --- The file a path resolves to through symlinks, when that is another name: secret globs and cloak rules match names,
 --- so a link with an innocent name must be judged (and redacted) by its target too.
 ---@param abs string
@@ -33,15 +53,12 @@ local function link_target(abs)
 end
 
 --- Content of a file for the prompt (live buffer first), redacted. nil + reason when blocked/missing.
----@param path string                      absolute or relative to root
+---@param path string                      absolute, `~/...`, or relative to root
 ---@param root string
 ---@return slop.edit.FileText?, string?
 function M.file(path, root)
   local secrets = require("slop.core.secrets")
-  local abs = vim.fs.normalize(path)
-  if abs:sub(1, 1) ~= "/" and not abs:match("^%a:[/\\]") then
-    abs = vim.fs.normalize(vim.fs.joinpath(root, abs))
-  end
+  local abs = resolve(path, root)
   local real = link_target(abs)
   if secrets.is_blocked(abs) or (real and secrets.is_blocked(real)) then
     return nil, "blocked by secrets rules: " .. path
@@ -58,7 +75,7 @@ function M.file(path, root)
   end
   local text
   for _, b in ipairs(api.nvim_list_bufs()) do
-    if api.nvim_buf_is_loaded(b) and vim.fs.normalize(api.nvim_buf_get_name(b)) == abs then
+    if api.nvim_buf_is_loaded(b) and norm(api.nvim_buf_get_name(b)) == abs then
       text = table.concat(api.nvim_buf_get_lines(b, 0, -1, false), "\n")
       break
     end
@@ -115,7 +132,7 @@ function M.rules(root, names)
   end
   local out = {}
   for _, name in ipairs(names or {}) do
-    local p = vim.fs.normalize(vim.fs.joinpath(root, name))
+    local p = norm(vim.fs.joinpath(root, name))
     if vim.uv.fs_stat(p) then
       local fc = M.file(p, root)
       if fc then

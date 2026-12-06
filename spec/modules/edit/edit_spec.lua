@@ -37,6 +37,15 @@ describe("edit module (mock ACP agent)", function()
     local p = prompts()[i or 1]
     return p and p.params.prompt[1].text or ""
   end
+  --- Was the user told something with `text` in it?
+  local function told(text)
+    for _, e in ipairs(require("slop.core.log").entries()) do
+      if e.msg:find(text, 1, true) then
+        return true
+      end
+    end
+    return false
+  end
 
   before_each(function()
     h.reset()
@@ -60,7 +69,7 @@ describe("edit module (mock ACP agent)", function()
     local id = edit.start({ lines = { 1, 2 }, instruction = "shout" })
     assert.truthy(id)
     local req = reqmod.active[id]
-    assert.truthy(req.mark)
+    assert.truthy(req.track, "the region is tracked")
     mock.wait(function()
       return req.status_id ~= nil
     end, 2000)
@@ -173,8 +182,11 @@ describe("edit module (mock ACP agent)", function()
   it("conflict guard: an edited region is diffed against the current text and never auto-applied", function()
     setup({ turns = { { { sleep = 300 }, { replace_region = "upper" } } } }, { edit = { apply = "auto" } })
     local buf = open("e.lua", "aaa\nbbb\nccc\n")
-    edit.start({ lines = { 0, 1 }, instruction = "x" })
-    vim.wait(50)
+    local id = edit.start({ lines = { 0, 1 }, instruction = "x" })
+    -- (once the prompt is out: a change before that is simply part of what is sent)
+    assert.truthy(mock.wait(function()
+      return reqmod.active[id].state == "running"
+    end))
     api.nvim_buf_set_lines(buf, 1, 2, false, { "BBB-user" })
     assert.truthy(wait_review(buf))
     local hd = diff.list(buf)[1]
@@ -611,6 +623,400 @@ describe("edit module (mock ACP agent)", function()
     assert.same({ "A", "B", "C" }, lines(buf))
     vim.cmd("Slop edit agent mock")
     assert.equal("mock", edit.agent())
+  end)
+  -- Regressions ------------------------------------------------------------------------------------------
+
+  local OPTS = { { optionId = "allow", kind = "allow_once" }, { optionId = "reject", kind = "reject_once" } }
+  local function edit_perm(id, path, old, new)
+    local content = { { type = "diff", path = path, oldText = old, newText = new } }
+    return { permission = { toolCall = { toolCallId = id, kind = "edit", content = content }, options = OPTS } }
+  end
+  --- Put the edited file's path into the plan (the mock reads it when it starts).
+  local function patch_plan(fn)
+    local plan_path = log.path:gsub("log%.ndjson$", "plan.json")
+    local plan = vim.json.decode(h.read(plan_path))
+    fn(plan)
+    h.write(plan_path, vim.json.encode(plan))
+  end
+
+  it("a rejected edit of a whole-buffer region is applied where it belongs, once, or not at all", function()
+    -- the agent retries its rejected edit: the second copy must not pass for the new text of the whole file
+    setup({ default_turn = { { chunk = "I edited the file." } } }, { edit = { apply = "auto" } })
+    local buf, file = open("wa.lua", "local a = 1\nlocal b = 1\nprint(a + b)\n")
+    patch_plan(function(plan)
+      local p = edit_perm("t1", file, "print(a + b)", "print(a * b)")
+      plan.default_turn = { p, vim.deepcopy(p), { chunk = "I tried twice." } }
+    end)
+    edit.start({ lines = { 0, 2 }, instruction = "x" })
+    assert.truthy(mock.wait(function()
+      return #done > 0
+    end))
+    assert.equal("accepted", done[1].result)
+    assert.same({ "local a = 1", "local b = 1", "print(a * b)" }, lines(buf))
+    -- a fragment that occurs twice (a replace-all edit) cannot be placed: the buffer is left alone
+    done = {}
+    setup({ default_turn = { { chunk = "I edited the file." } } }, { edit = { apply = "auto" } })
+    buf, file = open("wb.lua", "local a = 1\nlocal b = 1\nprint(a + b)\n")
+    patch_plan(function(plan)
+      plan.default_turn = { edit_perm("t1", file, " = 1", " = 2"), { chunk = "Done." } }
+    end)
+    edit.start({ lines = { 0, 2 }, instruction = "x" })
+    assert.truthy(mock.wait(function()
+      return #done > 0
+    end))
+    assert.equal("failed", done[1].result)
+    assert.same({ "local a = 1", "local b = 1", "print(a + b)" }, lines(buf))
+  end)
+
+  it("lines added right above or below the region while the agent works stay out of it", function()
+    setup({ default_turn = { { sleep = 250 }, { replace_region = "upper" } } }, { edit = { apply = "auto" } })
+    local function run(keys)
+      done = {}
+      local buf = open("t" .. vim.uv.hrtime() .. ".lua", "one\ntwo\nthree\nfour\n")
+      local id = edit.start({ lines = { 1, 2 }, instruction = "x" })
+      assert.truthy(mock.wait(function()
+        return reqmod.active[id].state == "running"
+      end))
+      h.feed(keys)
+      assert.truthy(mock.wait(function()
+        return #done > 0 or #diff.list(buf) > 0
+      end))
+      -- no conflict: the answer was applied on its own
+      assert.equal("accepted", done[1] and done[1].result, keys)
+      return lines(buf)
+    end
+    assert.same({ "one", "above", "TWO", "THREE", "four" }, run("2GOabove<Esc>"))
+    assert.same({ "one", "above", "TWO", "THREE", "four" }, run("1Goabove<Esc>"))
+    assert.same({ "one", "four", "TWO", "THREE", "four" }, run("4Gyy2GP"))
+    -- Insert mode: Enter at the end of the last line and on with something else
+    assert.same({ "one", "TWO", "THREE", "", "below()", "four" }, run("3GA<CR><CR>below()<Esc>"))
+    assert.same({ "one", "TWO", "THREE", "below", "four" }, run("3Gobelow<Esc>"))
+    -- text typed into the region still is a conflict
+    done = {}
+    local buf = open("tc.lua", "one\ntwo\nthree\nfour\n")
+    local id = edit.start({ lines = { 1, 2 }, instruction = "x" })
+    mock.wait(function()
+      return reqmod.active[id].state == "running"
+    end)
+    h.feed("3GA!<Esc>")
+    assert.truthy(wait_review(buf))
+    assert.truthy(diff.list(buf)[1].opts.conflict)
+    diff.list(buf)[1]:reject_all()
+    assert.same({ "one", "two", "three!", "four" }, lines(buf))
+  end)
+
+  it("a line another review inserts at the first row of a pending region is not sent with it", function()
+    setup({
+      by_prompt = {},
+      turns = {
+        { { sleep = 100 }, { chunk = "<slop:replacement>\na1\nADDED\n</slop:replacement>" } },
+        { { replace_region = "upper" } },
+      },
+    })
+    local buf = open("p.lua", "a1\nb1\nb2\n")
+    edit.start({ lines = { 0, 0 }, instruction = "first" })
+    edit.start({ lines = { 1, 2 } }) -- the prompt float opens for b1..b2
+    local pwin = api.nvim_get_current_win()
+    assert.truthy(mock.wait(function()
+      return #diff.list(buf) > 0
+    end))
+    assert.same({ "a1", "ADDED", "b1", "b2" }, lines(buf))
+    api.nvim_buf_set_lines(api.nvim_win_get_buf(pwin), 0, -1, false, { "second" })
+    h.feed("<C-s>")
+    assert.truthy(mock.wait(function()
+      return #prompts() == 2
+    end))
+    assert.truthy(prompt_text(2):find("<region>\nb1\nb2\n</region>", 1, true), prompt_text(2))
+    assert.truthy(prompt_text(2):find("Region: lines 3-4", 1, true))
+    -- the first review is still there to be judged
+    assert.truthy(mock.wait(function()
+      return #diff.list(buf) == 2
+    end))
+  end)
+
+  it("a region whose text is back after undo and redo is found again", function()
+    setup({ default_turn = { { sleep = 250 }, { replace_region = "upper" } } })
+    local buf = open("ur.lua", "one\nfive\n")
+    h.feed("ggotwo<CR>three<Esc>") -- the region is typed right before the request
+    local id = edit.start({ lines = { 1, 2 }, instruction = "x" })
+    mock.wait(function()
+      return reqmod.active[id].state == "running"
+    end)
+    vim.cmd("silent undo")
+    assert.same({ "one", "five" }, lines(buf))
+    vim.cmd("silent redo")
+    assert.truthy(wait_review(buf))
+    assert.same({}, done)
+    assert.same({ "one", "TWO", "THREE", "five" }, lines(buf))
+    assert.falsy(diff.list(buf)[1].opts.conflict)
+  end)
+
+  it("deleting the empty last line of the region at the end of the buffer shrinks the region", function()
+    setup({ default_turn = { { sleep = 200 }, { chunk = "<slop:replacement>\nA\nB\n</slop:replacement>" } } })
+    local buf = open("el.lua", "keep\na\nb\n\n") -- keep, a, b, ""
+    local id = edit.start({ lines = { 1, 3 }, instruction = "x" })
+    mock.wait(function()
+      return reqmod.active[id].state == "running"
+    end)
+    api.nvim_buf_set_lines(buf, 3, 4, false, {})
+    assert.truthy(wait_review(buf))
+    assert.same({}, done) -- (it used to fail with "Index out of bounds")
+    assert.same({ "keep", "A", "B" }, lines(buf))
+    assert.truthy(diff.list(buf)[1].opts.conflict)
+  end)
+
+  it("describes the region as it is when the prompt goes out, not as it was at start()", function()
+    setup({ default_turn = { { replace_region = "upper" } } })
+    local text = {}
+    for i = 1, 12 do
+      text[i] = "line" .. i
+    end
+    local buf = open("st.lua", table.concat(text, "\n") .. "\n")
+    edit.start({ lines = { 5, 5 }, instruction = "x" })
+    -- the agent is still starting: three lines arrive above the region, and its text changes
+    api.nvim_buf_set_lines(buf, 0, 0, false, { "NEW1", "NEW2", "NEW3" })
+    api.nvim_buf_set_text(buf, 8, 5, 8, 5, { " edited" })
+    assert.truthy(wait_review(buf))
+    local sent = prompt_text()
+    assert.truthy(sent:find("Region: lines 9-9", 1, true), sent)
+    assert.truthy(sent:find("<region>\nline6 edited\n</region>", 1, true))
+    assert.truthy(sent:find("line4\nline5\n</before>", 1, true))
+    assert.truthy(sent:find("<after>\nline7\n", 1, true))
+    assert.equal("LINE6 EDITED", lines(buf)[9])
+    assert.falsy(diff.list(buf)[1].opts.conflict)
+  end)
+
+  it("results wait while the user is busy: an open prompt keeps the focus and its text", function()
+    setup({
+      by_prompt = {},
+      turns = { { { sleep = 100 }, { chunk = "# What\nIt assigns." } }, { { chunk = "Sorry, no." } } },
+      default_turn = { { replace_region = "upper" } },
+    })
+    local buf = open("fo.lua", "a = 1\nb = 2\nc = 3\n")
+    edit.start({ lines = { 0, 0 }, preset = "explain" })
+    edit.start({ lines = { 1, 1 }, instruction = "fails" })
+    edit.start({ lines = { 2, 2 } }) -- the prompt of a third edit is open while both results arrive
+    local pwin = api.nvim_get_current_win()
+    local pbuf = api.nvim_win_get_buf(pwin)
+    assert.equal("slopprompt", vim.bo[pbuf].filetype)
+    api.nvim_buf_set_lines(pbuf, 0, -1, false, { "half typed" })
+    assert.truthy(mock.wait(function()
+      return #done == 2
+    end))
+    vim.wait(50)
+    assert.equal(pwin, api.nvim_get_current_win())
+    assert.same({ "half typed" }, lines(pbuf))
+    local function shown(pattern)
+      for _, w in ipairs(api.nvim_list_wins()) do
+        if api.nvim_buf_get_name(api.nvim_win_get_buf(w)):match(pattern) then
+          return true
+        end
+      end
+      return false
+    end
+    -- the raw answer of the failed request is kept, but no window was opened for it yet
+    assert.truthy(vim.fn.bufnr("slop://edit/output-2") > 0)
+    assert.is_false(shown("slop://edit/output"))
+    h.feed("<C-s>")
+    -- the prompt is gone: now the results show, the explanation with the focus
+    assert.truthy(mock.wait(function()
+      return vim.bo[api.nvim_get_current_buf()].filetype == "markdown" and shown("slop://edit/output")
+    end))
+    assert.same({ "# What", "It assigns." }, lines(api.nvim_get_current_buf()))
+    assert.truthy(mock.wait(function()
+      return #prompts() == 3
+    end))
+    assert.truthy(prompt_text(3):find("Instruction: half typed", 1, true))
+    assert.same({ "half typed" }, require("slop.core.ui.input").history("edit", buf))
+  end)
+
+  it("a failure that cannot be shown still finishes the request", function()
+    setup({ default_turn = { { chunk = "Sorry, I cannot." } } })
+    local buf = open("ff.lua", "x = 1\n")
+    local ui = require("slop.modules.edit.ui")
+    local show = ui.show_scratch
+    ui.show_scratch = function()
+      error("E36: Not enough room")
+    end
+    local id = edit.start({ lines = { 0, 0 }, instruction = "x" })
+    local ok = mock.wait(function()
+      return #done > 0
+    end)
+    ui.show_scratch = show
+    assert.truthy(ok)
+    assert.equal("failed", done[1].result)
+    assert.is_nil(reqmod.active[id])
+    assert.same({}, api.nvim_buf_get_extmarks(buf, require("slop.core.util").ns("edit.region"), 0, -1, {}))
+    assert.equal(0, vim.bo[buf].busy)
+    -- and without room for a split the answer stays reachable as a buffer
+    done = {}
+    vim.o.columns = 12
+    local wins = #api.nvim_list_wins()
+    ui.show_scratch("edit/output-test", { "kept" }, "markdown")
+    vim.o.columns = 80
+    assert.same({ "kept" }, lines(vim.fn.bufnr("slop://edit/output-test")))
+    assert.truthy(#api.nvim_list_wins() >= wins)
+  end)
+
+  it("keymaps.diff = false maps no review key", function()
+    setup({ default_turn = { { replace_region = "upper" } } }, { edit = { keymaps = { diff = false } } })
+    assert.same({}, require("slop.config").errors("edit"))
+    local buf = open("kd.lua", "one\n")
+    edit.start({ lines = { 0, 0 }, instruction = "x" })
+    assert.truthy(wait_review(buf))
+    local mapped = vim.tbl_filter(function(m)
+      return (m.desc or ""):match("^slop") ~= nil
+    end, api.nvim_buf_get_keymap(buf, "n"))
+    assert.same({}, mapped)
+    diff.list(buf)[1]:accept_all()
+  end)
+
+  it("runs the preset that was named, whatever characters its name has", function()
+    local presets = {
+      ["fix.types"] = { desc = "dot", prompt = "Fix the types only." },
+      ["add types"] = { desc = "blank", prompt = "Add type annotations." },
+      ["über"] = { desc = "not ASCII", prompt = "Mach es besser." },
+    }
+    setup({ default_turn = { { replace_region = "same" } } }, { edit = { presets = presets } })
+    local P = require("slop.modules.edit.presets")
+    local all = edit.presets()
+    assert.same({ "fix.types", "now" }, { P.parse("#fix.types now", all) })
+    assert.same({ "fix", ".types" }, { P.parse("#fix .types", all) })
+    assert.same({ "add types", "to the API" }, { P.parse("  #add types to the API", all) })
+    assert.same({ "über", "" }, { P.parse("#über", all) })
+    assert.same({ nil, "#fixes it" }, { P.parse("#fixes it", all) })
+    open("pn.lua", "x = 1\n")
+    for i, name in ipairs({ "fix.types", "add types", "über" }) do
+      done = {}
+      assert.truthy(edit.start({ lines = { 0, 0 }, preset = name }))
+      assert.truthy(mock.wait(function()
+        return #done > 0
+      end))
+      local sent = prompt_text(i)
+      assert.truthy(sent:find("Instruction: " .. presets[name].prompt, 1, true), sent)
+      assert.is_nil(sent:find("#" .. name, 1, true))
+      assert.is_nil(sent:find("Additional instructions", 1, true))
+    end
+  end)
+
+  it("refine keeps the review and says why when it cannot work", function()
+    setup({ default_turn = { { replace_region = "upper" } } })
+    local buf = open("rg.lua", "MiXeD\n")
+    local id = edit.start({ lines = { 0, 0 }, instruction = "x" })
+    assert.truthy(wait_review(buf))
+    local req = reqmod.active[id]
+    -- not modifiable: the diff could not be withdrawn
+    vim.bo[buf].modifiable = false
+    assert.is_false(req:refine("again"))
+    vim.bo[buf].modifiable = true
+    assert.truthy(diff.list(buf)[1]:is_active())
+    assert.same({ "MIXED" }, lines(buf))
+    -- the diff cannot be withdrawn after all (it says so with false and the reason, or it fails): nothing is sent
+    for _, fails in ipairs({
+      function()
+        return false, "E21: Cannot make changes"
+      end,
+      function()
+        error("boom")
+      end,
+    }) do
+      req.diff.reject_all = fails
+      assert.is_false(req:refine("again"))
+      req.diff.reject_all = nil -- (the method of the handle again)
+      assert.equal("review", req.state)
+      assert.truthy(req.diff:is_active())
+    end
+    assert.equal(1, #prompts())
+    assert.same({ "MIXED" }, lines(buf))
+    -- another change rewrote the lines of the review and the diff cannot tell its rows any more: that is said, at
+    -- once (no prompt opens for an instruction that could not be sent)
+    assert.is_false(told("its region is not known any more"))
+    req.diff.range = function()
+      return nil
+    end
+    req:refine_prompt()
+    assert.equal(buf, api.nvim_get_current_buf())
+    assert.truthy(told("its region is not known any more"))
+    assert.is_false(req:refine("again"))
+    req.diff.range = nil -- (the method of the handle again)
+    assert.equal("review", req.state)
+    assert.truthy(req.diff:is_active())
+    assert.equal(1, #prompts())
+    -- the agent process is gone (crashed, or its config changed): its session went with it
+    local client = require("slop.services.ai.acp").get("mock")
+    client._rpc:kill()
+    assert.truthy(mock.wait(function()
+      return not client:is_running()
+    end))
+    assert.is_false(req:refine("again"))
+    assert.equal(1, #prompts())
+    assert.truthy(diff.list(buf)[1]:is_active())
+    assert.same({ "MIXED" }, lines(buf))
+    -- the review still works and ends the request
+    diff.list(buf)[1]:accept_all()
+    assert.equal("accepted", done[1].result)
+    assert.is_nil(reqmod.active[id])
+  end)
+
+  it("says so when the review of a request that ends cannot be closed", function()
+    setup({ default_turn = { { replace_region = "upper" } } })
+    local buf = open("fc.lua", "MiXeD\n")
+    local id = edit.start({ lines = { 0, 0 }, instruction = "x" })
+    assert.truthy(wait_review(buf))
+    local req = reqmod.active[id]
+    -- the request ends while its review is shown and the old text cannot be put back
+    vim.bo[buf].modifiable = false
+    req:_finish("failed")
+    vim.bo[buf].modifiable = true
+    assert.equal("failed", done[1].result)
+    assert.is_nil(reqmod.active[id])
+    assert.truthy(told("could not be closed (E21"))
+    -- the review is still there to be decided (refining it is over, and that is said too)
+    local handle = diff.list(buf)[1]
+    assert.truthy(handle and handle:is_active())
+    assert.same({ "MIXED" }, lines(buf))
+    assert.is_false(req:refine("again"))
+    assert.truthy(told("this edit is over"))
+    assert.is_true(handle:reject_all())
+    assert.same({ "MiXeD" }, lines(buf))
+    assert.equal(1, #done) -- (deciding it does not finish the request a second time)
+  end)
+
+  it("an instruction may start with the name of a subcommand that takes no arguments", function()
+    setup({ default_turn = { { wait_cancel = true } } })
+    h.source_plugin()
+    local buf = open("cm.lua", "a\nb\n")
+    vim.cmd("1Slop edit list the users in a table")
+    vim.cmd("2Slop edit cancel the timer when it fires")
+    local reqs = reqmod.list()
+    assert.equal(2, #reqs)
+    assert.equal("list the users in a table", reqs[1].instruction)
+    assert.equal("cancel the timer when it fires", reqs[2].instruction)
+    -- the subcommands themselves still work
+    vim.cmd("Slop edit list")
+    api.nvim_win_set_cursor(0, { 1, 0 })
+    vim.cmd("Slop edit cancel")
+    assert.equal(1, #reqmod.list())
+    vim.cmd("Slop edit cancel " .. reqs[2].id)
+    assert.equal(0, #reqmod.list())
+    assert.same({ "a", "b" }, lines(buf))
+  end)
+
+  it("@file names are taken as they are: no $VAR, no ~ in the middle of nowhere", function()
+    setup({ default_turn = { { replace_region = "same" } } })
+    vim.uv.os_setenv("SLOP_EDIT_NAME", "expanded")
+    h.write(dir .. "/$SLOP_EDIT_NAME.txt", "by its name")
+    h.write(dir .. "/expanded.txt", "through the variable")
+    h.write(dir .. "/~notes.md", "tilde file")
+    open("mn.lua", "x = 1\n")
+    edit.start({ lines = { 0, 0 }, instruction = "see @$SLOP_EDIT_NAME.txt and @~notes.md" })
+    assert.truthy(mock.wait(function()
+      return #done > 0
+    end))
+    local sent = vim.inspect(prompts()[1].params)
+    assert.truthy(sent:find("by its name", 1, true))
+    assert.truthy(sent:find("tilde file", 1, true))
+    assert.is_nil(sent:find("through the variable", 1, true))
   end)
 end)
 

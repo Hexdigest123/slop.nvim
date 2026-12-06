@@ -79,16 +79,33 @@ function M.names(user)
   return names
 end
 
---- Split "#preset rest of the instruction" -> preset name, instruction (preset only when known).
+--- Split "#preset rest of the instruction" -> preset name, instruction (preset only when known). Names are matched
+--- literally, the longest one that is followed by a blank or the end wins: a preset may be called "fix.types",
+--- "add types" or "über" without "#fix.types" running `fix`.
 ---@param text string
 ---@param presets table<string, slop.edit.Preset>
 ---@return string? preset, string instruction
 function M.parse(text, presets)
-  local name, rest = text:match("^%s*#([%w_%-]+)%s*(.*)$")
-  if name and presets[name] then
-    return name, rest
+  local body = text:match("^%s*#(.*)$")
+  if not body then
+    return nil, text
   end
-  return nil, text
+  local best ---@type string?
+  for name in pairs(presets) do
+    if
+      type(name) == "string"
+      and name ~= ""
+      and body:sub(1, #name) == name
+      and (#body == #name or body:sub(#name + 1, #name + 1):find("%s"))
+      and (not best or #name > #best)
+    then
+      best = name
+    end
+  end
+  if not best then
+    return nil, text
+  end
+  return best, (body:sub(#best + 1):gsub("^%s+", ""))
 end
 
 return M

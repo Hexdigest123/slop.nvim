@@ -88,11 +88,8 @@ end
 ---@param linewise boolean
 ---@return fun(): slop.Range?
 local function track(buf, range, linewise)
-  local util = require("slop.core.util")
   local ui = require("slop.modules.edit.ui")
-  local ns = util.ns("edit.pending")
-  local empty_last = linewise and get_line(buf, range[3]) == ""
-  local ok, id = pcall(util.region_mark, buf, ns, range, { invalidate = true })
+  local ok, t = pcall(ui.track, buf, range, linewise, { ns = require("slop.core.util").ns("edit.pending") })
   local taken, r = false, nil
   return function()
     if taken then
@@ -103,11 +100,8 @@ local function track(buf, range, linewise)
       r = range
       return r
     end
-    r = util.mark_range(buf, ns, id)
-    pcall(api.nvim_buf_del_extmark, buf, ns, id)
-    if r and linewise then
-      r = ui.whole_lines(buf, r, empty_last, range[3] - range[1] + 1)
-    end
+    r = ui.range(t)
+    ui.untrack(t)
     return r
   end
 end
@@ -153,10 +147,18 @@ function api_tbl.start(opts)
     return nil
   end
 
-  local function go(text)
+  ---@param text string?    the instruction; from the prompt it may start with "#preset"
+  ---@param forced string?  the preset the caller named: `text` is taken as it is (a name is never parsed back out
+  ---                       of "#name text": "#fix.types" would run `fix`)
+  local function go(text, forced)
     local P = require("slop.modules.edit.presets")
-    local pname, rest = P.parse(text or "", all)
-    pname = pname or opts.preset
+    local pname, rest
+    if forced then
+      pname, rest = forced, text or ""
+    else
+      pname, rest = P.parse(text or "", all)
+      pname = pname or opts.preset
+    end
     local preset = pname and all[pname] or nil
     if pname and not preset then
       log().notify(("unknown preset '%s'"):format(pname), vim.log.levels.WARN)
@@ -189,11 +191,7 @@ function api_tbl.start(opts)
 
   local preset = opts.preset and all[opts.preset]
   if opts.instruction or (preset and not preset.input) then
-    local text = opts.instruction or ""
-    if opts.preset then
-      text = "#" .. opts.preset .. " " .. text
-    end
-    return go(text)
+    return go(opts.instruction or "", opts.preset)
   end
   local context = require("slop.modules.edit.context")
   local root = context.root(buf)
@@ -345,7 +343,7 @@ function api_tbl.cancel(target)
   local row = api.nvim_win_get_cursor(0)[1] - 1
   local ui = require("slop.modules.edit.ui")
   for _, r in ipairs(running) do
-    local rg = r.buf == buf and ui.region(buf, r.mark)
+    local rg = r.buf == buf and ui.range(r.track)
     if rg and row >= rg[1] - 1 and row <= rg[3] + 1 then
       return r:cancel()
     end
@@ -360,7 +358,7 @@ function api_tbl.cancel(target)
   end
   local function fmt(r)
     local name = vim.fn.fnamemodify(api.nvim_buf_get_name(r.buf), ":t")
-    return ("#%d %s:%d %s · %s"):format(r.id, name, (ui.region(r.buf, r.mark) or { 0 })[1] + 1, r.agent, r:label())
+    return ("#%d %s:%d %s · %s"):format(r.id, name, (ui.range(r.track) or { 0 })[1] + 1, r.agent, r:label())
   end
   local ok = pcall(function()
     require("slop.core.ui.picker").pick(running, { prompt = "Cancel edit", format = fmt, on_select = chosen })
@@ -381,6 +379,12 @@ local function cmd_lines(cmd)
   if cmd and cmd.range and cmd.range > 0 then
     return { cmd.line1 - 1, cmd.line2 - 1 }
   end
+end
+
+--- `:[range]Slop edit [run] [instruction]`
+local function cmd_run(args, cmd)
+  local text = table.concat(args or {}, " ")
+  api_tbl.start({ lines = cmd_lines(cmd), instruction = text ~= "" and text or nil })
 end
 
 ---@type slop.ModuleSpec
@@ -475,10 +479,7 @@ return {
     run = {
       desc = "[range] run [instruction]: edit the selection/scope (prompt float without instruction)",
       default = true,
-      impl = function(args, cmd)
-        local text = table.concat(args or {}, " ")
-        api_tbl.start({ lines = cmd_lines(cmd), instruction = text ~= "" and text or nil })
-      end,
+      impl = cmd_run,
     },
     preset = {
       desc = "[range] preset [name]: run a preset",
@@ -513,8 +514,12 @@ return {
       end,
     },
     cancel = {
-      desc = "cancel [all]: cancel the request under the cursor / pick one / all",
-      impl = function(args)
+      desc = "cancel [all|id]: cancel the request under the cursor / pick one / all / that one",
+      impl = function(args, cmd)
+        if #args > 1 or (args[1] and args[1] ~= "all" and not tonumber(args[1])) then
+          -- not a way to say what to cancel: an instruction that starts with the word (`cancel the timer when ...`)
+          return cmd_run(vim.list_extend({ "cancel" }, args), cmd)
+        end
         api_tbl.cancel(args[1] == "all" and "all" or tonumber(args[1]))
       end,
       complete = function(lead)
@@ -523,6 +528,7 @@ return {
     },
     list = {
       desc = "list running edits",
+      nargs = 0, -- `:Slop edit list all users` is an instruction (core.commands hands it to `run`)
       impl = function()
         local reqs = api_tbl.requests()
         if #reqs == 0 then

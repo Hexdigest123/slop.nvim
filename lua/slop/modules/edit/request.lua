@@ -34,7 +34,7 @@ local next_id = 0
 ---@field agent string
 ---@field cfg table
 ---@field state "new"|"starting"|"running"|"review"|"done"|"cancelled"|"failed"
----@field mark integer?
+---@field track slop.edit.Track?            follows the region while the request runs (edit.ui)
 ---@field status_id integer?
 ---@field status string
 ---@field message string
@@ -52,7 +52,6 @@ local next_id = 0
 ---@field private _busy boolean
 ---@field private _warned_write boolean
 ---@field private _ctx slop.edit.ReplaceCtx
----@field private _empty_last boolean      linewise region whose last line is empty
 ---@field private _preview_eof boolean     the review previews deleting the region at the end of the buffer
 local Request = {}
 Request.__index = Request
@@ -88,6 +87,18 @@ function M.region_has_secrets(buf, r)
     end
   end
   return false
+end
+
+--- The review keys for core.ui.diff from config `keymaps.diff`: a table of keys, or `false` for no key at all (the
+--- diff takes both; without a table it uses its defaults).
+---@param cfg table
+---@return table<string, string|false>|false|nil
+function M.diff_keys(cfg)
+  local keys = util.tbl_get(cfg, "keymaps", "diff")
+  if keys == false or type(keys) == "table" then
+    return keys
+  end
+  return nil
 end
 
 ---@param o slop.edit.RequestOpts
@@ -169,31 +180,52 @@ function Request:_progress_stop(status, msg)
   end
 end
 
---- Current region (linewise regions are normalised to whole lines).
+--- Current region (linewise regions are whole lines); nil when it was deleted.
 ---@return slop.Range?
 function Request:region()
-  local r = ui.region(self.buf, self.mark)
-  if r and self.linewise then
-    r = ui.whole_lines(self.buf, r, self._empty_last, #self.old_lines)
-  end
-  return r
+  return ui.range(self.track)
 end
 
---- Remember the region and its text (and the file around it, for whole-file diffs of rejected edits), then mark it.
+--- Remember the region and its text (and the file around it, for whole-file diffs of rejected edits), then track
+--- it.
 ---@param r slop.Range
 function Request:_snapshot(r)
   local buf = self.buf
+  ui.untrack(self.track)
+  self.track = nil
   self.range = r
   self.old_lines = util.range_text(buf, r)
-  self._empty_last = self.linewise and self.old_lines[#self.old_lines] == ""
   local lc = api.nvim_buf_line_count(buf)
   self._ctx = {
-    path = vim.fs.normalize(api.nvim_buf_get_name(buf)),
+    path = vim.fs.normalize(api.nvim_buf_get_name(buf), { expand_env = false }),
     old_text = table.concat(self.old_lines, "\n"),
     file_before = table.concat(api.nvim_buf_get_text(buf, 0, 0, r[1], r[2], {}), "\n"),
     file_after = table.concat(api.nvim_buf_get_text(buf, r[3], r[4], lc - 1, #get_line(buf, lc - 1), {}), "\n"),
   }
-  self.mark = ui.region_mark(buf, r)
+  self.track = ui.track(buf, r, self.linewise, { hl = "SlopEditRegion" })
+end
+
+--- The agent took a while to start or to open the session, and the buffer may have changed since start(): the
+--- prompt is about the region as it is now (its text, its lines, what stands around it), not as it was then.
+---@return string? err  why nothing can be sent anymore
+function Request:_resync()
+  local buf = self.buf
+  if not util.buf_valid(buf) then
+    return "the buffer was closed before the request could be sent"
+  end
+  local r = self:region()
+  if not r then
+    return "the region was deleted before the request could be sent"
+  end
+  local secrets = require("slop.core.secrets")
+  if secrets.is_blocked(buf) then
+    return "this buffer is blocked by the secrets policy: nothing is sent"
+  end
+  if M.region_has_secrets(buf, r) then
+    return "the region contains secrets: refusing to send it (the replacement would destroy them)"
+  end
+  self:_snapshot(r)
+  return nil
 end
 
 ---@param status string
@@ -216,7 +248,7 @@ function Request:_build_prompt(embedded)
   local prompt = require("slop.modules.edit.prompt")
   local buf, r = self.buf, self.range
   local root = context.root(buf)
-  local path = vim.fs.normalize(api.nvim_buf_get_name(buf))
+  local path = vim.fs.normalize(api.nvim_buf_get_name(buf), { expand_env = false })
   local rel = path
   if path ~= "" and vim.startswith(path, root .. "/") then
     rel = path:sub(#root + 2)
@@ -309,6 +341,11 @@ function Request:start()
       return
     end
     self.session = session
+    local gone = self:_resync()
+    if gone then
+      self:_fail(gone)
+      return
+    end
     local caps = client.capabilities or {}
     local embedded = type(caps.promptCapabilities) == "table" and caps.promptCapabilities.embeddedContext == true
     local ok, blocks = pcall(self._build_prompt, self, embedded)
@@ -360,12 +397,13 @@ function Request:_on_update(u)
     local id = u.toolCallId or "?"
     local tc = acp.merge_tool_call(self.tools[id], u)
     self.tools[id] = tc
-    local title = tc.title or tc.kind or "tool"
-    local st = tc.status
+    -- (whatever the agent sends in these fields: only strings are shown)
+    local title = type(tc.title) == "string" and tc.title or type(tc.kind) == "string" and tc.kind or "tool"
+    local st = type(tc.status) == "string" and tc.status or nil
     self:_set_status(st and st ~= "pending" and st ~= "in_progress" and (title .. " (" .. st .. ")") or title)
     if tc.kind == "edit" and st == "completed" and not self._warned_write then
       for _, p in ipairs(acp.tool_paths(tc)) do
-        if vim.fs.normalize(p) == self._ctx.path then
+        if vim.fs.normalize(p, { expand_env = false }) == self._ctx.path then
           self._warned_write = true
           log().warn(
             "agent %s modified %s itself (configure it to ask for permissions); slop only applies its replacement",
@@ -416,8 +454,9 @@ function Request:_on_done(stop, err)
     return
   end
   if err then
-    local msg = err.message or vim.inspect(err)
-    if err.stderr and err.stderr ~= "" then
+    -- (an agent's error object is not always well-formed: `message` may be missing or no string)
+    local msg = type(err) == "table" and type(err.message) == "string" and err.message or vim.inspect(err)
+    if type(err) == "table" and type(err.stderr) == "string" and err.stderr ~= "" then
       msg = msg .. "\n" .. err.stderr
     end
     self:_fail(msg, true)
@@ -449,7 +488,10 @@ function Request:_complete()
     end
     self:_progress_stop("success", "done")
     ui.clear(self)
-    ui.show_float(title, self.message)
+    if not ui.show_float(title, self.message) then
+      -- the user is typing somewhere: the float would take their keys (and close an open prompt)
+      log().notify("the answer is ready: it opens when you are back in Normal mode", vim.log.levels.INFO)
+    end
     self.state = "done"
     self:_finish("explained")
     return
@@ -470,12 +512,20 @@ function Request:_complete()
     ui.clear(self)
     local lines = replacement.validate(text, { old_text = "", linewise = true, placeholder = secrets.placeholder() })
       or vim.split(text, "\n", { plain = true })
-    ui.show_scratch(
-      ("edit/%s-%d"):format(self.preset and self.preset.name or "result", self.id),
+    local name = ("edit/%s-%d"):format(self.preset and self.preset.name or "result", self.id)
+    local _, shown = ui.show_scratch(
+      name,
       lines,
       -- the source buffer may have been wiped while the agent worked: the result is still worth showing
-      util.buf_valid(self.buf) and vim.bo[self.buf].filetype or nil
+      util.buf_valid(self.buf) and vim.bo[self.buf].filetype or nil,
+      { enter = true }
     )
+    if not shown then
+      log().notify(
+        ("the result is ready (slop://%s): it opens when you are back in Normal mode"):format(name),
+        vim.log.levels.INFO
+      )
+    end
     self.state = "done"
     self:_finish("scratch")
     return
@@ -491,7 +541,10 @@ function Request:_complete()
   end
   local buf = self.buf
   local r = util.buf_valid(buf) and self:region() or nil
-  if not r then
+  local readable, current = pcall(function()
+    return r and util.range_text(buf, r)
+  end)
+  if not r or not readable then
     self:_fail("the region was deleted while the request was running; the answer is in a scratch buffer", true)
     return
   end
@@ -499,7 +552,7 @@ function Request:_complete()
     self:_fail("the buffer is not modifiable anymore; the answer is in a scratch buffer", true)
     return
   end
-  local conflict = not vim.deep_equal(util.range_text(buf, r), self.old_lines)
+  local conflict = not vim.deep_equal(current, self.old_lines)
   local new_full
   if self.linewise then
     new_full = lines
@@ -517,7 +570,7 @@ function Request:_complete()
   self._preview_eof = #new_full == 0 and r[1] > 0 and r[3] == api.nvim_buf_line_count(buf) - 1
   local diff = require("slop.core.ui.diff")
   self.diff = diff.show(buf, { r[1], r[3] + 1 }, new_full, {
-    keymaps = util.tbl_get(self.cfg, "keymaps", "diff"),
+    keymaps = M.diff_keys(self.cfg),
     title = title,
     conflict = conflict,
     on_refine = self.sink == "diff" and function()
@@ -537,9 +590,51 @@ function Request:_complete()
   end
 end
 
+--- Can the shown review be refined? Says why not: refining withdraws the diff first, so it must be known beforehand
+--- that the agent can answer, that the buffer can be changed and where the region is.
+---@return boolean
+function Request:_can_refine()
+  if self._finished and self.diff and self.diff:is_active() then
+    -- (its review could not be closed when the request ended, see _finish(): the refine key is still mapped there)
+    local msg = "refine: this edit is over, its review was only left open; accept or reject the hunks"
+    log().notify(msg, vim.log.levels.WARN)
+    return false
+  end
+  if self.state ~= "review" or self._finished or not self.diff or not self.diff:is_active() or not self.session then
+    return false
+  end
+  if not self.session:is_open() then
+    log().notify(
+      "refine: the agent session of this edit is gone (the agent was restarted or stopped); "
+        .. "accept or reject the diff and start a new edit",
+      vim.log.levels.WARN
+    )
+    return false
+  end
+  if not util.buf_valid(self.buf) or not vim.bo[self.buf].modifiable then
+    log().notify("refine: the buffer is not modifiable", vim.log.levels.WARN)
+    return false
+  end
+  local rows = self.diff:range() -- (brings the review up to date with the last changes, which may end it)
+  if self._finished or not self.diff:is_active() then
+    return false -- (the diff said why)
+  end
+  if not rows then
+    -- a formatter or a filter rewrote its lines: the diff still knows its hunks, but not the rows the withdrawn
+    -- region would have (what the agent is asked about again)
+    log().notify(
+      "refine: another change rewrote the lines of this review, its region is not known any more; "
+        .. "undo that change, or accept or reject the hunks",
+      vim.log.levels.WARN
+    )
+    return false
+  end
+  return true
+end
+
 --- Open the refine prompt for a request in review.
 function Request:refine_prompt()
-  if self.state ~= "review" or not self.diff then
+  if not self:_can_refine() then
     return
   end
   local r = self.diff:range()
@@ -557,7 +652,7 @@ end
 ---@param text string
 ---@return boolean
 function Request:refine(text)
-  if self.state ~= "review" or not self.diff or not self.session then
+  if not self:_can_refine() then
     return false
   end
   local hr = self.diff:range()
@@ -567,8 +662,21 @@ function Request:refine(text)
   local buf = self.buf
   local lc = api.nvim_buf_line_count(buf)
   self._refining = true
-  self.diff:reject_all()
+  -- (reject_all answers false and the reason when the buffer could not be changed; pcall for whatever else fails)
+  local ok, withdrawn, why = pcall(self.diff.reject_all, self.diff)
   self._refining = false
+  if not ok or withdrawn == false then
+    local reason = tostring(not ok and withdrawn or why or "the buffer could not be changed")
+    log().notify(
+      "refine: the shown diff could not be withdrawn: " .. (reason:gsub("\n.*", "")),
+      vim.log.levels.ERROR
+    )
+    if not self.diff:is_active() then
+      -- the review went down with it: nothing would report this request as done anymore
+      self:_finish("failed")
+    end
+    return false
+  end
   self.diff = nil
   -- the restored region ends where the preview ended, moved by the lines the reject brought back (this also covers
   -- hunks accepted before the refine and lines typed into the preview)
@@ -624,13 +732,21 @@ function Request:_fail(msg, show_raw)
     return
   end
   self.state = "failed"
-  local r = ui.region(self.buf, self.mark)
-  log().notify("edit failed: " .. msg, vim.log.levels.ERROR)
-  if r then
-    ui.flash_error(self.buf, r[1], (msg:gsub("\n.*", "")))
-  end
-  if show_raw and vim.trim(self.message) ~= "" then
-    ui.show_scratch("edit/output-" .. self.id, vim.split(self.message, "\n", { plain = true }), "markdown")
+  msg = type(msg) == "string" and msg or vim.inspect(msg)
+  -- reporting the failure must not keep the request from finishing: it would stay listed, dimmed and spinning
+  local ok, err = pcall(function()
+    local r = self:region()
+    log().notify("edit failed: " .. msg, vim.log.levels.ERROR)
+    if r then
+      ui.flash_error(self.buf, r[1], (msg:gsub("\n.*", "")))
+    end
+    if show_raw and vim.trim(self.message) ~= "" then
+      -- (shown beside, without taking the focus: the failure arrives while the user does something else)
+      ui.show_scratch("edit/output-" .. self.id, vim.split(self.message, "\n", { plain = true }), "markdown")
+    end
+  end)
+  if not ok then
+    log().error("reporting the failed edit: %s", err)
   end
   self:_finish("failed")
 end
@@ -644,10 +760,27 @@ function Request:_finish(result)
   local status = result == "cancelled" and "cancel" or (result == "failed" and "failed" or "success")
   self:_progress_stop(status, result)
   ui.clear(self)
+  if self.state == "review" then
+    self.state = "done" -- the review is over (accepted, rejected, superseded, buffer gone)
+  end
   if self.diff and self.diff:is_active() then
     self._refining = true
-    self.diff:close()
+    -- (close answers false and the reason when the pending hunks could not be restored: the review stays open)
+    local ok, closed, why = pcall(self.diff.close, self.diff)
     self._refining = false
+    if not ok then
+      local msg = ("closing the review of edit #%d failed: %s"):format(self.id, tostring(closed))
+      log().notify(msg, vim.log.levels.ERROR)
+    elseif closed == false then
+      -- the request is over either way; its proposed lines stay in the buffer as a review to be decided
+      log().notify(
+        ("the review of edit #%d could not be closed (%s): it stays open, accept or reject its hunks"):format(
+          self.id,
+          why or "the buffer could not be changed"
+        ),
+        vim.log.levels.WARN
+      )
+    end
   end
   if self.session then
     pcall(self.session.close, self.session)

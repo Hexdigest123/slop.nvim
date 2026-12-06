@@ -9,6 +9,23 @@ local ALLOW_REJECT = {
   { optionId = "reject", name = "Reject", kind = "reject_once" },
 }
 
+--- Does the process run? (A zombie nobody reaped yet still has its pid: ask for its state.)
+---@param pid integer
+---@return boolean
+local function alive(pid)
+  if vim.uv.kill(pid, 0) ~= 0 then
+    return false
+  end
+  local f = io.open(("/proc/%d/stat"):format(pid), "r")
+  local stat = f and f:read("*a"):match("^.*%)%s+(%a)")
+  if f then
+    f:close()
+  elseif vim.fn.executable("ps") == 1 then
+    stat = vim.trim(vim.fn.system({ "ps", "-o", "stat=", "-p", tostring(pid) })):sub(1, 1)
+  end
+  return stat ~= "Z" and stat ~= ""
+end
+
 local function run_turn(client, text, handlers)
   local res = {}
   client:new_session({}, function(session, err)
@@ -114,6 +131,48 @@ describe("services.ai.acp", function()
       local r, err = require("slop.services.ai.acp.rpc").spawn({ cmd = { "slop-no-such-agent-xyz" } })
       assert.is_nil(r)
       assert.matches("not found", err)
+    end)
+
+    it("sees the exit of a process whose child still holds its stderr, and reads what it wrote last", function()
+      local rpc = require("slop.services.ai.acp.rpc")
+      local notes, exited = {}, nil
+      -- the child of the shell inherits stderr and outlives it; the last message has no newline
+      local r = assert(rpc.spawn({
+        cmd = { "sh", "-c", [[sleep 5 & echo "child $!" >&2; printf '{"jsonrpc":"2.0","method":"bye"}'; exit 3]] },
+        on_notification = function(m)
+          notes[#notes + 1] = m
+        end,
+        on_exit = function(code)
+          exited = code
+        end,
+      }))
+      local failed
+      r:request("never answered", nil, function(_, err)
+        failed = err
+      end, { timeout = false })
+      -- (vim.system would report this exit after the 5 s of the child)
+      assert.truthy(mock.wait(function()
+        return exited ~= nil
+      end, 3000))
+      assert.equal(3, exited)
+      assert.is_false(r:is_running())
+      assert.same({ "bye" }, notes)
+      assert.matches("agent exited %(code 3%)", failed.message)
+      -- nothing can be sent anymore, and it says so at once
+      local late
+      r:request("too late", nil, function(_, err)
+        late = err
+      end)
+      mock.wait(function()
+        return late ~= nil
+      end)
+      assert.matches("not running", late.message)
+      -- the child was left in the agent's process group with nobody to stop it later: it is stopped now
+      local child = tonumber(r:stderr_tail():match("child (%d+)"))
+      assert.truthy(child)
+      assert.truthy(mock.wait(function()
+        return not alive(child)
+      end, 3000))
     end)
 
     it("signals the pid itself when its process group can't be signalled", function()
@@ -306,6 +365,90 @@ describe("services.ai.acp", function()
       assert.matches("secrets policy", r[1].error.message)
       assert.matches("secrets policy", r[2].error.message)
       assert.equal("unsaved", r[3].result.content)
+    end)
+
+    it("serves a buffer that was never written when the project is reached through a linked directory", function()
+      local real = h.tmpdir("acpreal")
+      local root = h.tmpdir("acplinks") .. "/proj"
+      assert(vim.uv.fs_symlink(real, root))
+      vim.cmd.edit(root .. "/new.lua")
+      api.nvim_buf_set_lines(0, 0, -1, false, { "never written" })
+      assert.equal("never written", (acp.read_text_file({ path = root .. "/new.lua" }, { root = root })))
+      local _, err = acp.read_text_file({ path = root .. "/missing.lua" }, { root = root })
+      assert.equal(-32002, err.code) -- "file not found", not "outside the project root"
+      -- a link out of the root is refused for a name that does not exist behind it, too
+      assert(vim.uv.fs_symlink(h.tmpdir("acpout"), real .. "/out"))
+      _, err = acp.read_text_file({ path = real .. "/out/new.txt" }, { root = real })
+      assert.matches("outside the project root", err.message)
+    end)
+
+    it("redacts a symlink by the rules of its own name and of its target", function()
+      local dir = h.tmpdir("acplinkrules")
+      h.write(dir .. "/target.txt", "token=abc123\nplain\n")
+      assert(vim.uv.fs_symlink(dir .. "/target.txt", dir .. "/alias.conf"))
+      vim.cmd.cd(dir)
+      mock.setup({})
+      local secrets = require("slop.core.secrets")
+      local function rule(name, pattern, word)
+        secrets.register({
+          name = name,
+          match_path = function(path)
+            return path:find(pattern) ~= nil
+          end,
+          spans = function(_, lines, first_row)
+            local out = {}
+            for i, l in ipairs(lines) do
+              local s, e = l:find(word, 1, true)
+              if s then
+                out[#out + 1] = { row = first_row + i - 1, col = s - 1, end_col = e }
+              end
+            end
+            return out
+          end,
+        })
+      end
+      rule("by-link-name", "alias%.conf$", "abc123")
+      rule("by-target-name", "target%.txt$", "plain")
+      local text = acp.read_text_file({ path = dir .. "/alias.conf" }, { root = dir })
+      assert.equal("token=<redacted>\n<redacted>", text)
+    end)
+
+    it("secrets.agent_reads = allow: a blocked file without rules of its own keeps its structure, no value", function()
+      local dir = h.tmpdir("acpallow")
+      h.write(
+        dir .. "/credentials.json",
+        '{\n  "client_secret": "GOCSPX-abcdefghijklmnop",\n  "nested": {\n    "password": "hunter2"\n  },\n'
+          .. '  "list": ["tok-1", "tok-2"]\n}\n'
+      )
+      h.write(
+        dir .. "/.pypirc",
+        "[pypi]\nusername = __token__\npassword = pypi-AgEIcHlw\n# old: hunter2\n# was hunter2\n"
+      )
+      h.write(
+        dir .. "/secrets.yaml",
+        "db:\n  password: hunter2\n  hosts:\n    - 10.0.0.1\nnote: |\n  free hunter2\n"
+      )
+      vim.cmd.cd(dir)
+      mock.setup({}, { secrets = { agent_reads = "allow" } })
+      local function read(name)
+        return assert(acp.read_text_file({ path = dir .. "/" .. name }, { root = dir }))
+      end
+      local json = read("credentials.json")
+      for _, secret in ipairs({ "GOCSPX", "hunter2", "tok-1", "tok-2" }) do
+        assert.is_nil(json:find(secret, 1, true), secret)
+      end
+      assert.equal(
+        '{\n  "client_secret": <redacted>\n  "nested": {\n    "password": <redacted>\n  },\n  "list": <redacted>\n}',
+        json
+      )
+      assert.equal(
+        "[pypi]\nusername = <redacted>\npassword = <redacted>\n# old: <redacted>\n# <redacted>",
+        read(".pypirc")
+      )
+      assert.equal(
+        "db:\n  password: <redacted>\n  hosts:\n    - <redacted>\nnote: |\n  <redacted>",
+        read("secrets.yaml")
+      )
     end)
 
     it("secrets.agent_reads: deny refuses blocked files, allow serves them redacted; writes stay refused", function()
@@ -540,6 +683,91 @@ describe("services.ai.acp", function()
       assert.equal(2, #log.received("initialize"))
     end)
 
+    it("notices a dead agent while one of its children keeps its stderr open, and respawns", function()
+      local log = mock.setup({
+        by_prompt = { die = { { chunk = "half" }, { orphan = 5 }, { sleep = 50 }, { exit = 3 } } },
+        default_turn = {},
+      })
+      local client = acp.client("mock")
+      local res = run_turn(client, "die")
+      -- (not after the 5 s the child lives)
+      assert.truthy(mock.wait(function()
+        return res.done
+      end, 3000))
+      assert.matches("exited", res.done_err.message)
+      assert.is_false(client:is_running())
+      assert.is_false(res.session:is_open())
+      local res2 = run_turn(client)
+      mock.wait(function()
+        return res2.done
+      end)
+      assert.equal("end_turn", res2.stop)
+      assert.is_true(res2.session:is_open())
+      assert.equal(2, #log.received("initialize"))
+      -- the child of the dead agent is stopped with it (the new agent, another process group, runs on)
+      local orphans = vim.tbl_filter(function(e)
+        return e.event == "orphan"
+      end, log.entries())
+      assert.equal(1, #orphans)
+      assert.truthy(mock.wait(function()
+        return not alive(orphans[1].pid)
+      end, 3000))
+      assert.is_true(client:is_running())
+    end)
+
+    it("takes a last answer the agent wrote without a newline before it exited", function()
+      mock.setup({ turns = { { { chunk = "done" }, { final_no_newline = true } } } })
+      local res = run_turn(acp.client("mock"))
+      assert.truthy(mock.wait(function()
+        return res.done
+      end, 3000))
+      assert.is_nil(res.done_err)
+      assert.equal("end_turn", res.stop)
+    end)
+
+    it("answers the caller on malformed session/new replies instead of leaving it waiting", function()
+      -- an error whose message is no string
+      mock.setup({ session_new_raw = { error = { code = -32000, message = { detail = "nope" } } } })
+      local res = run_turn(acp.client("mock"))
+      assert.truthy(mock.wait(function()
+        return res.done
+      end, 3000))
+      assert.is_nil(res.session)
+      assert.matches("session/new failed", res.err)
+      assert.matches("nope", res.err)
+      -- a mode selector whose options are no objects: the session works, the modes are ignored
+      acp.stop_all()
+      local mode = { id = "mode", category = "mode", type = "select", currentValue = "auto", options = { 1, "x" } }
+      mock.setup({ session_new_raw = { result = { sessionId = "s1", configOptions = { mode } } } })
+      res = run_turn(acp.client("mock"))
+      assert.truthy(mock.wait(function()
+        return res.done
+      end, 3000))
+      assert.equal("s1", res.session and res.session.id)
+      assert.equal("end_turn", res.stop)
+    end)
+
+    it("respawns in a directory that exists when the one the client was created in is gone", function()
+      local dir = h.tmpdir("acpgone")
+      vim.cmd.cd(dir)
+      mock.setup({ by_prompt = { die = { { exit = 0 } } }, default_turn = {} })
+      local client = acp.client("mock")
+      local res = run_turn(client, "die")
+      mock.wait(function()
+        return res.done and not client:is_running()
+      end)
+      -- the worktree the first request came from is removed; the user works elsewhere
+      vim.cmd.cd(h.tmpdir("acpgone-other"))
+      vim.fn.delete(dir, "rf")
+      local res2 = run_turn(client)
+      assert.truthy(mock.wait(function()
+        return res2.done
+      end))
+      assert.is_nil(res2.err)
+      assert.equal("end_turn", res2.stop)
+      assert.truthy(vim.uv.fs_stat(client._opts.cwd))
+    end)
+
     it("reports startup failures with stderr and tolerates non-JSON stdout", function()
       mock.setup({ init_exit = 2 })
       local err
@@ -699,6 +927,23 @@ describe("services.ai.acp", function()
       end)
       assert.equal(1, #log.received("session/close"))
       assert.is_nil(client.sessions[res.session.id])
+      -- an agent that does not announce the capability is sent nothing (ACP has no other way to end a session)
+      acp.stop_all()
+      local init = { protocolVersion = 1, agentCapabilities = {}, agentInfo = { name = "mock", version = "1" } }
+      log = mock.setup({ init = init })
+      client = acp.client("mock")
+      res = run_turn(client)
+      mock.wait(function()
+        return res.done
+      end)
+      res.session:close()
+      assert.is_false(res.session:is_open())
+      local res2 = run_turn(client) -- (whatever was sent before this turn has arrived when it is done)
+      mock.wait(function()
+        return res2.done
+      end)
+      assert.equal("end_turn", res2.stop)
+      assert.equal(0, #log.received("session/close"))
     end)
   end)
 

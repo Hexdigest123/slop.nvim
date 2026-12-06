@@ -67,10 +67,51 @@ describe("edit replacement protocol", function()
       assert.equal("NEW", R.from_diffs(d, ectx))
       d = { { path = "/p/a.lua", oldText = "whatever", newText = "-- head\nNEW\n-- tail\n" } }
       assert.equal("NEW", R.from_diffs(d, ectx))
-      -- a region at the end of the file gets no stray final newline
+      -- a region at the end of the file gets no stray final newline (with nothing behind the region to vouch for a
+      -- whole-file text, the diff's old text has to be the file)
       local tctx = vim.tbl_extend("force", ctx, { file_after = "" })
-      d = { { path = "/p/a.lua", oldText = "whatever", newText = "-- head\nNEW\n" } }
+      local file = "-- head\nlocal a = 1\nlocal b = 2"
+      d = { { path = "/p/a.lua", oldText = file .. "\n", newText = "-- head\nNEW\n" } }
       assert.equal("NEW", R.from_diffs(d, tctx))
+      d = { { path = "/p/a.lua", oldText = file, newText = "-- head\nNEW" } }
+      assert.equal("NEW", R.from_diffs(d, tctx))
+      -- the agent has no old text for a file it writes anew: its text is the whole file
+      d = { { path = "/p/a.lua", newText = "-- head\nNEW\n" } }
+      assert.equal("NEW", R.from_diffs(d, tctx))
+    end)
+
+    it("a fragment that is not found exactly once is no whole-file text (region = the whole buffer)", function()
+      local whole = {
+        path = "/p/a.lua",
+        old_text = "local a = 1\nlocal b = 1\nprint(a + b)",
+        file_before = "",
+        file_after = "",
+      }
+      -- occurs twice (a replace-all edit)
+      assert.is_nil(R.from_diffs({ { path = "/p/a.lua", oldText = " = 1", newText = " = 2" } }, whole))
+      -- not in the buffer (other whitespace, unsaved changes)
+      local d = { { path = "/p/a.lua", oldText = "print( a + b )", newText = "print(a * b)" } }
+      assert.is_nil(R.from_diffs(d, whole))
+      -- a region up to the end of the file: the same
+      local tail = vim.tbl_extend("force", whole, { file_before = "-- head\n" })
+      assert.is_nil(R.from_diffs({ { path = "/p/a.lua", oldText = "nope", newText = "-- head\nprint(1)" } }, tail))
+      -- the real whole-file diff still works, with or without the file's final newline
+      local new = "local a = 2\nlocal b = 2\nprint(a + b)"
+      assert.equal(new, R.from_diffs({ { path = "/p/a.lua", oldText = whole.old_text, newText = new } }, whole))
+      d = { { path = "/p/a.lua", oldText = whole.old_text .. "\n", newText = new .. "\n" } }
+      assert.equal(new, R.from_diffs(d, whole))
+    end)
+
+    it("applies a retried edit once", function()
+      local d = { path = "/p/a.lua", oldText = "local b = 2", newText = "local b = 2\nlocal c = 3" }
+      assert.equal("local a = 1\nlocal b = 2\nlocal c = 3", R.from_diffs({ d, vim.deepcopy(d) }, ctx))
+      -- retried on a whole-buffer region: the second copy finds nothing to replace and must not replace everything
+      local whole = { path = "/p/a.lua", old_text = "local a = 1\nprint(a)", file_before = "", file_after = "" }
+      local e = { path = "/p/a.lua", oldText = "print(a)", newText = "print(a * 2)" }
+      assert.equal("local a = 1\nprint(a * 2)", R.from_diffs({ e, vim.deepcopy(e) }, whole))
+      -- two different edits both apply
+      local f = { path = "/p/a.lua", oldText = "local a = 1", newText = "local a = 5" }
+      assert.equal("local a = 5\nprint(a * 2)", R.from_diffs({ e, f }, whole))
     end)
 
     it("ignores other files and unmatched diffs", function()
@@ -114,6 +155,32 @@ describe("edit replacement protocol", function()
         R.validate("if x then\n  z()\n\nend", { old_text = old, linewise = true })
       )
       assert.same({ "  kept" }, R.validate("  kept", { old_text = "    a", linewise = true }))
+      -- nested lines of an answer that lost its base stand as deep as outer lines of the region did
+      local nested = "if a then\n    if c then\n        b()\n    end\nend"
+      assert.same(
+        { "    if a then", "        if c then", "            b()", "        end", "    end" },
+        R.validate(nested, { old_text = "    if a then\n        b()\n    end", linewise = true })
+      )
+    end)
+
+    it("leaves an answer alone that kept its indentation and has a line that belongs at column 0", function()
+      local function kept(old, new)
+        assert.same(vim.split(new, "\n", { plain = true }), R.validate(new, { old_text = old, linewise = true }))
+      end
+      -- a heredoc: its body and terminator must stay at column 0
+      kept(
+        '  if [ -n "$1" ]; then\n    echo deploying\n  fi',
+        '  if [ -n "$1" ]; then\n    cat <<EOF\ndeploying $1\nEOF\n  fi'
+      )
+      -- C: a label and preprocessor lines
+      kept(
+        "\tint r = g();\n\treturn r;",
+        "\tint r = g();\n\tif (r < 0)\n\t\tgoto out;\n#ifdef DEBUG\n\tlog(r);\n#endif\nout:\n\treturn r;"
+      )
+      -- the first line is rewritten: the lines the answer shares with the region tell
+      kept("    foo();\n    bar();", "    baz();\n#ifdef DEBUG\n    bar();\n#endif")
+      -- nothing in common with the region: an indented first line means nothing was dropped
+      kept("  local s = 1", "  local s = [[\ntext\n]]")
     end)
   end)
 
