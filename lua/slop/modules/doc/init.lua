@@ -144,24 +144,7 @@ return {
   health = function()
     local h = vim.health
     local c = require("slop.config").get("doc")
-    local ok, ai = pcall(require, "slop.services.ai")
-    local p = ok and ai.provider(c.provider) or nil
-    if not p then
-      h.error(("provider `%s` is not configured in ai.providers"):format(c.provider))
-    elseif p.kind ~= "chat" then
-      h.error(("provider `%s` has kind `%s`; doc needs a chat provider"):format(c.provider, tostring(p.kind)))
-    else
-      local src, var = ai.api_key_source(p)
-      if src == "env" and not ai.valid_var(var) then
-        -- never echo the value: it is most likely the key itself
-        h.error(("provider `%s`: %s"):format(c.provider, ai.NOT_A_NAME))
-      elseif src ~= "env" or (os.getenv(var) or "") ~= "" then
-        local shown = src == "env" and (", %s is set"):format(ai.var_label(var --[[@as string]])) or ""
-        h.ok(("provider `%s` (%s)%s"):format(c.provider, p.model, shown))
-      else
-        h.warn(("provider `%s`: %s is NOT set"):format(c.provider, ai.var_label(var --[[@as string]])))
-      end
-    end
+    require("slop.services.ai").health_provider(c.provider, { module = "doc", kind = "chat" })
     local keys = {}
     for _, k in ipairs(vim.list_extend({ "generate" }, vim.deepcopy(KINDS))) do
       keys[#keys + 1] = ("%s %s"):format(k, tostring(c.keymaps[k]))

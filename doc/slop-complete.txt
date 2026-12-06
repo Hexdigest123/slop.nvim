@@ -191,11 +191,13 @@ reasoning models that inline their thinking) is dropped, never suggested.
 
   field          meaning ~
   kind           "fim" | "chat"
-  service        "mistral", "openai", "anthropic", "gemini", "deepseek",
-                 "openrouter", "ollama", "llamacpp", "groq", ...
+  service        "mistral", "openai", "anthropic", "gemini", "vertex",
+                 "deepseek", "openrouter", "ollama", "llamacpp", "groq", ...
   url            endpoint (gemini: the models base URL, or a full
                  `...:generateContent` / `...:streamGenerateContent` URL,
-                 whose method follows the request's streaming)
+                 whose method follows the request's streaming; vertex:
+                 `.../publishers/mistralai/models`, or a full
+                 `...:rawPredict` / `...:streamRawPredict` URL, likewise)
   model          model name
   api_key        env var NAME (string), function returning the key, or false
                  (no key, e.g. local servers). Default: <SERVICE>_API_KEY,
@@ -207,13 +209,18 @@ reasoning models that inline their thinking) is dropped, never suggested.
                  with white space inside (several lines, a whole password
                  entry) is refused and nothing of it is sent.
   format         dialect override: "mistral" | "openai" | "anthropic" |
-                 "gemini" | "llamacpp" (default derived from `service`;
-                 unknown services use "openai")
+                 "gemini" | "vertex" | "llamacpp" (default derived from
+                 `service`; unknown services use "openai")
   params         table deep-merged into the request body (top_p, reasoning
                  settings, ollama `options`, ...). A `vim.NIL` value removes
                  that field, also nested, e.g. `{ temperature = vim.NIL }`
                  for a model that rejects it; a table left empty by such
-                 removals is dropped too
+                 removals is dropped too. The "anthropic" dialect never
+                 sends a module's `temperature` (current Claude models
+                 answer it with HTTP 400) and `service = "openai"` sends
+                 neither `temperature` nor `stop` (its reasoning models
+                 reject both): set them here to opt in, e.g.
+                 `{ temperature = 0.2 }`
   headers        extra request headers
   transform      fun(http_request, info) -> http_request (rewrite url/body,
                  or set `proxy` / `extra_args` for curl)
@@ -239,6 +246,15 @@ Recipes: >lua
   ai = { providers = {
     -- the shipped `fim` provider, with your own key variable
     fim = { api_key = "SLOP_API_KEY" },
+    -- Codestral on Google Vertex AI (Mistral FIM body; europe-west4 keeps
+    -- processing in the EU). The key is an API key bound to a service
+    -- account, sent as x-goog-api-key; an OAuth access token (ya29.…, e.g.
+    -- a function running `gcloud auth print-access-token`) is sent as
+    -- Authorization: Bearer
+    vertex = { kind = "fim", service = "vertex", model = "codestral-2",
+      api_key = "GOOGLE_VERTEX_API_KEY",
+      url = "https://europe-west4-aiplatform.googleapis.com/v1/projects/"
+        .. "<PROJECT_ID>/locations/europe-west4/publishers/mistralai/models" },
     -- DeepSeek FIM (beta)
     deepseek = { kind = "fim", service = "deepseek", model = "deepseek-chat",
       url = "https://api.deepseek.com/beta/completions" },
@@ -266,8 +282,9 @@ Recipes: >lua
   } },
   complete = { provider = "ollama" },
 <
-`:checkhealth slop` lists every provider and whether its key variable is set.
-It never shows the key's value.
+`:checkhealth slop` lists every provider and whether its key variable is set,
+under each module for the provider that module uses, and reports a vertex
+URL without a project id. It never shows the key's value.
 
 ==============================================================================
 5. CONTEXT                                             *slop-complete-context*

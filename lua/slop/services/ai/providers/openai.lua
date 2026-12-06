@@ -23,15 +23,16 @@ function M.chat(p, req, key)
   local body = {
     model = p.model,
     messages = messages,
-    temperature = req.temperature,
-    stop = req.stop and #req.stop > 0 and req.stop or nil,
     stream = req.stream ~= false,
   }
   if p.service == "openai" then
-    -- api.openai.com: reasoning models (o-series, gpt-5) reject max_tokens; every chat model takes this one
+    -- api.openai.com: reasoning models (o-series, gpt-5) reject max_tokens, temperature and stop; every chat
+    -- model takes max_completion_tokens (opt in to the others with params)
     body.max_completion_tokens = req.max_tokens
   else
     body.max_tokens = req.max_tokens
+    body.temperature = req.temperature
+    body.stop = req.stop and #req.stop > 0 and req.stop or nil
   end
   return { url = p.url, method = "POST", headers = P.bearer(key), body = body }
 end
