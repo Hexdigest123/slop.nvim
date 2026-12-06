@@ -293,6 +293,279 @@ describe("marks module", function()
     assert.are.same({}, slop.marks.list())
   end)
 
+  local function paths()
+    return vim.tbl_map(function(e)
+      return e.path
+    end, slop.marks.list())
+  end
+
+  local function errored(pat)
+    for _, n in ipairs(notes) do
+      if n.msg:find(pat) and n.level == vim.log.levels.ERROR then
+        return true
+      end
+    end
+    return false
+  end
+
+  it("a mark's path is data: a line break in it never runs a command, and such marks are not loaded", function()
+    -- what a cloned repository can ship: a file whose NAME holds a line break and an Ex command, and a marks file
+    -- that lists it as mark 1 (`<leader>1`)
+    local evil = "x\nlet g:slop_pwned = 1"
+    h.write(root .. "/" .. evil, "innocent\n")
+    h.write(
+      state_file(),
+      vim.json.encode({
+        version = 1,
+        marks = { { path = evil, row = 1, col = 0 }, { path = "nul\0byte.lua" }, { path = "a.lua", row = 2, col = 0 } },
+      })
+    )
+    vim.g.slop_pwned = nil
+    assert.are.same({ "a.lua" }, paths())
+    assert.is_true(slop.marks.select(1))
+    assert.equal(root .. "/a.lua", api.nvim_buf_get_name(0))
+    assert.is_true(slop.marks.next())
+    assert.is_nil(vim.g.slop_pwned)
+    -- opening such a file never goes through a command line, whatever is in the list
+    local actions = require("slop.modules.marks.actions")
+    for _, cmd in ipairs({ "edit", "split", "vsplit", "tab" }) do
+      vim.cmd("enew")
+      assert.is_true(actions.open(root .. "/" .. evil, 1, 0, cmd), cmd)
+      assert.is_nil(vim.g.slop_pwned, cmd)
+      assert.equal(root .. "/" .. evil, api.nvim_buf_get_name(0), cmd)
+      assert.are.same({ "innocent" }, api.nvim_buf_get_lines(0, 0, -1, false), cmd)
+    end
+    vim.cmd("silent! tabonly | silent! only")
+    -- and it cannot be marked: it could not be a line of the menu
+    assert.is_nil(slop.marks.add())
+    assert.truthy(warned("line break"))
+    assert.are.same({ "a.lua" }, paths())
+    -- other special characters are just part of the name
+    for _, name in ipairs({ "pi|pe.lua", "per%cent #hash.lua", "tick`touch pwned`.lua", "+plus.lua", 'q"uote.lua' }) do
+      h.write(root .. "/" .. name, name)
+      slop.marks.clear()
+      slop.marks.add(root .. "/" .. name)
+      vim.cmd("enew")
+      assert.is_true(slop.marks.select(1), name)
+      assert.equal(root .. "/" .. name, api.nvim_buf_get_name(0))
+    end
+    assert.is_nil(vim.uv.fs_stat(root .. "/pwned"))
+  end)
+
+  it("select opens the mark when another buffer's name merely contains its path", function()
+    -- vim.fn.bufnr("…/a.lua") is a pattern lookup: it finds the buffer of "a.lua.bak" when a.lua is not loaded
+    h.write(root .. "/a.lua.bak", "bak 1\nbak 2\nbak 3\n")
+    slop.marks.add("a.lua")
+    vim.cmd.edit(root .. "/a.lua.bak")
+    api.nvim_win_set_cursor(0, { 3, 2 })
+    assert.is_true(slop.marks.select(1))
+    assert.equal(root .. "/a.lua", api.nvim_buf_get_name(0))
+    -- a deleted file is "not found" also while such a buffer is loaded
+    slop.marks.add("gone.lua")
+    h.write(root .. "/gone.lua.orig", "x")
+    vim.cmd.edit(root .. "/gone.lua.orig")
+    assert.is_false(slop.marks.select(2))
+    assert.truthy(warned("file not found: gone.lua"))
+    assert.equal(root .. "/gone.lua.orig", api.nvim_buf_get_name(0))
+    -- selecting the current file's own mark does not reload it
+    slop.marks.select(1)
+    api.nvim_buf_set_lines(0, 0, 1, false, { "edited" })
+    assert.is_true(slop.marks.select(1))
+    assert.equal("edited", api.nvim_buf_get_lines(0, 0, 1, false)[1])
+    vim.cmd("edit!")
+  end)
+
+  it("next/prev from an unmarked buffer start over when the last selected mark is gone", function()
+    for _, f in ipairs({ "a.lua", "b.lua", "c.lua", "sub/d.lua" }) do
+      slop.marks.add(f)
+    end
+    h.write(root .. "/other.txt", "x")
+    for _, wrap in ipairs({ true, false }) do
+      slop.setup({ marks = { wrap = wrap } })
+      slop.marks.add("sub/d.lua")
+      slop.marks.select(4) -- the last selected mark ...
+      slop.marks.remove("sub/d.lua") -- ... is unmarked: 3 marks left
+      edit("other.txt")
+      assert.is_true(slop.marks.next(), "next, wrap = " .. tostring(wrap))
+      assert.equal(root .. "/a.lua", api.nvim_buf_get_name(0))
+      slop.marks.add("sub/d.lua")
+      slop.marks.select(4)
+      slop.marks.remove("sub/d.lua")
+      edit("other.txt")
+      assert.is_true(slop.marks.prev(), "prev, wrap = " .. tostring(wrap))
+      assert.equal(root .. "/c.lua", api.nvim_buf_get_name(0))
+    end
+    -- the last selected mark is a file, not a position: it is followed when the list is reordered
+    slop.setup({})
+    slop.marks.select(1) -- a.lua
+    h.write(
+      state_file(),
+      vim.json.encode({ version = 1, marks = { { path = "c.lua" }, { path = "a.lua" }, { path = "b.lua" } } })
+    )
+    edit("other.txt")
+    assert.is_true(slop.marks.next())
+    assert.equal(root .. "/b.lua", api.nvim_buf_get_name(0), "the mark after a.lua")
+  end)
+
+  it("keeps `$NAME` and a leading `~` of file names as they are", function()
+    vim.env.SLOP_MARKS_TEST = "expanded"
+    local ok, err = pcall(function()
+      h.write(root .. "/posts.$SLOP_MARKS_TEST.lua", "x\ny\n")
+      h.write(root .. "/sub/$SLOP_MARKS_TEST/~notes.lua", "n\n")
+      h.write(root .. "/~todo.lua", "t\n")
+      edit("posts.$SLOP_MARKS_TEST.lua")
+      api.nvim_win_set_cursor(0, { 2, 0 })
+      assert.equal(1, slop.marks.add())
+      vim.cmd("Slop marks add posts.$SLOP_MARKS_TEST.lua") -- as completion offers it: the same mark
+      slop.marks.add("sub/$SLOP_MARKS_TEST/~notes.lua")
+      slop.marks.add("~todo.lua")
+      assert.are.same({ "posts.$SLOP_MARKS_TEST.lua", "sub/$SLOP_MARKS_TEST/~notes.lua", "~todo.lua" }, stored())
+      for i, rel in ipairs(stored()) do
+        vim.cmd("enew")
+        assert.is_true(slop.marks.select(i), rel)
+        assert.equal(root .. "/" .. rel, api.nvim_buf_get_name(0))
+      end
+      edit("posts.$SLOP_MARKS_TEST.lua")
+      assert.is_true(slop.marks.next(), "the current file is found in the list")
+      assert.equal(root .. "/sub/$SLOP_MARKS_TEST/~notes.lua", api.nvim_buf_get_name(0))
+      -- the menu shows and keeps them (nothing is written when it is just closed)
+      events = {}
+      slop.marks.toggle_menu()
+      assert.are.same(
+        { "posts.$SLOP_MARKS_TEST.lua", "sub/$SLOP_MARKS_TEST/~notes.lua", "./~todo.lua" },
+        api.nvim_buf_get_lines(0, 0, -1, false)
+      )
+      slop.marks.toggle_menu()
+      assert.equal(0, #events)
+      -- a path that does not exist still gets `~` and `$VAR` expanded
+      slop.marks.add("$SLOP_MARKS_TEST/new.lua")
+      assert.equal("expanded/new.lua", stored()[4])
+    end)
+    vim.env.SLOP_MARKS_TEST = nil
+    assert(ok, err)
+  end)
+
+  it("switching buffers works when the working directory was removed", function()
+    slop.marks.add("a.lua") -- (the module is loaded: its BufLeave handler runs from here on)
+    local gone = h.tmpdir("gone")
+    vim.cmd.cd(gone)
+    vim.fn.delete(gone, "d")
+    local ok, err = pcall(function()
+      assert.equal("", vim.fn.getcwd())
+      edit("a.lua")
+      api.nvim_win_set_cursor(0, { 4, 1 })
+      -- what pickers and LSP jumps do: an error of the BufLeave handler would fail these
+      api.nvim_set_current_buf(vim.fn.bufadd(root .. "/b.lua"))
+      assert.equal(root .. "/b.lua", api.nvim_buf_get_name(0))
+      vim.cmd.edit(root .. "/c.lua")
+      assert.equal(root .. "/c.lua", api.nvim_buf_get_name(0))
+      -- the list of the buffer's project is used meanwhile
+      assert.are.same({ "a.lua" }, paths())
+      assert.is_true(slop.marks.select(1))
+      assert.are.same({ 4, 1 }, api.nvim_win_get_cursor(0))
+      api.nvim_exec_autocmds("VimLeavePre", { group = "slop.marks" })
+    end)
+    vim.cmd.cd(root)
+    assert(ok, err)
+  end)
+
+  it("exiting does not bring back a project folder that was removed", function()
+    local gone = h.tmpdir("gone")
+    vim.fn.mkdir(gone .. "/.git", "p")
+    h.write(gone .. "/a.lua", "1\n2\n3\n")
+    h.write(gone .. "/b.lua", "b\n")
+    vim.cmd.cd(gone)
+    slop.marks.add("a.lua")
+    slop.marks.select(1)
+    api.nvim_win_set_cursor(0, { 3, 0 })
+    vim.cmd.edit(gone .. "/b.lua") -- BufLeave: a cursor that is not written yet
+    vim.cmd.cd(root)
+    vim.cmd("enew")
+    vim.fn.delete(gone, "rf")
+    api.nvim_exec_autocmds("VimLeavePre", { group = "slop.marks" })
+    assert.is_nil(vim.uv.fs_stat(gone))
+    assert.is_false(errored("."))
+  end)
+
+  it("a mark that could not be saved is not kept in memory", function()
+    if vim.uv.getuid() == 0 then
+      return -- (root writes into a read-only directory)
+    end
+    local ro = h.tmpdir("readonly")
+    vim.fn.mkdir(ro .. "/.git", "p")
+    h.write(ro .. "/a.lua", "x")
+    vim.cmd.cd(ro)
+    vim.uv.fs_chmod(ro, 365) -- r-xr-xr-x
+    local ok, err = pcall(function()
+      assert.is_nil(slop.marks.add("a.lua"))
+      assert.are.same({}, paths())
+      assert.is_false(slop.marks.select(1))
+      -- the reason, without a Lua source position
+      assert.truthy(errored("^slop: marks: cannot create " .. vim.pesc(ro) .. "/%.nvim/state/marks: E739: "))
+      assert.equal(0, #events)
+    end)
+    vim.uv.fs_chmod(ro, 493)
+    vim.cmd.cd(root)
+    assert(ok, err)
+  end)
+
+  it("backs up a marks file of another shape; odd numbers do not block later writes", function()
+    h.write(state_file(), '{"version":1,"marks":{"a.lua":{"row":1}}}')
+    assert.are.same({}, paths())
+    assert.truthy(warned("unreadable marks file"))
+    slop.marks.add("b.lua")
+    assert.are.same({ "b.lua" }, stored())
+    assert.equal('{"version":1,"marks":{"a.lua":{"row":1}}}', h.read(state_file() .. ".bak"))
+    -- `1e999` is inf: it cannot be encoded again
+    h.write(state_file(), '{"version":1,"marks":[{"path":"a.lua","row":1e999,"col":1e999},{"path":"./b.lua"},"b.lua"]}')
+    local list = slop.marks.list()
+    assert.are.same({ "a.lua", "b.lua" }, paths(), "one file is one mark, however it is written")
+    assert.are.same({ 1, 0 }, { list[1].row, list[1].col })
+    assert.equal(3, slop.marks.add("c.lua"))
+    assert.are.same({ "a.lua", "b.lua", "c.lua" }, stored())
+    -- a column far beyond the line still restores the line
+    h.write(state_file(), '{"version":1,"marks":[{"path":"a.lua","row":3,"col":99999999999}]}')
+    vim.cmd("enew")
+    assert.is_true(slop.marks.select(1))
+    assert.equal(3, api.nvim_win_get_cursor(0)[1])
+  end)
+
+  it("does not copy the target of a symlinked marks file into the project, nor write through links", function()
+    -- a cloned repository may ship .nvim/state/marks/marks.json as a link to a private file of the user
+    local store = require("slop.modules.marks.store")
+    local secret = h.tmpdir("home") .. "/id_key"
+    h.write(secret, "PRIVATE KEY\n")
+    vim.fn.mkdir(vim.fs.dirname(state_file()), "p")
+    assert.truthy(vim.uv.fs_symlink(secret, state_file()))
+    assert.equal(1, slop.marks.add("a.lua"))
+    assert.equal("PRIVATE KEY\n", h.read(secret))
+    assert.equal("file", vim.uv.fs_lstat(state_file()).type)
+    assert.is_nil(vim.uv.fs_lstat(state_file() .. ".bak"), "no copy of the link's target")
+    assert.are.same({ "a.lua" }, stored())
+    assert.equal("state/\n", h.read(root .. "/.nvim/.gitignore"), "ignored, though state/ was there already")
+    -- the backup of a corrupt (regular) file does not go through a link at marks.json.bak
+    h.write(state_file(), "{ not json")
+    store.reset()
+    assert.truthy(vim.uv.fs_symlink(secret, state_file() .. ".bak"))
+    slop.marks.add("b.lua")
+    assert.equal("PRIVATE KEY\n", h.read(secret))
+    assert.equal("file", vim.uv.fs_lstat(state_file() .. ".bak").type)
+    assert.equal("{ not json", h.read(state_file() .. ".bak"))
+    -- the folder itself as a link to a directory of the user: nothing is written there
+    local other, theirs = h.tmpdir("other"), h.tmpdir("theirs")
+    vim.fn.mkdir(other .. "/.git", "p")
+    vim.fn.mkdir(other .. "/.nvim/state", "p")
+    h.write(other .. "/a.lua", "x")
+    h.write(theirs .. "/marks.json", '{"theirs":true}')
+    assert.truthy(vim.uv.fs_symlink(theirs, other .. "/.nvim/state/marks"))
+    vim.cmd.cd(other)
+    notes = {}
+    assert.is_nil(slop.marks.add("a.lua"))
+    assert.truthy(errored("state/marks is a symbolic link"))
+    assert.equal('{"theirs":true}', h.read(theirs .. "/marks.json"))
+    assert.are.same({ "marks.json" }, vim.fn.readdir(theirs))
+  end)
+
   describe("menu", function()
     local function menu_win()
       for _, w in ipairs(api.nvim_list_wins()) do
@@ -472,6 +745,70 @@ describe("marks module", function()
       api.nvim_exec_autocmds("VimLeavePre", { group = "slop.marks" })
       assert.are.same({ "a.lua" }, stored())
     end)
+
+    it("a menu that could not be filled is closed without saving (not as an empty list)", function()
+      local set_lines = api.nvim_buf_set_lines
+      api.nvim_buf_set_lines = function(buf, ...)
+        if vim.bo[buf].filetype == "slopmarks" then
+          error("'replacement string' item contains newlines")
+        end
+        return set_lines(buf, ...)
+      end
+      local ok, err = pcall(slop.marks.toggle_menu)
+      api.nvim_buf_set_lines = set_lines
+      assert.is_true(ok, tostring(err))
+      assert.is_nil(menu_win())
+      assert.are.same({ "a.lua", "b.lua", "c.lua" }, stored())
+      assert.equal(0, #events)
+      assert.truthy(errored("^slop: marks: cannot show the menu: 'replacement string' item contains newlines"))
+      slop.marks.toggle_menu() -- and it opens again
+      assert.are.same({ "a.lua", "b.lua", "c.lua" }, api.nvim_buf_get_lines(0, 0, -1, false))
+      h.feed("q")
+      assert.are.same({ "a.lua", "b.lua", "c.lua" }, stored())
+    end)
+
+    it("`~/` typed in the menu is the home directory; lines that cannot be marks are skipped", function()
+      local home = vim.fs.normalize(vim.uv.os_homedir())
+      slop.marks.toggle_menu()
+      local buf = api.nvim_get_current_buf()
+      api.nvim_buf_set_lines(buf, -1, -1, false, { "~/notes.md", "nul\0byte.lua", "  " })
+      api.nvim_exec_autocmds("TextChanged", { buf = buf })
+      assert.equal("missing 4  <leader>4", labels(buf)[4])
+      assert.is_nil(labels(buf)[5])
+      h.feed("q")
+      assert.are.same({ "a.lua", "b.lua", "c.lua", home .. "/notes.md" }, stored())
+    end)
+
+    it("<CR> on the second of two equal lines opens that file", function()
+      slop.marks.toggle_menu()
+      api.nvim_buf_set_lines(0, 0, -1, false, { "a.lua", "c.lua", "a.lua" })
+      api.nvim_win_set_cursor(0, { 3, 0 })
+      h.feed("<CR>")
+      assert.is_nil(menu_win())
+      assert.equal(root .. "/a.lua", api.nvim_buf_get_name(0))
+      assert.are.same({ "a.lua", "c.lua" }, stored())
+    end)
+
+    it("the key hints of the footer fit the menu (80 columns); open and close stay when it is narrow", function()
+      local function footer()
+        local win = assert(menu_win())
+        local c = api.nvim_win_get_config(win)
+        return c.footer[1][1], c.width
+      end
+      vim.o.columns = 80
+      slop.marks.toggle_menu()
+      local text, width = footer()
+      assert.equal(" <CR> open  <C-v> vsplit  <C-x> split  <C-t> tab  q close ", text)
+      assert.truthy(vim.fn.strdisplaywidth(text) <= width, ("%d cells in a menu of %d"):format(#text, width))
+      slop.marks.toggle_menu()
+      vim.o.columns = 40
+      slop.marks.toggle_menu()
+      text, width = footer()
+      assert.truthy(vim.fn.strdisplaywidth(text) <= width, ("%d cells in a menu of %d"):format(#text, width))
+      assert.matches("<CR> open", text)
+      assert.matches("q close", text)
+      slop.marks.toggle_menu()
+    end)
   end)
 
   describe("commands and keymaps", function()
@@ -518,6 +855,15 @@ describe("marks module", function()
       assert.are.same({ "my file.lua" }, stored())
       items = complete("my", "Slop marks remove my")
       assert.are.same({ [[my\ file.lua]] }, items)
+      vim.cmd("Slop marks remove " .. items[1])
+      assert.are.same({}, stored())
+      -- a tab separates arguments like a space does
+      h.write(root .. "/tab\there.lua", "x")
+      items = complete("tab", "Slop marks add tab")
+      assert.are.same({ "tab\\\there.lua" }, items)
+      vim.cmd("Slop marks add " .. items[1])
+      assert.are.same({ "tab\there.lua" }, stored())
+      items = complete("tab", "Slop marks remove tab")
       vim.cmd("Slop marks remove " .. items[1])
       assert.are.same({}, stored())
     end)

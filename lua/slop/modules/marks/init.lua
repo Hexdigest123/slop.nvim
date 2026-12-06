@@ -132,13 +132,13 @@ defaults_keys.menu_vsplit = "<C-v>"
 defaults_keys.menu_split = "<C-x>"
 defaults_keys.menu_tab = "<C-t>"
 
---- Completion items that each stay one argument: the command's arguments are split at unescaped blanks, so an accepted
---- "my file.lua" would become the two paths "my" and "file.lua".
+--- Completion items that each stay one argument: the command's arguments are split at unescaped blanks (spaces and
+--- tabs), so an accepted "my file.lua" would become the two paths "my" and "file.lua".
 ---@param items string[]
 ---@return string[]
 local function escaped(items)
   return vim.tbl_map(function(s)
-    return vim.fn.escape(s, "\\ ")
+    return vim.fn.escape(s, "\\ \t")
   end, items)
 end
 

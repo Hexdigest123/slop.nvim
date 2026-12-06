@@ -56,13 +56,21 @@ end
 ---@param cwd string|fun(): string
 ---@return string
 function M.resolve_cwd(cwd)
-  if type(cwd) == "function" then
+  local computed = type(cwd) == "function"
+  if computed then
     cwd = cwd()
   end
   if cwd == nil or cwd == "root" then
     return require("slop.core.project").root()
   elseif cwd == "cwd" then
     return vim.fn.getcwd()
+  end
+  if computed then
+    -- What a function returns is a directory (say, the one of the current file), not a pattern: `[id]`, `$slug`
+    -- and backticks in its name are just characters. vim.fn.expand() would glob them, expand them and even run
+    -- what is between backticks. (`$HOME/x` still works, when there is no directory of that very name.)
+    local dir = vim.fs.normalize(cwd, { expand_env = false })
+    return vim.fn.isdirectory(dir) == 1 and dir or vim.fs.normalize(cwd)
   end
   return vim.fs.normalize(vim.fn.expand(cwd))
 end
@@ -255,31 +263,43 @@ local function block_to_eol(l1, l2, left)
   return out
 end
 
+--- Text of the ACTIVE blockwise Visual selection. It can only be read while it is selected: curswant tells whether
+--- the block was made with `$`, and with 'virtualedit' = block the virtual columns of its corners (past the end of
+--- a short line) only count in blockwise Visual mode.
+---@return string[]
+local function block()
+  local s, e = vim.fn.getpos("v"), vim.fn.getpos(".")
+  if vim.fn.getcurpos()[5] == vim.v.maxcol then
+    return block_to_eol(math.min(s[2], e[2]), math.max(s[2], e[2]), math.min(first_cell(s), first_cell(e)))
+  end
+  return vim.fn.getregion(s, e, { type = "\22" })
+end
+
 --- Text of the current (or last) visual selection, honouring char/line/block mode (and `$` in block mode).
 ---@return string[]
 function M.selection()
   local mode = vim.fn.mode()
-  local s, e, to_eol
   if mode:match("^[vV\22]") then
-    s, e = vim.fn.getpos("v"), vim.fn.getpos(".")
-    to_eol = vim.fn.getcurpos()[5] == vim.v.maxcol
-  else
-    s, e = vim.fn.getpos("'<"), vim.fn.getpos("'>")
-    mode = vim.fn.visualmode()
-    if mode == "\22" then
-      -- only `gv` restores whether the block was made with `$` (its curswant); :normal leaves Visual mode active
-      local view = vim.fn.winsaveview()
-      vim.cmd("silent! noautocmd keepjumps normal! gv")
-      to_eol = vim.fn.getcurpos()[5] == vim.v.maxcol
-      vim.cmd("silent! noautocmd keepjumps normal! \27")
-      vim.fn.winrestview(view)
+    if mode:sub(1, 1) == "\22" then
+      return block()
     end
+    return vim.fn.getregion(vim.fn.getpos("v"), vim.fn.getpos("."), { type = mode })
   end
+  mode = vim.fn.visualmode()
   if mode == "" then
     return {}
   end
-  if mode == "\22" and to_eol then
-    return block_to_eol(math.min(s[2], e[2]), math.max(s[2], e[2]), math.min(first_cell(s), first_cell(e)))
+  local s, e = vim.fn.getpos("'<"), vim.fn.getpos("'>")
+  if mode == "\22" then
+    -- the last selection was a block: `gv` selects it again to read it (:normal leaves Visual mode active)
+    local view = vim.fn.winsaveview()
+    vim.cmd("silent! noautocmd keepjumps normal! gv")
+    local lines = vim.fn.mode() == "\22" and block() or nil
+    vim.cmd("silent! noautocmd keepjumps normal! \27")
+    vim.fn.winrestview(view)
+    if lines then
+      return lines
+    end
   end
   return vim.fn.getregion(s, e, { type = mode })
 end
@@ -289,7 +309,9 @@ end
 function M.send_selection()
   local lines = M.selection()
   if vim.fn.mode():match("^[vV\22]") then
-    api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+    -- `:normal!` runs its own <Esc> only. Keys already queued behind the send key (the rest of a macro or of a
+    -- mapping) must wait until Visual mode is left: feedkeys(<Esc>, "x") ran them first, on the selection.
+    vim.cmd("normal! \27")
   end
   if #lines == 0 then
     return false

@@ -6,6 +6,9 @@
 --- The file is authoritative for membership and order: every structural change re-reads it when its stat changed
 --- (another nvim instance wrote it), applies the change and writes it back atomically. Cursor positions recorded on
 --- BufLeave live in memory (`touched`) and are merged into the list on the next write.
+---
+--- The file may come with a cloned repository: nothing in it is trusted. A path is only ever data (see valid(),
+--- actions.open()), and neither the file nor its folder is followed when it is a symbolic link.
 local M = {}
 
 local uv = vim.uv
@@ -35,10 +38,6 @@ local function cfg()
   return require("slop.config").get("marks")
 end
 
-local function markers()
-  return require("slop.config").get("project").root_markers
-end
-
 ---@param path string
 ---@return string?
 local function stat_stamp(path)
@@ -50,26 +49,37 @@ end
 ---@param buf? integer
 ---@return string root, string file, boolean in_project
 function M.locate(buf)
+  local cwd = vim.fn.getcwd()
   local root
-  if cfg().scope == "buffer" then
+  if cfg().scope == "buffer" or cwd == "" then
+    -- (also when the working directory is gone, removed under Neovim: no project of the cwd then, and
+    -- vim.fs.root() asserts on it; the project of the buffer is used, see project.root())
     root = project.root(buf)
-    root = vim.fs.root(root, markers()) == root and root or nil
+    root = project.find_root(root) == root and root or nil
   else
-    local r = vim.fs.root(vim.fn.getcwd(), markers())
-    root = r and vim.fs.normalize(r) or nil
+    root = project.find_root(cwd)
   end
   if root then
     return root, project.dir({ root = root }, "state", "marks", FILE), true
   end
-  local cwd = vim.fs.normalize(vim.fn.getcwd())
+  cwd = cwd ~= "" and vim.fs.normalize(cwd, { expand_env = false }) or project.root(buf)
   local key = cwd:gsub("[/\\:]", "%%")
   return cwd, vim.fs.joinpath(vim.fn.stdpath("data"), "slop", "marks", key .. ".json"), false
+end
+
+--- Can `path` be a mark? Not with a line break or a NUL in it: such a path cannot be a line of the menu, and
+--- nothing good comes from one in a marks file shipped with a repository.
+---@param path string
+---@return boolean
+function M.valid(path)
+  return path:find("[%z\n]") == nil
 end
 
 ---@param v any
 ---@return integer?
 local function int(v)
-  return type(v) == "number" and v == math.floor(v) and v or nil
+  -- (not inf, e.g. `1e999` in a hand-edited file: it could not be written back)
+  return type(v) == "number" and v == math.floor(v) and math.abs(v) < 2 ^ 53 and v or nil
 end
 
 --- Normalize one decoded entry (a table or a bare path string).
@@ -79,7 +89,7 @@ local function decode_item(e)
   if type(e) == "string" then
     e = { path = e }
   end
-  if type(e) ~= "table" or type(e.path) ~= "string" or vim.trim(e.path) == "" then
+  if type(e) ~= "table" or type(e.path) ~= "string" or vim.trim(e.path) == "" or not M.valid(e.path) then
     return nil
   end
   local row, col = int(e.row), int(e.col)
@@ -87,7 +97,8 @@ local function decode_item(e)
 end
 
 ---@param list slop.marks.List
-local function read(list)
+---@param quiet? boolean  no warning for an unreadable file (it was given when the file was first read)
+local function read(list, quiet)
   list.items, list.corrupt = {}, nil
   list.stamp = stat_stamp(list.file)
   if not list.stamp then
@@ -95,17 +106,30 @@ local function read(list)
   end
   local data, err = project.read_json(list.file)
   local entries = type(data) == "table" and (vim.islist(data) and data or data.marks) or nil
-  if type(entries) ~= "table" then
+  -- valid JSON of another shape (`"marks": { "a.lua": ... }`) is unreadable too: it is backed up, not just dropped
+  if type(entries) ~= "table" or (next(entries) ~= nil and not vim.islist(entries)) then
     list.corrupt = true
-    log.warn("ignoring unreadable marks file %s (%s); it is backed up to .bak on the next change", list.file, err)
+    if not quiet then
+      log.warn(
+        "ignoring unreadable marks file %s (%s); it is %s on the next change",
+        list.file,
+        err or "not a list of marks",
+        (uv.fs_lstat(list.file) or {}).type == "file" and "backed up to .bak" or "replaced"
+      )
+    end
     return
   end
   local seen = {}
   for _, e in ipairs(entries) do
     local item = decode_item(e)
-    if item and not seen[item.path] then
-      seen[item.path] = true
-      list.items[#list.items + 1] = item
+    if item then
+      -- the stored form, also for a hand-written entry ("./a.lua", an absolute path inside the root): one file is
+      -- one mark, and the menu shows what is stored
+      item.path = M.rel(list, item.path)
+      if not seen[item.path] then
+        seen[item.path] = true
+        list.items[#list.items + 1] = item
+      end
     end
   end
 end
@@ -146,6 +170,34 @@ function M.sync(list)
   end
 end
 
+--- Keep a copy of a marks file that could not be decoded, before it is replaced. Only of a regular file: the copy
+--- of a symbolic link would be the content of its target (a cloned repository may ship marks.json as a link to a
+--- private file of the user), and write_file() does not write through a link at `<path>.bak` either.
+---@param path string
+local function backup(path)
+  local st = uv.fs_lstat(path)
+  if not (st and st.type == "file") then
+    return
+  end
+  local text = project.read_file(path)
+  local bak = path .. ".bak"
+  if text and project.write_file(bak, text) then
+    uv.fs_chmod(bak, st.mode % 512)
+  end
+end
+
+--- A write failed: say so, and go back to what is on disk (the change that was not saved must not stay in memory
+--- as if it had been: add() returned nil, the mark would still be listed).
+---@param list slop.marks.List
+---@param msg string
+---@return boolean ok  false
+local function failed(list, msg)
+  log.notify(msg, vim.log.levels.ERROR)
+  read(list, true)
+  apply_touched(list)
+  return false
+end
+
 --- Write the list (with recorded cursor positions) atomically.
 ---@param list slop.marks.List
 ---@return boolean ok
@@ -155,13 +207,14 @@ function M.save(list)
   if list.project then
     local ok, p = pcall(project.state, "marks", FILE, { root = list.root })
     if not ok then
-      log.notify(("cannot create %s: %s"):format(vim.fs.dirname(path), p), vim.log.levels.ERROR)
-      return false
+      -- the message only, without a Lua source position
+      local why = tostring(p):gsub("^[^\n]-:%d+: ", ""):gsub("^Vim:", "")
+      return failed(list, ("cannot create %s: %s"):format(vim.fs.dirname(path), why))
     end
     path = p
   end
-  if list.corrupt and uv.fs_stat(path) then
-    uv.fs_copyfile(path, path .. ".bak")
+  if list.corrupt then
+    backup(path)
   end
   local items = {}
   for i, item in ipairs(list.items) do
@@ -169,8 +222,7 @@ function M.save(list)
   end
   local ok, err = project.write_json(path, { version = VERSION, marks = items })
   if not ok then
-    log.notify(("cannot write %s: %s"):format(path, err), vim.log.levels.ERROR)
-    return false
+    return failed(list, ("cannot write %s: %s"):format(path, err))
   end
   list.corrupt = nil
   list.touched = {}
@@ -183,7 +235,17 @@ function M.flush()
   for _, list in pairs(lists) do
     if next(list.touched) then
       M.sync(list)
-      M.save(list)
+      local marked = false
+      for _, item in ipairs(list.items) do
+        marked = marked or list.touched[item.path] ~= nil
+      end
+      if marked then
+        M.save(list)
+      else
+        -- their marks are gone (unmarked by another instance, the file or the whole project removed): a cursor
+        -- alone is nothing to write, and writing would bring a deleted project folder back
+        list.touched = {}
+      end
     end
   end
 end
@@ -193,10 +255,11 @@ end
 ---@param path string
 ---@return string
 function M.abs(list, path)
+  -- (a stored path is a real one: `$NAME` in a file name is no environment variable)
   if path:sub(1, 1) == "/" or path:match("^%a:[/\\]") then
-    return vim.fs.normalize(path)
+    return vim.fs.normalize(path, { expand_env = false })
   end
-  return vim.fs.normalize(vim.fs.joinpath(list.root, path))
+  return vim.fs.normalize(vim.fs.joinpath(list.root, path), { expand_env = false })
 end
 
 --- Stored form of a path: relative to the list root when inside it, else absolute.
@@ -204,7 +267,13 @@ end
 ---@param path string  absolute, or relative to the list root
 ---@return string
 function M.rel(list, path)
-  return vim.fs.relpath(list.root, M.abs(list, path)) or M.abs(list, path)
+  -- (not vim.fs.relpath(): it expands `$NAME` in both paths; root and abs() are normalized already)
+  local abs, root = M.abs(list, path), list.root
+  if abs == root then
+    return "."
+  end
+  local prefix = root:sub(-1) == "/" and root or (root .. "/")
+  return vim.startswith(abs, prefix) and abs:sub(#prefix + 1) or abs
 end
 
 ---@param list slop.marks.List

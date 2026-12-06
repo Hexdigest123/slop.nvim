@@ -8,6 +8,7 @@
 ---
 --- Design (research/12-term.md §4.3): one window "slot" per layout per tabpage; floats via core.ui.float
 --- (always bordered); exit -> exit_code + User SlopTermExit; BufWipeout unregisters the terminal.
+--- The buffer of a running job is never deleted here, only that of one that has exited (see kill()).
 ---@class slop.term
 local M = {}
 
@@ -68,6 +69,7 @@ Term.__index = Term
 
 local terms = {} ---@type table<integer, slop.Term>
 local slots = {} ---@type table<integer, table<string, integer>>  tabpage -> layout -> win
+local dying = {} ---@type table<integer, integer>  job (stopped by kill()) -> its buffer, deleted when the job exited
 local used_tick = 0
 
 local function log()
@@ -232,6 +234,16 @@ local function cancel_insert(t)
   end
 end
 
+--- A window that showed a terminal stays open for another buffer (the last window of its tab): take back the
+--- options that belong to the terminal. They stay with the window otherwise, and with 'winfixbuf' no other
+--- buffer could be edited in the only window left.
+---@param win integer
+local function release_window(win)
+  for _, name in ipairs({ "winfixbuf", "winfixheight", "winfixwidth" }) do
+    pcall(api.nvim_set_option_value, name, false, { win = win, scope = "local" })
+  end
+end
+
 ---@param t slop.Term
 ---@param win integer
 local function close_window(t, win)
@@ -246,7 +258,7 @@ local function close_window(t, win)
     t._sizes.vsplit = api.nvim_win_get_width(win)
   end
   if is_last_window(win) then
-    api.nvim_set_option_value("winfixbuf", false, { win = win, scope = "local" })
+    release_window(win)
     api.nvim_win_set_buf(win, fallback_buf(t))
     return
   end
@@ -287,6 +299,16 @@ local function unregister(t)
   end
 end
 
+--- The job of `t` exited and its buffer is kept (`close_on_exit`): leave Terminal mode. In that mode Neovim
+--- wipes the buffer of an exited job on the next key press, and the user was typing into it.
+---@param t slop.Term
+---@param buf integer
+local function keep_readable(t, buf)
+  if t.buf == buf and api.nvim_get_current_buf() == buf and api.nvim_get_mode().mode:sub(1, 1) == "t" then
+    vim.cmd.stopinsert()
+  end
+end
+
 ---@param t slop.Term
 ---@param code integer
 local function on_exit(t, code)
@@ -323,6 +345,8 @@ local function on_exit(t, code)
     if buf and api.nvim_buf_is_valid(buf) then
       pcall(api.nvim_buf_delete, buf, { force = true })
     end
+  elseif buf then
+    keep_readable(t, buf) -- (the TermClose autocmd did that already, unless autocmds were off)
   end
 end
 
@@ -365,6 +389,11 @@ local function start(t)
       env = t.spec.env,
       on_exit = function(job_id, code)
         vim.schedule(function()
+          local dead = dying[job_id] -- stopped by kill(): its buffer can go now
+          dying[job_id] = nil
+          if dead and api.nvim_buf_is_valid(dead) then
+            pcall(api.nvim_buf_delete, dead, { force = true })
+          end
           if t.job == job_id then -- ignore the exit of a previous run (kill() + show())
             on_exit(t, code)
           end
@@ -393,16 +422,44 @@ local function start(t)
     vim.bo[buf].filetype = "slopterm"
   end)
   local grp = group()
+  local ended = false -- the job of THIS run has exited (TermClose)
   api.nvim_create_autocmd("BufWipeout", {
     group = grp,
     buf = buf,
     once = true,
     desc = "slop: unregister terminal",
     callback = function()
-      cancel_insert(t)
+      -- (not for the buffer of an earlier run that kill() left to be deleted: `t` may be running again)
       if t.buf == buf then
+        cancel_insert(t)
         t.buf = nil
         unregister(t)
+      end
+    end,
+  })
+  api.nvim_create_autocmd("BufUnload", {
+    group = grp,
+    buf = buf,
+    desc = "slop: give the terminal's windows back",
+    callback = function()
+      -- The buffer goes away under its windows: Neovim's own TermClose handler deletes a 'shell' terminal that
+      -- exited with 0 before on_exit() runs, or the user typed `:bd!` / `:bw!`. A window that stays open then
+      -- (the last one of its tab) gets another buffer.
+      for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+        release_window(win)
+      end
+    end,
+  })
+  api.nvim_create_autocmd("TermClose", {
+    group = grp,
+    buf = buf,
+    desc = "slop: a kept terminal leaves Terminal mode",
+    callback = function()
+      ended = true
+      local coe = t.spec.close_on_exit
+      -- (right now, not in on_exit(), which runs a tick later: a key typed in between would wipe the buffer)
+      if t.buf == buf and (coe == false or (coe == "success" and vim.v.event.status ~= 0)) then
+        keep_readable(t, buf)
       end
     end,
   })
@@ -413,6 +470,10 @@ local function start(t)
     callback = function()
       if insert_pending == t then
         insert_pending = nil
+      end
+      if ended or (t.buf == buf and t.exit_code ~= nil) then
+        -- a kept terminal whose job exited stays in Normal mode: the first key typed in Terminal mode wipes it
+        vim.cmd.stopinsert()
       end
     end,
   })
@@ -637,7 +698,13 @@ function M.show(term, opts)
       api.nvim_set_current_win(win)
     end
   else
-    win = open_window(t, layout, enter)
+    local ok, res = pcall(open_window, t, layout, enter)
+    if not ok then
+      -- e.g. "E36: Not enough room" for a split: that message, not a Lua error with a source position
+      log().error("cannot show %s: %s", t.name, (tostring(res):gsub("^[^\n]-:%d+: ", ""):gsub("^Vim:", "")))
+      return nil
+    end
+    win = res
   end
   t.win = win
   if enter then
@@ -775,6 +842,30 @@ function M.encode(data, opts)
   return text
 end
 
+--- Paste `lines` into the terminal buffer: Neovim's terminal paste, which wraps them in ESC[200~ / ESC[201~ only
+--- when the program enabled bracketed paste (other programs would get the escape sequences as input).
+--- Without 'termpastefilter': by default it removes every TAB (and BS, ESC, DEL) from pasted text, and what is
+--- sent must arrive as it is, like the lines that are typed (tab-indented code, a TAB in a string).
+---@param buf integer
+---@param lines string[]
+---@return boolean pasted
+local function paste(buf, lines)
+  local filter = vim.o.termpastefilter
+  local function set(value) -- (no OptionSet for it)
+    pcall(api.nvim_cmd, { cmd = "set", args = { "termpastefilter=" .. value }, mods = { noautocmd = true } }, {})
+  end
+  if filter ~= "" then
+    set("")
+  end
+  local ok = pcall(api.nvim_buf_call, buf, function()
+    api.nvim_put(lines, "c", false, false)
+  end)
+  if filter ~= "" then
+    set(filter)
+  end
+  return ok
+end
+
 --- Send text to the job (bracketed paste for multi-line text by default, when the program supports it; <CR>
 --- appended).
 ---@param term slop.Term|integer|string
@@ -799,13 +890,8 @@ function M.send(term, data, opts)
     log().warn("terminal %s has exited", t.name)
     return false
   end
-  local lines, paste = prepare(data, opts)
-  -- a paste into the terminal buffer goes through Neovim's terminal paste, which wraps it in ESC[200~ / ESC[201~
-  -- only when the program enabled bracketed paste (other programs would get the escape sequences as input)
-  local pasted = paste and pcall(api.nvim_buf_call, t.buf, function()
-    api.nvim_put(lines, "c", false, false)
-  end)
-  if pasted then
+  local lines, as_paste = prepare(data, opts)
+  if as_paste and paste(t.buf, lines) then
     if opts.submit ~= false then
       api.nvim_chan_send(t.job, "\r")
     end
@@ -821,7 +907,11 @@ function M.send(term, data, opts)
   return true
 end
 
---- Stop the job, close its windows and wipe its buffer.
+--- Stop the job, close its windows and wipe its buffer. The buffer of a job that is still running is wiped when
+--- the job has exited (a moment later): Neovim 0.12 hangs for good, at 100% CPU, when a terminal buffer is deleted
+--- while a write to its job is pending (text that was just sent, a reply of the terminal emulator to the program)
+--- and events are processed before the main loop is reached again (vim.wait(), jobwait(), `:sleep`), also right
+--- after jobstop().
 ---@param term slop.Term|integer|string
 function M.kill(term)
   local t = resolve(term)
@@ -836,13 +926,19 @@ function M.kill(term)
   end
   restore_origin(t, was_current)
   unregister(t)
-  local buf = t.buf
+  local buf, job = t.buf, t.job
   t.buf = nil
-  if t.job and t.exit_code == nil then
-    pcall(vim.fn.jobstop, t.job)
-  end
+  local running = job ~= nil and t.exit_code == nil and vim.fn.jobwait({ job }, 0)[1] == -1
   if buf and api.nvim_buf_is_valid(buf) then
-    pcall(api.nvim_buf_delete, buf, { force = true })
+    if running then
+      vim.b[buf].slop_term = nil -- (no terminal of ours any more while it waits to be deleted)
+      dying[job] = buf
+    else
+      pcall(api.nvim_buf_delete, buf, { force = true })
+    end
+  end
+  if running then
+    pcall(vim.fn.jobstop, job)
   end
 end
 

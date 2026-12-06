@@ -66,8 +66,9 @@ Example: map next/prev >lua
   })
 <
 `next` / `prev` move relative to the current file when it is marked, else
-relative to the last selected mark (or start at the first / last one). They
-wrap around unless `wrap = false`.
+relative to the last selected mark (the file: it is followed when the list
+is reordered), or start at the first / last one when there is none or it
+was unmarked meanwhile. They wrap around unless `wrap = false`.
 
 ==============================================================================
 3. QUICK MENU                                                 *slop-marks-menu*
@@ -78,8 +79,10 @@ and `missing` when the file no longer exists. The cursor starts on the
 current file.
 
 Edit the buffer like any other: `dd` deletes a mark, `ddp` moves it down,
-typing a new path adds one. Blank lines and duplicates are ignored. The list
-is saved when the menu closes: `q`, `<Esc>`, `<C-e>` again, leaving the
+typing a new path adds one (relative to the project root, absolute, or
+`~/...` for a file in your home directory; a marked path that itself starts
+with `~` is shown as `./~...`). Blank lines and duplicates are ignored. The
+list is saved when the menu closes: `q`, `<Esc>`, `<C-e>` again, leaving the
 window, or exiting Neovim. Nothing is written when the paths did not change.
 Edited marks keep their remembered cursor; new ones start at line 1. `u`
 undoes your own edits only: the list the menu opened with cannot be undone
@@ -88,7 +91,7 @@ away.
 Keys in the menu (normal mode, buffer-local):
 
   Key       Name          Action ~
-  `<CR>`      menu_open     open the mark under the cursor
+  `<CR>`      menu_open     open the path of the cursor line
   `<C-v>`     menu_vsplit   open it in a vertical split
   `<C-x>`     menu_split    open it in a horizontal split
   `<C-t>`     menu_tab      open it in a new tab
@@ -114,7 +117,9 @@ buffer has 'filetype' `slopmarks`.
 :Slop marks add [path]                                      *:Slop-marks-add*
         Mark the current file, or [path] (relative to the cwd or absolute).
         Completes file names. Escape blanks in [path] with a backslash
-        (`my\ file.lua`), as completion does.
+        (`my\ file.lua`), as completion does. A file of exactly that name
+        wins (`posts.$id.tsx`); otherwise `~` and `$VAR` are expanded. A
+        path with a line break in it cannot be marked.
 
 :Slop marks remove [path]                                *:Slop-marks-remove*
         Unmark the current file, or [path]. Completes marked paths.
@@ -169,6 +174,8 @@ Which list is used:
   keeps the same list.
 - `scope = "buffer"`: the project root of the current buffer
   (|slop-project|), so each repository has its own list wherever you are.
+  This list is also used while the current directory does not exist (it was
+  removed under Neovim).
 
 Where it lives:
 - with a project root: `<root>/.nvim/state/marks/marks.json`. The folder is
@@ -183,14 +190,24 @@ Format: >json
 <
 Paths are relative to the root (absolute for files outside it); `row` is
 1-based, `col` 0-based. Writes are atomic (temp file + rename). A missing
-file is an empty list. A file that is not valid JSON is treated as empty (a
-warning is logged) and copied to `marks.json.bak` before it is overwritten.
-Entries without a `path` are skipped; a bare string is accepted as a path.
+file is an empty list. A file that is not valid JSON, or not a list of
+marks, is treated as empty (a warning is logged) and copied to
+`marks.json.bak` before it is overwritten. Entries without a `path` are
+skipped, also those whose path contains a line break or a NUL; a bare string
+is accepted as a path.
 
 Several instances: the file is the source of truth for which files are
 marked and in which order. Before every change the file is re-read when it
 changed on disk. Cursor positions are kept in memory and written with the
-next change and when Neovim exits.
+next change and when Neovim exits (for marks that still exist then). A
+change that cannot be written (read-only folder, full disk) is reported and
+dropped: the list stays as it is on disk.
+
+The marks file may come with a cloned repository, so nothing in it is
+trusted: a path is only ever used as a file name, a `marks.json` that is a
+symbolic link is replaced by a regular file (its target is neither written
+nor copied to the backup), and a `state/` or `state/marks` folder that is a
+symbolic link is not used at all (an error is reported).
 
 ==============================================================================
 7. LUA API                                                     *slop-marks-api*
@@ -205,7 +222,7 @@ marks.remove({path})                                     *slop-marks.remove()*
 marks.toggle_menu()                                 *slop-marks.toggle_menu()*
         Open the quick menu, or close and save it.
 marks.select({i}, {opts})                                *slop-marks.select()*
-        Open mark {i} and restore its cursor (clamped to the file length).
+        Open mark {i} and restore its cursor (clamped to the file).
         {opts}.cmd: `"edit"` (default), `"split"`, `"vsplit"` or `"tab"`.
         Out of range or a deleted file: notifies and returns false.
 marks.next() / marks.prev()                                *slop-marks.next()*

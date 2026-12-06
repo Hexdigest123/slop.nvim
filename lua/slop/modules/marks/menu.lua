@@ -23,6 +23,29 @@ local function ns()
   return require("slop.core.util").ns("marks")
 end
 
+--- Menu line of a stored path. One that starts with `~` gets a `./` in front: typed in the menu, a leading `~/` is
+--- the home directory (see line_path()).
+---@param path string
+---@return string
+local function shown(path)
+  return path:sub(1, 1) == "~" and ("./" .. path) or path
+end
+
+--- Stored path of a menu line: nil for a blank line and for what cannot be a mark (store.valid()).
+---@param list slop.marks.List
+---@param line string
+---@return string?
+local function line_path(list, line)
+  local p = vim.trim(line)
+  if p == "" or not store.valid(p) then
+    return nil
+  end
+  if p == "~" or p:sub(1, 2) == "~/" then
+    p = (vim.uv.os_homedir() or "~") .. p:sub(2)
+  end
+  return store.rel(list, p)
+end
+
 --- Parse menu lines into stored paths (blank lines skipped, duplicates dropped).
 ---@param list slop.marks.List
 ---@param lines string[]
@@ -30,14 +53,11 @@ end
 function M.parse(list, lines)
   local paths, idx, seen = {}, {}, {}
   for n, line in ipairs(lines) do
-    local p = vim.trim(line)
-    if p ~= "" then
-      local rel = store.rel(list, p)
-      if not seen[rel] then
-        seen[rel] = true
-        paths[#paths + 1] = rel
-        idx[n] = #paths
-      end
+    local rel = line_path(list, line)
+    if rel and not seen[rel] then
+      seen[rel] = true
+      paths[#paths + 1] = rel
+      idx[n] = #paths
     end
   end
   return paths, idx
@@ -128,25 +148,47 @@ function M.close()
   s.handle:close()
 end
 
+--- The key hints of the bottom border, as many as fit into `width` cells (open and close first).
+---@param width integer
 ---@return string
-local function footer()
+local function footer(width)
   local km = cfg().keymaps
-  local parts = {}
+  local parts = {} ---@type {text: string, rank: integer, on?: boolean}[]  in display order
   for _, k in ipairs({
-    { "menu_open", "open" },
-    { "menu_vsplit", "vsplit" },
-    { "menu_split", "split" },
-    { "menu_tab", "tab" },
+    { "menu_open", "open", 1 },
+    { "menu_vsplit", "vsplit", 3 },
+    { "menu_split", "split", 4 },
+    { "menu_tab", "tab", 5 },
   }) do
     if type(km[k[1]]) == "string" then
-      parts[#parts + 1] = km[k[1]] .. " " .. k[2]
+      parts[#parts + 1] = { text = km[k[1]] .. " " .. k[2], rank = k[3] }
     end
   end
   local close = cfg().menu.close_keys[1]
   if close then
-    parts[#parts + 1] = close .. " close"
+    parts[#parts + 1] = { text = close .. " close", rank = 2 }
   end
-  return table.concat(parts, "  ")
+  local function text()
+    local on = {}
+    for _, part in ipairs(parts) do
+      if part.on then
+        on[#on + 1] = part.text
+      end
+    end
+    return table.concat(on, "  ")
+  end
+  local by_rank = vim.list_extend({}, parts)
+  table.sort(by_rank, function(a, b)
+    return a.rank < b.rank
+  end)
+  for _, part in ipairs(by_rank) do
+    part.on = true
+    -- (the float puts a blank on either side)
+    if vim.fn.strdisplaywidth(text()) + 2 > width then
+      part.on = false
+    end
+  end
+  return text()
 end
 
 --- Open the menu for the current project's list.
@@ -157,10 +199,11 @@ function M.open()
     return
   end
   local list = store.current()
-  local cur = vim.fs.normalize(api.nvim_buf_get_name(0))
-  local initial, cursor = {}, 1
+  local cur = vim.fs.normalize(api.nvim_buf_get_name(0), { expand_env = false })
+  local initial, lines, cursor = {}, {}, 1
   for i, item in ipairs(list.items) do
     initial[i] = item.path
+    lines[i] = shown(item.path)
     if vim.bo.buftype == "" and store.abs(list, item.path) == cur then
       cursor = i
     end
@@ -168,15 +211,18 @@ function M.open()
   local mcfg = cfg().menu
   local s ---@type slop.marks.MenuSession
   local width = 40
-  for _, p in ipairs(initial) do
-    width = math.max(width, vim.fn.strdisplaywidth(p) + 16)
+  for _, line in ipairs(lines) do
+    width = math.max(width, vim.fn.strdisplaywidth(line) + 16)
   end
-  local handle = require("slop.core.ui.float").open({
+  -- (room for every key hint of the footer, which is cut off otherwise)
+  width = math.max(width, vim.fn.strdisplaywidth(footer(math.huge)) + 2)
+  local float = require("slop.core.ui.float")
+  ---@type slop.float.Opts
+  local opts = {
     width = mcfg.width,
     min_width = math.min(width, vim.o.columns - 4),
     height = mcfg.height or math.min(math.max(#initial + 1, 5), math.floor(vim.o.lines * 0.6)),
     title = "marks: " .. vim.fn.fnamemodify(list.root, ":t"),
-    footer = footer(),
     close_keys = mcfg.close_keys,
     close_on_leave = true,
     wo = { cursorline = true },
@@ -187,16 +233,29 @@ function M.open()
       end
       save(s)
     end,
-  })
+  }
+  opts.footer = footer(float.config(opts).width)
+  local handle = float.open(opts)
   local buf = handle.buf
-  s = { list = list, handle = handle, buf = buf, lines = initial, initial = initial, done = false }
+  -- `done` until the buffer is filled: a menu that could not be filled must never be saved (as an empty list)
+  s = { list = list, handle = handle, buf = buf, lines = lines, initial = initial, done = true }
   sess = s
-  -- the fill must not be undoable: one `u` too many would empty the menu and save an empty list
-  local undolevels = vim.bo[buf].undolevels
-  vim.bo[buf].undolevels = -1
-  api.nvim_buf_set_lines(buf, 0, -1, false, initial)
-  vim.bo[buf].undolevels = undolevels
-  vim.bo[buf].modified = false
+  local ok, err = pcall(function()
+    -- the fill must not be undoable: one `u` too many would empty the menu and save an empty list
+    local undolevels = vim.bo[buf].undolevels
+    vim.bo[buf].undolevels = -1
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    vim.bo[buf].undolevels = undolevels
+    vim.bo[buf].modified = false
+  end)
+  if not ok then
+    sess = nil
+    handle:close()
+    local msg = tostring(err):gsub("^[^\n]-:%d+: ", "")
+    require("slop.core.log").notify("cannot show the menu: " .. msg, vim.log.levels.ERROR, { scope = "marks" })
+    return
+  end
+  s.done = false
   pcall(api.nvim_win_set_cursor, handle.win, { cursor, 0 })
   render(s)
   local group = require("slop.core.util").augroup("marks")
@@ -238,8 +297,9 @@ function M.open_entry(cmd)
     return
   end
   local lnum = api.nvim_win_get_cursor(0)[1]
-  local paths, idx = M.parse(s.list, api.nvim_buf_get_lines(s.buf, 0, -1, false))
-  local path = idx[lnum] and paths[idx[lnum]]
+  -- the path of the line itself: also on the second of two equal lines (only the first one counts as an entry)
+  local line = api.nvim_buf_get_lines(s.buf, lnum - 1, lnum, false)[1]
+  local path = line and line_path(s.list, line)
   M.close()
   if path then
     -- by path, not index: another instance may have changed the stored order while the menu was open

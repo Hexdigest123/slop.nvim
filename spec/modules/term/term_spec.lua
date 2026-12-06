@@ -288,8 +288,103 @@ describe("term module", function()
     local t = assert(slop.term.toggle())
     local buf = t.buf
     vim.cmd("Slop term kill")
-    assert.is_false(api.nvim_buf_is_valid(buf))
     assert.is_nil(slop.term.term())
+    assert.is_false(t:is_visible())
+    assert.equal(1, #api.nvim_tabpage_list_wins(0))
+    -- (the buffer of the shell that was still running goes when the shell has exited)
+    assert.truthy(wait(function()
+      return not api.nvim_buf_is_valid(buf)
+    end))
+  end)
+
+  it("keys queued behind the Visual send key run after Visual mode was left (macro, mapping)", function()
+    vim.cmd.stopinsert()
+    local actions = require("slop.modules.term.actions")
+    local sent = {}
+    local orig = actions.send
+    actions.send = function(data)
+      sent[#sent + 1] = data
+      return true
+    end
+    api.nvim_buf_set_lines(0, 0, -1, false, { "echo 1", "echo 2", "echo 3", "echo 4" })
+    api.nvim_win_set_cursor(0, { 1, 0 })
+    -- typed ahead in one go, like a macro replays them: send line 1, go down, delete that line
+    local ok, err = pcall(h.feed, "V \\jdd")
+    actions.send = orig
+    assert(ok, err)
+    assert.are.same({ { "echo 1" } }, sent)
+    assert.are.same({ "echo 1", "echo 3", "echo 4" }, api.nvim_buf_get_lines(0, 0, -1, false))
+    assert.equal("n", api.nvim_get_mode().mode)
+  end)
+
+  it("the last blockwise selection is read as it was selected ('virtualedit' = block)", function()
+    vim.cmd.stopinsert()
+    local actions = require("slop.modules.term.actions")
+    vim.o.virtualedit = "block"
+    api.nvim_buf_set_lines(0, 0, -1, false, { "rm -rf build; echo done", "" })
+    -- the block over "echo done", dragged down onto the empty line (its corner is past the end of that line)
+    api.nvim_win_set_cursor(0, { 1, 14 })
+    local in_visual
+    vim.keymap.set("x", "<F3>", function()
+      in_visual = actions.selection()
+    end, { buf = 0 })
+    local ok, err = pcall(function()
+      h.feed("<C-v>8lj<F3><Esc>")
+      local block = { "echo done", (" "):rep(9) } -- what `y` yanks
+      assert.are.same(block, in_visual)
+      assert.are.same(block, actions.selection(), "after Visual mode (send_selection() from Normal mode)")
+      assert.equal("n", api.nvim_get_mode().mode)
+    end)
+    vim.o.virtualedit = ""
+    assert(ok, err)
+  end)
+
+  it("a cwd function's result is a directory, not a pattern (`[id]`, `$slug`, backticks)", function()
+    local actions = require("slop.modules.term.actions")
+    vim.env.SLOP_TERM_TEST = root
+    local dirs = {
+      root .. "/app/[id]", -- (would match the sibling `d` as a glob)
+      root .. "/app/posts.$SLOP_TERM_TEST",
+      root .. "/app/x`touch slop-pwned`",
+    }
+    vim.fn.mkdir(root .. "/app/d", "p")
+    for _, dir in ipairs(dirs) do
+      vim.fn.mkdir(dir, "p")
+      assert.equal(
+        dir,
+        actions.resolve_cwd(function()
+          return dir
+        end)
+      )
+    end
+    assert.is_nil(vim.uv.fs_stat(vim.fn.getcwd() .. "/slop-pwned"), "nothing between backticks was run")
+    -- still: keywords and `~` / `$VAR` of a function, and a path of the config
+    assert.equal(
+      root,
+      actions.resolve_cwd(function()
+        return "$SLOP_TERM_TEST"
+      end)
+    )
+    assert.equal(
+      root,
+      actions.resolve_cwd(function()
+        return "root"
+      end)
+    )
+    assert.equal(root .. "/app", actions.resolve_cwd("$SLOP_TERM_TEST/app"))
+    assert.equal(vim.fs.normalize(vim.uv.os_homedir()), actions.resolve_cwd("~"))
+    vim.env.SLOP_TERM_TEST = nil
+    -- and the terminal starts there
+    slop.setup({
+      term = {
+        shell = "sh",
+        cwd = function()
+          return dirs[1]
+        end,
+      },
+    })
+    local t = assert(slop.term.toggle())
+    assert.equal(dirs[1], t.cwd)
   end)
 
   it("float is resized on VimResized", function()

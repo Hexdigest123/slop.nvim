@@ -205,10 +205,68 @@ describe("core.term", function()
     local buf = a.buf
     a:show()
     a:kill()
-    assert.is_false(api.nvim_buf_is_valid(buf))
+    -- gone for slop at once; the buffer of the job that was still running is wiped when the job has exited
+    assert.is_nil(a.buf)
+    assert.is_false(a:is_visible())
+    assert.equal(1, #api.nvim_tabpage_list_wins(0))
     assert.is_nil(term.get(1))
+    assert.is_nil(term.from_buf(buf))
     local c = assert(term.spawn({ cmd = { "sh" } }))
     assert.equal(1, c.id)
+    assert.truthy(wait(function()
+      return not api.nvim_buf_is_valid(buf)
+    end))
+    assert.is_true(c:is_running())
+    assert.is_true(api.nvim_buf_is_valid(c.buf))
+  end)
+
+  it("kill() right after send() does not hang Neovim (a running job's buffer is deleted after its exit)", function()
+    -- Neovim 0.12 hangs for good, at 100% CPU, when a terminal buffer is deleted while a write to its job is
+    -- pending (chan_send + jobstop + nvim_buf_delete in one tick) and events are processed before the main loop
+    -- is reached again (vim.wait(), jobwait(), :sleep). In a child nvim: a hang must not take the spec process
+    -- with it.
+    local marker = h.tmpdir("kill") .. "/alive"
+    local chan = vim.fn.jobstart(
+      { vim.v.progpath, "--embed", "--headless", "--clean", "-u", "NONE", "--cmd", "set rtp^=" .. h.root },
+      { rpc = true }
+    )
+    local pid = vim.fn.jobpid(chan)
+    local ok, err = pcall(function()
+      vim.rpcrequest(chan, "nvim_exec_lua", [[T = require("slop.core.term").spawn({ cmd = { "sh" } })]], {})
+      vim.wait(300) -- the shell is up and reads its input
+      -- (a notification: a request would never return from a child that hangs)
+      vim.rpcnotify(
+        chan,
+        "nvim_exec_lua",
+        [[
+        local marker = ...
+        local buf = T.buf
+        T:show({ layout = "split" })
+        T:send("true")
+        T:kill()
+        T:show({ enter = false }) -- restarted at once, sent to and killed again
+        local second = T.buf
+        T:send({ "echo a", "echo b" })
+        T:kill()
+        vim.wait(200)
+        vim.defer_fn(function()
+          local valid = vim.api.nvim_buf_is_valid
+          vim.fn.writefile({ tostring(valid(buf) or valid(second)), tostring(#vim.api.nvim_list_wins()) }, marker)
+        end, 500)
+      ]],
+        { marker }
+      )
+      assert.truthy(
+        vim.wait(8000, function()
+          return vim.uv.fs_stat(marker) ~= nil
+        end, 20),
+        "the child nvim hangs"
+      )
+      assert.are.same({ "false", "1" }, vim.fn.readfile(marker), "both buffers are deleted, the window is closed")
+    end)
+    vim.fn.jobstop(chan)
+    vim.uv.kill(pid, "sigkill") -- (a child that hangs ignores the SIGTERM of jobstop())
+    assert(ok, err)
   end)
 
   it("list filters hidden and owner", function()
@@ -279,10 +337,14 @@ describe("core.term", function()
     assert.truthy(wait(function()
       return events_seen == 3
     end))
-    -- let the sent text reach the shell first: Neovim 0.12 hangs for good when a terminal job with an unflushed
-    -- write is stopped and its buffer deleted in the same tick (chan_send + jobstop + nvim_buf_delete)
+    -- (kill() right after a send is safe now, see "kill() right after send() does not hang Neovim"; the pause
+    -- keeps a regression of that from hanging this process)
     vim.wait(100)
+    local last = t.buf
     t:kill()
+    assert.truthy(wait(function()
+      return not api.nvim_buf_is_valid(last)
+    end))
   end)
 
   it("a terminal restarted by its on_exit (kill() + show()) keeps running; close_on_exit does not undo it", function()
@@ -408,6 +470,99 @@ describe("core.term", function()
     )
   end)
 
+  it("a kept terminal (close_on_exit = false) leaves Terminal mode when its job exits; keys do not wipe it", function()
+    -- in Terminal mode Neovim wipes the buffer of an exited job on the next key press: the user who typed `exit`
+    -- (or whose program crashed) would lose the output that close_on_exit = false keeps
+    local chan = vim.fn.jobstart(
+      { vim.v.progpath, "--embed", "--headless", "--clean", "-u", "NONE", "--cmd", "set rtp^=" .. h.root },
+      { rpc = true }
+    )
+    local function child(code)
+      return vim.rpcrequest(chan, "nvim_exec_lua", code, {})
+    end
+    local ok, err = pcall(function()
+      local function mode()
+        return vim.rpcrequest(chan, "nvim_get_mode").mode
+      end
+      child([[T = require("slop.core.term").spawn({ cmd = { "sh" }, cwd = vim.fn.getcwd(), close_on_exit = false })
+        T:show()]])
+      assert.truthy(wait(function()
+        return mode() == "t"
+      end))
+      vim.rpcrequest(chan, "nvim_input", "exit 3<CR>")
+      assert.truthy(wait(function()
+        return child("return T.exit_code") == 3
+      end))
+      assert.truthy(
+        wait(function()
+          return mode() == "nt"
+        end),
+        "Normal mode in the terminal buffer, not " .. mode()
+      )
+      -- keys typed on: <CR>, and `i` (Terminal mode is not entered again) followed by <CR>
+      vim.rpcrequest(chan, "nvim_input", "<CR>i<CR>")
+      vim.wait(300)
+      assert.are.same(
+        { valid = true, visible = true, mode = "nt" },
+        child([[return {
+          valid = T.buf ~= nil and vim.api.nvim_buf_is_valid(T.buf),
+          visible = T:is_visible(),
+          mode = vim.api.nvim_get_mode().mode,
+        }]])
+      )
+    end)
+    vim.fn.jobstop(chan)
+    assert(ok, err)
+  end)
+
+  it("a split terminal that is the last window gives it back as a normal window", function()
+    -- 'winfixbuf' (and 'winfixheight' / 'winfixwidth') left on the only window: no other buffer could be edited
+    local t = assert(term.spawn({ cmd = { "sh" } }))
+    t:show({ layout = "split" })
+    vim.cmd("only")
+    local win = api.nvim_get_current_win()
+    assert.is_true(vim.wo[win].winfixbuf)
+    assert.is_true(vim.wo[win].winfixheight)
+    t:hide()
+    assert.equal(win, api.nvim_get_current_win())
+    assert.is_false(vim.wo[win].winfixbuf)
+    assert.is_false(vim.wo[win].winfixheight)
+    -- the buffer goes away under the window: Neovim's own TermClose handler deletes a 'shell' terminal that exits
+    -- with 0 before on_exit() runs; `:bd!` / `:bw!`
+    t:show({ layout = "vsplit" })
+    vim.cmd("only")
+    win = api.nvim_get_current_win()
+    assert.is_true(vim.wo[win].winfixbuf)
+    assert.is_true(vim.wo[win].winfixwidth)
+    api.nvim_buf_delete(t.buf, { force = true })
+    assert.is_true(api.nvim_win_is_valid(win))
+    assert.is_false(vim.wo[win].winfixbuf)
+    assert.is_false(vim.wo[win].winfixwidth)
+    assert.is_nil(term.get(t.id))
+    vim.cmd.edit(h.tmpdir("wfb") .. "/other.txt") -- (E1513 with 'winfixbuf')
+    assert.equal(win, api.nvim_get_current_win())
+  end)
+
+  it("show() reports a window that cannot be opened (E36) instead of raising", function()
+    local notes = {}
+    vim.notify = function(msg)
+      notes[#notes + 1] = msg
+    end
+    local t = assert(term.spawn({ cmd = { "sh" } }))
+    local open_win = api.nvim_open_win
+    api.nvim_open_win = function()
+      error("Vim:E36: Not enough room")
+    end
+    local ok, res = pcall(t.show, t, { layout = "split" })
+    api.nvim_open_win = open_win
+    assert.is_true(ok, tostring(res))
+    assert.is_nil(res)
+    assert.equal("slop: term: cannot show sh: E36: Not enough room", notes[#notes])
+    assert.is_false(t:is_visible())
+    assert.truthy(t:show({ layout = "split" })) -- works when there is room
+    assert.is_true(t:is_visible())
+  end)
+
   it(
     "close_on_exit = false keeps a 'shell' terminal that exits 0 (Neovim's TermClose default would delete it)",
     function()
@@ -469,6 +624,36 @@ describe("core.term", function()
     end
     assert.equal("echo one\necho two\n", received(false))
     assert.equal("\27[200~echo one\necho two\27[201~\n", received(true))
+  end)
+
+  it("multi-line send: the text arrives as it is ('termpastefilter' would drop every TAB)", function()
+    assert.matches("HT", vim.o.termpastefilter) -- Neovim's default
+    local dir = h.tmpdir("tabs")
+    local seen = 0
+    api.nvim_create_autocmd("OptionSet", {
+      pattern = "termpastefilter",
+      callback = function()
+        seen = seen + 1
+      end,
+    })
+    local function received(enable, lines)
+      local file = dir .. (enable and "/on" or "/off")
+      local script = "stty -echo; " .. (enable and "printf '\\033[?2004h'; " or "") .. "cat > " .. file
+      local t = assert(term.spawn({ cmd = { "sh", "-c", script }, close_on_exit = false }))
+      vim.wait(300)
+      assert.is_true(t:send(lines))
+      vim.wait(100)
+      vim.fn.chansend(t.job, "\4")
+      assert.truthy(wait(function()
+        return t.exit_code ~= nil
+      end))
+      return table.concat(vim.fn.readfile(file, "b"), "\n")
+    end
+    local code = { "def f():", "\treturn 'a\tb'" }
+    assert.equal("def f():\n\treturn 'a\tb'\n", received(false, code))
+    assert.equal("\27[200~def f():\n\treturn 'a\tb'\27[201~\n", received(true, code))
+    assert.matches("HT", vim.o.termpastefilter, "the user's option is as it was")
+    assert.equal(0, seen, "and no OptionSet was fired for it")
   end)
 
   it("a terminal shown in another terminal's float slot gets its own window options and size", function()

@@ -82,6 +82,158 @@ describe("project", function()
     assert.equal("hi", h.read(root .. "/a/b/c.txt"))
   end)
 
+  it("root() and the fallback keep `$NAME` in a directory name (no environment variable)", function()
+    vim.env.SLOP_PROJECT_TEST = "expanded"
+    local odd = root .. "/pkg.$SLOP_PROJECT_TEST"
+    vim.fn.mkdir(odd .. "/.git", "p")
+    h.write(odd .. "/a.lua", "x")
+    vim.cmd.edit(vim.fn.fnameescape(odd .. "/a.lua"))
+    local got = project.root()
+    vim.env.SLOP_PROJECT_TEST = nil
+    assert.equal(odd, got)
+  end)
+
+  it("root() does not fail when the working directory was removed", function()
+    -- getcwd() is "" then, and vim.fs.root() asserts on a path that is relative to it
+    local gone, plain = h.tmpdir("gone"), h.tmpdir("plain")
+    h.write(root .. "/src/deep/file.lua", "x")
+    h.write(plain .. "/x.txt", "x")
+    vim.cmd.cd(gone)
+    vim.fn.delete(gone, "d")
+    local ok, err = pcall(function()
+      assert.equal("", vim.fn.getcwd())
+      vim.cmd.enew()
+      assert.equal(vim.fs.normalize(vim.uv.os_homedir()), project.root(), "no file, no cwd: the home directory")
+      vim.cmd.edit(root .. "/src/deep/file.lua")
+      assert.equal(root, project.root(), "the root of the buffer's file")
+      vim.cmd.edit(plain .. "/x.txt")
+      assert.equal(plain, project.root(), "no root marker: the directory of the file")
+    end)
+    vim.cmd.cd(root)
+    assert(ok, err)
+  end)
+
+  it("state() keeps state/ ignored when the folder is there already, and after a later `!state/`", function()
+    -- shipped with a repository, without a .gitignore: what slop writes there must not end up in a commit
+    vim.fn.mkdir(root .. "/.nvim/state/rest", "p")
+    project.state("rest", nil, { root = root })
+    assert.equal("state/\n", h.read(root .. "/.nvim/.gitignore"))
+    h.write(root .. "/.nvim/.gitignore", "state/\n!state/\n")
+    project.state("rest", nil, { root = root })
+    assert.equal("state/\n!state/\nstate/\n", h.read(root .. "/.nvim/.gitignore"))
+    -- other patterns that cover it are left alone
+    for _, text in ipairs({ "*\n", "/state\n", "# mine\nstate/*\n" }) do
+      h.write(root .. "/.nvim/.gitignore", text)
+      project.state("rest", nil, { root = root })
+      assert.equal(text, h.read(root .. "/.nvim/.gitignore"))
+    end
+  end)
+
+  it("state() replaces a symlinked .nvim/.gitignore without copying what is behind the link", function()
+    -- git does not follow it, and a cloned repository may ship it as a link to a private file of the user:
+    -- appended to, its text would end up in a file that gets committed
+    local secret = h.tmpdir("home") .. "/id_key"
+    h.write(secret, "PRIVATE KEY\n")
+    vim.fn.mkdir(root .. "/.nvim", "p")
+    assert.truthy(vim.uv.fs_symlink(secret, root .. "/.nvim/.gitignore"))
+    project.state("rest", nil, { root = root })
+    assert.equal("file", vim.uv.fs_lstat(root .. "/.nvim/.gitignore").type)
+    assert.equal("state/\n", h.read(root .. "/.nvim/.gitignore"))
+    assert.equal("PRIVATE KEY\n", h.read(secret))
+  end)
+
+  it("state() does not follow a symlinked state/ or state/<module> (a cloned repository may ship them)", function()
+    local elsewhere = h.tmpdir("elsewhere")
+    vim.fn.mkdir(root .. "/.nvim/state", "p")
+    assert.truthy(vim.uv.fs_symlink(elsewhere, root .. "/.nvim/state/marks"))
+    assert.has_error(function()
+      project.state("marks", "marks.json", { root = root })
+    end, "state/marks is a symbolic link")
+    -- the other modules of that project are not affected
+    assert.equal(root .. "/.nvim/state/rest", project.state("rest", nil, { root = root }))
+    local other = h.tmpdir("other")
+    vim.fn.mkdir(other .. "/.nvim", "p")
+    assert.truthy(vim.uv.fs_symlink(elsewhere, other .. "/.nvim/state"))
+    assert.has_error(function()
+      project.state("rest", nil, { root = other })
+    end, "state is a symbolic link")
+    assert.are.same({}, vim.fn.readdir(elsewhere), "nothing was created behind the links")
+    -- an error without a Lua source position (callers show it)
+    local ok, err = pcall(project.state, "rest", nil, { root = other })
+    assert.is_false(ok)
+    assert.matches("^" .. vim.pesc(other) .. "/%.nvim/state is a symbolic link", err)
+  end)
+
+  it("write_file keeps the old file when not every byte could be written, or fsync / close failed", function()
+    local uv = vim.uv
+    local fs_write, fs_fsync, fs_close = uv.fs_write, uv.fs_fsync, uv.fs_close
+    local p = root .. "/.nvim/state/marks/marks.json"
+    local old, new = ("old "):rep(200), ("new "):rep(300)
+    assert.is_true(project.write_file(p, old))
+    local ok, err = pcall(function()
+      local function leftovers()
+        return vim.fn.glob(p .. ".tmp.*", false, true)
+      end
+      -- a disk that takes 10 more bytes and is full then (a short write is no error of write(2))
+      local calls = 0
+      uv.fs_write = function(fd, data, offset)
+        calls = calls + 1
+        if calls == 1 then
+          return fs_write(fd, data:sub(1, 10), offset)
+        end
+        return nil, "ENOSPC: no space left on device", "ENOSPC"
+      end
+      local wrote, werr = project.write_file(p, new)
+      assert.is_false(wrote)
+      assert.matches("ENOSPC", werr)
+      assert.equal(old, h.read(p), "the good file is kept")
+      assert.are.same({}, leftovers())
+      -- a write that the kernel takes in two parts is completed
+      calls = 0
+      uv.fs_write = function(fd, data, offset)
+        calls = calls + 1
+        return fs_write(fd, calls == 1 and data:sub(1, 10) or data, offset)
+      end
+      assert.is_true(project.write_file(p, new))
+      assert.equal(new, h.read(p))
+      assert.equal(2, calls)
+      uv.fs_write = fs_write
+      -- nothing is written at all: an error, not an endless loop
+      uv.fs_write = function()
+        return 0
+      end
+      wrote, werr = project.write_file(p, old)
+      assert.is_false(wrote)
+      assert.matches("short write", werr)
+      uv.fs_write = fs_write
+      -- the data did not reach the disk
+      uv.fs_fsync = function()
+        return nil, "EIO: i/o error", "EIO"
+      end
+      wrote, werr = project.write_json(p, { a = 1 })
+      assert.is_false(wrote)
+      assert.matches("EIO", werr)
+      -- (a filesystem without fsync is fine)
+      uv.fs_fsync = function()
+        return nil, "EINVAL: invalid argument", "EINVAL"
+      end
+      assert.is_true(project.write_file(p, new .. "!"))
+      uv.fs_fsync = fs_fsync
+      uv.fs_close = function(fd)
+        fs_close(fd)
+        return nil, "EDQUOT: disk quota exceeded", "EDQUOT"
+      end
+      wrote, werr = project.write_file(p, old)
+      assert.is_false(wrote)
+      assert.matches("EDQUOT", werr)
+      uv.fs_close = fs_close
+      assert.equal(new .. "!", h.read(p))
+      assert.are.same({}, leftovers())
+    end)
+    uv.fs_write, uv.fs_fsync, uv.fs_close = fs_write, fs_fsync, fs_close
+    assert(ok, err)
+  end)
+
   it("write_file keeps the file's permissions and never writes through a symlink", function()
     -- a cloned repository may ship `.nvim/state/...` as links to the user's files (~/.bashrc): replace the link
     local target = root .. "/home/.bashrc"

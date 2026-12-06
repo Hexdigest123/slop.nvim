@@ -70,7 +70,9 @@ Toggle rules:
         (blanks, quotes, backslashes, `$VAR`) is sent as typed.
 
 :Slop term kill                                                *:Slop-term-kill*
-        Stop the shell and wipe its buffer. The next toggle starts a new one.
+        Stop the shell, close its windows and wipe its buffer (the buffer
+        goes as soon as the shell has exited). The next toggle starts a new
+        one.
 
 ==============================================================================
 4. CONFIGURATION                                             *slop-term-config*
@@ -115,11 +117,24 @@ gets its size when it first opens and keeps it ('winfixheight' /
 default 'shell' (e.g. `set shell=zsh\ -l`); a program path may contain spaces
 (quote it when arguments follow: `'"/opt/my tools/zsh" -l'`).
 
+`cwd`: `"root"` (the project root), `"cwd"`, a path (expanded like
+|expand()|: `~`, `$VAR`) or a function returning one of these. What a
+function returns is a directory name and is used as it is: `[id]`, `$slug`
+or a backtick in the name of a directory (say, the one of the current file)
+are not expanded. Only when there is no such directory, `~` and `$VAR` in it
+are expanded.
+
 `close_on_exit`: `false` keeps the terminal even when the shell exits with 0
 (Neovim's default |TermClose| auto-close of 'shell' terminals does not apply
 to it). A terminal that is kept after its shell exited stays readable while
-it is shown. Hiding it and toggling again, or sending text to it, starts a
-new shell in its place.
+it is shown: it is left in Normal mode when the shell exits, and Terminal
+mode cannot be entered in it again (there, Neovim wipes the buffer of an
+exited job on the next key press). Hiding it and toggling again, or sending
+text to it, starts a new shell in its place.
+
+A split or vsplit that has become the last window of its tab page is not
+closed when the terminal is hidden or its shell exits: the window stays and
+shows another buffer, as a normal window.
 
 ==============================================================================
 5. LUA API                                                      *slop-term-api*
@@ -135,10 +150,14 @@ term.send({data}, {opts})                                      *slop-term.send()
         always paste, `false`: type the lines), `dedent` (default true: strip
         common indent). A paste goes through Neovim's terminal paste, so the
         program gets bracketed-paste markers only when it enabled bracketed
-        paste (shells do; `cat` or a plain REPL get just the text).
+        paste (shells do; `cat` or a plain REPL get just the text). The
+        text arrives as it is, tabs included: 'termpastefilter' (which
+        removes every TAB by default) is not applied to it.
 term.send_selection()                                *slop-term.send_selection()*
         Send the visual selection (charwise, linewise or blockwise; a block
-        made with `$` sends every line to its end, like |y|).
+        made with `$` sends every line to its end, like |y|), or the last
+        one when called outside Visual mode. Visual mode is left before the
+        keys that follow in a mapping or a macro run.
 term.exec({cmd})                                               *slop-term.exec()*
         Like |:Slop-term-exec|.
 term.kill()                                                    *slop-term.kill()*
@@ -178,6 +197,12 @@ arguments (e.g. `set shell=zsh\ -l`). There is one window "slot" per layout
 per tabpage. Other functions: `show`, `hide`, `toggle`, `focus`, `send`,
 `kill`, `get(id|name)`, `list({hidden?, owner?})`, `last()`, `from_buf(buf)`,
 `encode(data, opts)`.
+
+`show()` returns nil (and reports why) when the window cannot be opened, e.g.
+|E36| for a split on a full screen. `kill()` stops the job and closes its
+windows at once; the buffer of a job that was still running is wiped when
+the job has exited, a moment later (deleting it earlier can hang Neovim 0.12
+while text that was just sent is still on its way).
 
 `require("slop.core.ui.float")` opens every slop float: `open(opts)` returns a
 handle with `:close()`, `:update(opts)`, `:focus()`, `:is_valid()`; options
