@@ -60,7 +60,8 @@ Plug: `<Plug>(slop-context-jump)`.
         Jump to the start of the enclosing scope, `depth` levels up
         (default 1, or the count). Adds a jumplist entry, so |``| returns.
         A scope whose header is on the cursor line is skipped, so repeated
-        jumps climb outwards.
+        jumps climb outwards. A closed fold over the target is opened when
+        'foldopen' contains `block` (the default), as for |[{|.
 
 ==============================================================================
 4. CONFIGURATION                                         *slop-context-config*
@@ -119,7 +120,8 @@ If one scope is still too tall, its header is cut.
 The context is a borderless float pinned at row 0 of the window, over the
 text area only. With `line_numbers`, a second float covers the gutter (the
 fold, sign and number columns) with the context lines' numbers: absolute
-with 'number', relative to the cursor with 'relativenumber', or the window's
+with 'number', relative to the cursor with 'relativenumber' (the count `k`
+needs: a closed fold in between counts as one line), or the window's
 'statuscolumn' evaluated for that line.
 
 The float shows the source lines with the buffer's 'tabstop', 'list' and
@@ -131,20 +133,36 @@ Highlights are copied, never recomputed: the treesitter captures of the
 buffer's active highlighter (|vim.treesitter.start()|; nvim-treesitter's
 `highlight` module does this) and every highlight extmark stored in the
 source rows (LSP semantic tokens, diagnostics, other plugins), keeping their
-priority order. Highlights a decoration provider only draws during a redraw
-are not copied (see |slop-context-limitations|).
+priority order. The captures of a header are copied when it first shows,
+when its text changes and, 150 ms after the last change, when text elsewhere
+changed. Highlights a decoration provider only draws during a redraw are not
+copied (see |slop-context-limitations|).
 
 The float buffer carries the source file's path (`vim.b.slop_secret_path`),
 so |slop-cloak| masks secrets in it like in the file.
 
 Updates follow CursorMoved(I), WinScrolled, WinResized, BufEnter, WinEnter,
-TextChanged(I), FileType and gutter-related OptionSet. They run at once, then
-at most every 30 ms while you scroll; the last position is always drawn. A
-context that did not change is not redrawn; new semantic tokens and
-diagnostics of the current buffer (|LspTokenUpdate|, |DiagnosticChanged|)
-redraw it 100 ms later. The context closes on WinLeave and is never shown in
-floating windows, special buffers ('buftype' not empty), buffers without a
-parser, or windows lower than `min_window_height`.
+TextChanged(I), FileType, gutter-related OptionSet and, while a `/` or `?`
+pattern is typed with 'incsearch', the command line (the context then is the
+one of the previewed match). They run at once, then at most every 30 ms
+while you scroll; the last position is always drawn. A typed character gets
+one update, 30 ms after it. A float whose rows did not change is not redrawn
+(a cursor move with 'relativenumber' redraws the numbers only); new semantic
+tokens and diagnostics of the current buffer (|LspTokenUpdate|,
+|DiagnosticChanged|) redraw it 100 ms later.
+
+These updates never wait for the parser. After a text change the buffer is
+parsed in the background, in the same run as Neovim's highlighter; until
+that is done the context stays as it is (it closes if it would cover the
+cursor line). `refresh()` parses at once.
+
+The context closes on WinLeave: only the current window shows one. It is
+never shown in floating windows, special buffers ('buftype' not empty),
+buffers without a parser, or windows lower than `min_window_height`. Floats
+that something else closed (`:only`, a "close all floats" mapping) are drawn
+again; the floats of a window that was closed without |WinClosed|
+(`:noautocmd`, 'eventignore', a close from inside another autocmd) are
+closed with the next update.
 
 ==============================================================================
 7. LUA API                                                  *slop-context-api*
@@ -152,7 +170,7 @@ parser, or windows lower than `min_window_height`.
   local ctx = require("slop").context
   ctx.toggle()  ctx.enable()  ctx.disable()  ctx.is_enabled()
   ctx.go_to_context(depth?)  -- like treesitter-context's go_to_context()
-  ctx.refresh(win?)          -- recompute and redraw now
+  ctx.refresh(win?)          -- recompute and redraw now (parses at once)
   ctx.contexts(win?)         -- what is shown: { {row, col, rows}, ... }
 <
 Rows and columns are 0-based. `contexts()` lists the shown scopes, outermost
@@ -196,5 +214,14 @@ Defaults differ: slop starts with `mode = "cursor"` and `max_lines = 3`.
   redrawn (ephemeral extmarks, e.g. the keywords of |slop-todo.txt| or some
   color-preview plugins) are not copied: that text shows with its treesitter
   and extmark colors only.
+- A buffer colored by regex 'syntax' only (a parser, but no treesitter
+  highlighter: C and Vim script in stock Neovim) shows its context without
+  colors.
+- Where a header line belongs to a node with tens of thousands of children
+  (the first line of a 50k-entry table or JSON array), copying its captures
+  takes 40 ms or more, as long as Neovim itself needs to draw that window.
+  Such captures are copied once and kept until the header changes, and at
+  most one such copy is made per second: a header that shows in between is
+  drawn uncolored first.
 
  vim:tw=78:ts=8:ft=help:norl:

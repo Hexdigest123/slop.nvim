@@ -228,14 +228,20 @@ local function trim_blank(lines)
   return lines
 end
 
+--- The answer as lines, without <think> blocks and carriage returns.
+---@param text string
+---@return string[]
+local function answer_lines(text)
+  text = (text or ""):gsub("\r", ""):gsub("<think>.-</think>", "")
+  return vim.split(text, "\n", { plain = true })
+end
+
 --- Strip <think> blocks and take the first code fence (else the whole text).
 ---@param text string
 ---@return string[]
 function M.unfence(text)
-  text = (text or ""):gsub("\r", ""):gsub("<think>.-</think>", "")
-  local lines = vim.split(text, "\n", { plain = true })
+  local lines = answer_lines(text)
   for i, l in ipairs(lines) do
-    -- fences only at the start of a line (doc comments may contain indented/prefixed ``` examples)
     if l:match("^%s*```") then
       local close = #lines + 1
       for j = i + 1, #lines do
@@ -250,89 +256,162 @@ function M.unfence(text)
   return trim_blank(lines)
 end
 
+-- how many fences of an answer are tried as its opening / closing one
+local MAX_FENCES = 4
+
+--- What the doc in an answer may be, most likely first. The model usually wraps it in a code fence, but a doc can
+--- hold fenced examples of its own (a Python docstring, a block comment without ` * ` leaders): the wrapper then
+--- ends at a later bare fence than the first one, and without a wrapper the first fence is the doc's own. So: the
+--- text between a fence and each bare fence after it, the text from a fence to the end (unterminated), and the
+--- whole text. M.parse() takes the first that is a doc.
+---@param text string
+---@return string[][]
+function M.candidates(text)
+  local lines = answer_lines(text)
+  local out = {}
+  local function add(s, e)
+    local c = trim_blank(vim.list_slice(lines, s, e))
+    if #c > 0 then
+      out[#out + 1] = c
+    end
+  end
+  local opened = 0
+  for i, l in ipairs(lines) do
+    if opened < MAX_FENCES and l:match("^%s*```") then
+      opened = opened + 1
+      local closed = 0
+      for j = i + 1, #lines do
+        if closed < MAX_FENCES and lines[j]:match("^%s*```%s*$") then
+          closed = closed + 1
+          add(i + 1, j - 1)
+        end
+      end
+      add(i + 1, #lines)
+    end
+  end
+  add(1, #lines)
+  return out
+end
+
 local function starts(s, prefix)
   return prefix ~= "" and s:sub(1, #prefix) == prefix
 end
 
---- Number of leading lines that form comments (line comments / block comments), 0 when none.
+--- The leading comment of `lines` (line comments / block comments) and how many of `lines` it takes (0: none).
+--- Empty lines between two comments are a paragraph break the model did not prefix: between line comments they
+--- become one bare leader line (`---`, `//`), so that the doc stays a single block above the item.
 ---@param lines string[]
 ---@param syntax slop.doc.Syntax
----@return integer n
+---@return string[] doc, integer n
 local function comment_prefix(lines, syntax)
-  local i, n = 1, 0
+  local open, close = syntax.block and syntax.block[1], syntax.block and syntax.block[2]
+  --- The leader a line comment starts with, as written: `---` for the leader `--`, `///` for `//`.
+  ---@param t string  trimmed line
+  ---@return string?
+  local function leader_of(t)
+    for _, leader in ipairs(syntax.line) do
+      if starts(t, leader) then
+        local e, last = #leader, leader:sub(-1)
+        while t:sub(e + 1, e + 1) == last do
+          e = e + 1
+        end
+        return t:sub(1, e)
+      end
+    end
+    return nil
+  end
+  local doc, i, n = {}, 1, 0
+  local bare ---@type string?  indentation + leader of the line comment before (nil after a block comment)
   while i <= #lines do
     local t = vim.trim(lines[i])
     if t == "" then
-      break
-    end
-    local open, close = syntax.block and syntax.block[1], syntax.block and syntax.block[2]
-    if open and starts(t, open) then
+      local j = i
+      while j <= #lines and vim.trim(lines[j]) == "" do
+        j = j + 1
+      end
+      local nt = vim.trim(lines[j] or "")
+      local line_next = leader_of(nt) ~= nil and not (open and starts(nt, open))
+      if n == 0 or not (line_next or (open and starts(nt, open))) then
+        break
+      end
+      if bare and line_next then
+        doc[#doc + 1] = bare
+      end
+      i = j
+    elseif open and starts(t, open) then
       local rest = t:sub(#open + 1)
       local j = i
       while true do
         local cpos = rest:find(close, 1, true)
         if cpos then
           if vim.trim(rest:sub(cpos + #close)) ~= "" then
-            return n
+            return doc, n
           end
           break
         end
         j = j + 1
         if j > #lines then
-          return n -- unterminated block
+          return doc, n -- unterminated block
         end
         rest = lines[j]
       end
+      vim.list_extend(doc, lines, i, j)
+      bare = nil
       i = j + 1
       n = i - 1
     else
-      local is_line = false
-      for _, leader in ipairs(syntax.line) do
-        if starts(t, leader) then
-          is_line = true
-          break
-        end
-      end
-      if not is_line then
+      local leader = leader_of(t)
+      if not leader then
         break
       end
+      doc[#doc + 1] = lines[i]
+      bare = lines[i]:match("^%s*") .. leader
       i = i + 1
       n = i - 1
     end
   end
-  return n
+  return doc, n
 end
 
 local DELIMS = { '"""', "'''" }
+
+--- The quotes a line opens a Python docstring with (after an r/u/b/f prefix) and what follows them on the line.
+---@param l string?
+---@return string? delim, string? rest
+local function docstring_open(l)
+  local t = vim.trim(l or "")
+  local body = t:sub(#(t:match("^[rRuUbBfF]*") or "") + 1)
+  for _, d in ipairs(DELIMS) do
+    if starts(body, d) then
+      return d, body:sub(#d + 1)
+    end
+  end
+  return nil
+end
 
 --- Number of leading lines forming one Python docstring, 0 when none.
 ---@param lines string[]
 ---@return integer
 local function docstring_prefix(lines)
-  local t = vim.trim(lines[1] or "")
-  local prefix = t:match("^[rRuUbBfF]*") or ""
-  local body = t:sub(#prefix + 1)
-  for _, d in ipairs(DELIMS) do
-    if starts(body, d) then
-      local rest = body:sub(#d + 1)
-      local i = 1
-      while true do
-        local cpos = rest:find(d, 1, true)
-        if cpos then
-          if vim.trim(rest:sub(cpos + #d)) ~= "" then
-            return 0
-          end
-          return i
-        end
-        i = i + 1
-        if i > #lines then
-          return 0
-        end
-        rest = lines[i]
-      end
-    end
+  local d, rest = docstring_open(lines[1])
+  if not d then
+    return 0
   end
-  return 0
+  local i = 1
+  while true do
+    local cpos = rest:find(d, 1, true)
+    if cpos then
+      if vim.trim(rest:sub(cpos + #d)) ~= "" then
+        return 0
+      end
+      return i
+    end
+    i = i + 1
+    if i > #lines then
+      return 0
+    end
+    rest = lines[i]
+  end
 end
 
 ---@param l string
@@ -409,10 +488,15 @@ end
 ---@param syntax? slop.doc.Syntax
 ---@return string[]? lines, string? err
 function M.parse(text, target, code, syntax)
-  local lines = M.unfence(text)
-  if #lines == 0 then
+  if #M.unfence(text) == 0 then
     return nil,
       "the AI answer is empty (a reasoning model may have spent max_tokens thinking: raise the provider's max_tokens)"
+  end
+  if not target.docstring and not syntax then
+    return nil,
+      ("no comment syntax known for filetype '%s' (set 'commentstring')"):format(
+        target.filetype or vim.bo[target.buf].filetype
+      )
   end
   local known = {}
   for _, l in ipairs(code) do
@@ -421,9 +505,14 @@ function M.parse(text, target, code, syntax)
       known[#known + 1] = n
     end
   end
-  if target.docstring then
-    -- an echoed `def ...:` header (and decorators) before the docstring
-    while #lines > 0 and echoed(lines[1], known) do
+
+  ---@param lines string[]
+  ---@return string[]? doc, string? err
+  local function docstring(lines)
+    -- An echoed `def ...:` header (and decorators) before the docstring. Never the docstring's opening line: the
+    -- model is told to keep what is still right, and a summary line it kept is a line of the item (of its old
+    -- docstring) as well. Every update that kept it was refused as "not a docstring".
+    while #lines > 0 and not docstring_open(lines[1]) and echoed(lines[1], known) do
       table.remove(lines, 1)
     end
     lines = trim_blank(lines)
@@ -437,34 +526,47 @@ function M.parse(text, target, code, syntax)
     end
     return M.reindent(vim.list_slice(lines, 1, n), target.indent, true)
   end
-  if not syntax then
-    return nil,
-      ("no comment syntax known for filetype '%s' (set 'commentstring')"):format(
-        target.filetype or vim.bo[target.buf].filetype
-      )
-  end
-  local n = comment_prefix(lines, syntax)
-  if n == 0 then
-    return nil, "the AI answer is not a comment"
-  end
-  local rest = trim_blank(vim.list_slice(lines, n + 1))
-  if #rest > 0 and not echoed(rest[1], known) then
-    return nil, "the AI answer contains code after the comment"
-  end
-  -- tool directives (`// eslint-disable-next-line`) stay above the item in the buffer: drop an echoed copy
-  local doc = vim.tbl_filter(function(l)
-    local t = vim.trim(l)
-    for _, pat in ipairs(syntax.directives or {}) do
-      if t:match(pat) then
-        return false
+
+  ---@param lines string[]
+  ---@return string[]? doc, string? err
+  local function comment(lines)
+    ---@cast syntax slop.doc.Syntax
+    -- tool directives (`// eslint-disable-next-line`) stay above the item in the buffer: drop an echoed copy
+    lines = trim_blank(vim.tbl_filter(function(l)
+      local t = vim.trim(l)
+      for _, pat in ipairs(syntax.directives or {}) do
+        if t:match(pat) then
+          return false
+        end
       end
+      return true
+    end, lines))
+    local doc, n = comment_prefix(lines, syntax)
+    if n == 0 then
+      return nil, "the AI answer is not a comment"
     end
-    return true
-  end, vim.list_slice(lines, 1, n))
-  if #doc == 0 then
-    return nil, "the AI answer is not a comment"
+    local rest = trim_blank(vim.list_slice(lines, n + 1))
+    if #rest > 0 and not echoed(rest[1], known) then
+      return nil, "the AI answer contains code after the comment"
+    end
+    return M.reindent(doc, target.indent)
   end
-  return M.reindent(doc, target.indent)
+
+  -- the first reading of the answer that is a doc; else what was wrong with the likeliest one
+  local first_err
+  for _, lines in ipairs(M.candidates(text)) do
+    local doc, err
+    if target.docstring then
+      doc, err = docstring(lines)
+    else
+      doc, err = comment(lines)
+    end
+    if doc then
+      return doc
+    end
+    first_err = first_err or err
+  end
+  return nil, first_err or "the AI answer is not a comment"
 end
 
 return M

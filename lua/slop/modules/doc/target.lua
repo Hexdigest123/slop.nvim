@@ -95,6 +95,67 @@ local function name_of(node, buf)
   return nil
 end
 
+--- Name of an item whose name is a field of its head child, for languages without a table (Vim script:
+--- function_definition > function_declaration > name).
+---@param node TSNode
+---@param buf integer
+---@return string?
+local function head_name(node, buf)
+  local seen = 0
+  for child in node:iter_children() do
+    if child:named() then
+      local name = name_of(child, buf)
+      if name then
+        return name
+      end
+      seen = seen + 1
+      if seen >= 2 then
+        break -- the head comes first (after a `!`): never a name out of the body
+      end
+    end
+  end
+  return nil
+end
+
+--- The comment node at (row, col), if that position is in a comment (lua: comment > comment_content).
+---@param tree vim.treesitter.LanguageTree
+---@param row integer
+---@param col integer
+---@return TSNode?
+local function comment_at(tree, row, col)
+  local ok, node = pcall(tree.named_node_for_range, tree, { row, col, row, col }, { ignore_injections = true })
+  if not ok or not node or not is_comment(node) then
+    return nil
+  end
+  while node:parent() and is_comment(node:parent()) do
+    node = node:parent()
+  end
+  return node
+end
+
+--- Column of the last character of code on `row`: trailing blanks, `;` / `,` and comments that start after code
+--- on this row are left out (`local M = {} -- the module` ends at the `}`). -1 when the row has no code.
+---@param buf integer
+---@param tree vim.treesitter.LanguageTree
+---@param row integer
+---@return integer
+local function code_end(buf, tree, row)
+  local l = line(buf, row)
+  local e = #(l:gsub("[%s;,]+$", ""))
+  while e > 0 do
+    local c = comment_at(tree, row, e - 1)
+    local srow, scol
+    if c then
+      srow, scol = c:range()
+    end
+    if not c or srow ~= row then
+      break -- code, or the end of a comment that started on an earlier row
+    end
+    e = #(l:sub(1, scol):gsub("[%s;,]+$", ""))
+  end
+  return e - 1
+end
+
 --- Probe position: first non-blank column; on a comment directly above an item, the item below it.
 ---@param buf integer
 ---@param tree vim.treesitter.LanguageTree
@@ -124,6 +185,14 @@ local function probe(buf, tree, row, col)
   while is_comment(node) and node:parent() and is_comment(node:parent()) do
     node = node:parent()
   end
+  if is_comment(node) then
+    -- a comment after code (`int a(void); // first`) belongs to its line, not to the item below it: the cursor
+    -- on it means the code in front of it
+    local srow, scol = node:range()
+    if scol ~= #indent_of(line(buf, srow)) then
+      return row, srow == row and math.max(code_end(buf, tree, row), 0) or col
+    end
+  end
   local cur = node
   local nxt = cur:next_named_sibling()
   while nxt and (is_comment(nxt) or attrs[nxt:type()]) and nxt:range() <= last_row(cur) + 1 do
@@ -137,20 +206,34 @@ local function probe(buf, tree, row, col)
   return row, col
 end
 
---- Climb same-row wrappers (export, declarations) and any-row wrappers (decorators, templates).
+--- The value of a declaration node: its last named child (`const f = <value>`, `key: <value>`, `M.f = <value>`).
+---@param node TSNode
+---@return TSNode?
+local function value_of(node)
+  local n = node:named_child_count()
+  return n > 0 and node:named_child(n - 1) or nil
+end
+
+--- Climb same-row wrappers (export, declarations) and any-row wrappers (decorators, templates). A declaration is
+--- also climbed from its value when that starts on a later row (`const f =⏎  (a) => ...`).
 ---@param node TSNode
 ---@param lang slop.doc.Lang
 ---@return TSNode
 local function anchor_of(node, lang)
   local anchor = node
-  local wrap, any = lang.wrap or {}, lang.wrap_any or {}
+  local wrap, any, value = lang.wrap or {}, lang.wrap_any or {}, lang.value or {}
   while true do
     local p = anchor:parent()
     if not p then
       break
     end
     local pt = p:type()
-    if (wrap[pt] and p:range() == anchor:range()) or any[pt] then
+    local same_row = p:range() == anchor:range()
+    if not same_row and wrap[pt] and value[pt] then
+      local v = value_of(p)
+      same_row = v ~= nil and v:id() == anchor:id()
+    end
+    if (wrap[pt] and same_row) or any[pt] then
       anchor = p
     else
       break
@@ -163,13 +246,14 @@ end
 ---@param node TSNode
 ---@param lang slop.doc.Lang?
 ---@param kind? slop.doc.Kind
+---@param lname? string  parser language (for the fallback classification)
 ---@return slop.doc.Kind?
-local function match(node, lang, kind)
+local function match(node, lang, kind, lname)
   local langs = require("slop.modules.doc.langs")
   local t = node:type()
   local k
   if not lang then
-    k = langs.fallback_kind(t)
+    k = langs.fallback_kind(t, lname)
     if kind and k ~= kind then
       return nil
     end
@@ -226,33 +310,6 @@ local function docstring(node, buf)
   return { brow, brow }, indent, {}
 end
 
---- Comment lines directly above row `s` (contiguous comment siblings of `node`, each on its own line).
----@param node TSNode  the first node of the item (an attribute or the anchor)
----@param buf integer
----@param syntax? slop.doc.Syntax
----@return integer start  == s when there is no doc comment
-local function doc_above(node, buf, syntax)
-  local s = node:range()
-  local skip = syntax and syntax.skip or {}
-  local license = require("slop.modules.doc.langs").license
-  local prev = node:prev_named_sibling()
-  while prev and is_comment(prev) do
-    local srow, scol, erow, ecol = prev:range()
-    local attached = erow == s - 1 or (erow == s and ecol == 0 and erow > srow)
-    local text = line(buf, srow)
-    local own_line = scol == #indent_of(text)
-    if not attached or not own_line then
-      break
-    end
-    if matches({ text }, skip) or matches(api.nvim_buf_get_lines(buf, srow, last_row(prev) + 1, false), license) then
-      return s
-    end
-    s = srow
-    prev = prev:prev_named_sibling()
-  end
-  return s
-end
-
 --- A tool directive on its own line (`// eslint-disable-next-line`, `//go:noinline`, `---@diagnostic ...`): it
 --- belongs to the item below it, so the doc goes above it and never replaces it.
 ---@param node TSNode
@@ -266,6 +323,57 @@ local function is_directive(node, buf, syntax)
   local srow, scol = node:range()
   local text = line(buf, srow)
   return scol == #indent_of(text) and matches({ text }, syntax.directives)
+end
+
+--- Comment lines directly above row `s` (contiguous comment siblings of `node`, each on its own line).
+---@param node TSNode  the first node of the item (an attribute or the anchor)
+---@param buf integer
+---@param syntax? slop.doc.Syntax
+---@return integer start  == s when there is no doc comment
+local function doc_above(node, buf, syntax)
+  local langs = require("slop.modules.doc.langs")
+  local s = node:range()
+  local skip = syntax and syntax.skip or {}
+  -- the comments directly above, nearest first
+  local run = {} ---@type {row: integer, text: string, license: boolean}[]
+  local top = s
+  local prev = node:prev_named_sibling()
+  while prev and is_comment(prev) do
+    local srow, scol, erow, ecol = prev:range()
+    local attached = erow == top - 1 or (erow == top and ecol == 0 and erow > srow)
+    local text = line(buf, srow)
+    local own_line = scol == #indent_of(text)
+    -- a directive above the doc (`-- stylua: ignore`, `// clang-format off`, `//go:generate ...`) is no part of
+    -- it either: the model would be handed it as doc text, and the new doc would replace it
+    if not attached or not own_line or matches({ text }, skip) or is_directive(prev, buf, syntax) then
+      break
+    end
+    run[#run + 1] = {
+      row = srow,
+      text = text,
+      license = matches(api.nvim_buf_get_lines(buf, srow, last_row(prev) + 1, false), langs.license),
+    }
+    top = srow
+    prev = prev:prev_named_sibling()
+  end
+  for i, c in ipairs(run) do
+    if c.license then
+      -- A license header is often several comments (`// Copyright ...`, `// Licensed under ...`, `// See ...`):
+      -- the plain comments under the license line continue it. Only a comment in doc style (`/** */` under
+      -- `// SPDX-...`, `---` under `-- Copyright`) starts the item's doc.
+      local style = langs.doc_leader(c.text)
+      local first = i -- nearest comment that still is license
+      while first > 1 do
+        local below = langs.doc_leader(run[first - 1].text)
+        if below and below ~= style then
+          break
+        end
+        first = first - 1
+      end
+      return first > 1 and run[first - 1].row or s
+    end
+  end
+  return #run > 0 and run[#run].row or s
 end
 
 ---@param node TSNode
@@ -287,8 +395,9 @@ local function search(tree, row, col, lang, kind)
   if not ok then
     return nil
   end
+  local lname = tree:lang()
   local function try(n)
-    local k = match(n, lang, kind)
+    local k = match(n, lang, kind, lname)
     if k then
       local anchor = lang and anchor_of(n, lang) or n
       local anon = lang and lang.anon and lang.anon[n:type()]
@@ -313,6 +422,18 @@ local function search(tree, row, col, lang, kind)
         end
       end
     end
+    -- on the head of a declaration whose value starts on a later row (`const f =⏎  (a) => ...`): that value
+    if lang and lang.value and lang.value[node:type()] then
+      local v = value_of(node)
+      while v and v:range() > row do
+        n, anchor, k = try(v)
+        if n then
+          return n, anchor, k
+        end
+        -- (lua: the value sits in an expression_list)
+        v = lang.wrap and lang.wrap[v:type()] and value_of(v) or nil
+      end
+    end
     node = node:parent()
   end
   return nil
@@ -330,10 +451,10 @@ local function find_in(buf, tree, row, col, kind, ft)
   local lname = tree:lang()
   local lang = require("slop.modules.doc.langs").langs[lname]
   row, col = probe(buf, tree, row, col)
-  -- probe at the cursor column and at the end of the line (`local M = {}` with the cursor on `local`); both
-  -- results contain the cursor row, the innermost one wins
+  -- probe at the cursor column and at the end of the line's code (`local M = {} -- the module` with the cursor
+  -- on `local`); both results contain the cursor row, the innermost one wins
   local best, best_node
-  local eol = #(line(buf, row):gsub("[%s;,]+$", "")) - 1
+  local eol = code_end(buf, tree, row)
   for _, c in ipairs({ col, math.max(eol, 0) }) do
     local node, anchor, k = search(tree, row, c, lang, kind)
     if node and (not best_node or span(anchor) < span(best_node[2])) then
@@ -353,6 +474,12 @@ end
 ---@return slop.doc.Target? target, string? err
 function M.find(buf, pos, kind)
   buf = (buf == nil or buf == 0) and api.nvim_get_current_buf() or buf
+  if type(buf) ~= "number" or not api.nvim_buf_is_valid(buf) then
+    return nil, ("invalid buffer %s"):format(tostring(buf))
+  end
+  if kind ~= nil and kind ~= "func" and kind ~= "class" and kind ~= "type" then
+    return nil, ("unknown kind %s (func, class or type)"):format(vim.inspect(kind))
+  end
   local ft = vim.bo[buf].filetype
   local ok, parser = pcall(vim.treesitter.get_parser, buf, nil, { error = false })
   if (not ok or not parser) and FT_LANG[ft] then
@@ -371,8 +498,9 @@ function M.find(buf, pos, kind)
     row, col = 0, 0
   end
   local pcol = math.max(col, #indent_of(line(buf, row)))
-  -- the root tree plus the injections at the cursor (a full parse would parse every injection of the buffer)
-  if not pcall(parser.parse, parser, { row, pcol, row, pcol + 1 }) then
+  -- the root tree plus the injections in view and at the cursor (a full parse would parse every injection of the
+  -- buffer; only the cell at the cursor made the highlighter lose the injected trees it had, see ts.parse_ranges)
+  if not pcall(parser.parse, parser, require("slop.core.ts").parse_ranges(buf, row)) then
     return nil, "treesitter parse failed"
   end
   -- code embedded in another language (a <script> of a svelte/vue/html file, a markdown code block) is searched in
@@ -427,6 +555,9 @@ function M.build(buf, node, anchor, kind, lname, lang, ft)
   end
   if not name and anchor ~= node then
     name = name_of(anchor, buf)
+  end
+  if not name and not lang then
+    name = head_name(node, buf)
   end
   local target = {
     buf = buf,

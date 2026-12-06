@@ -131,6 +131,54 @@ describe("context scopes", function()
     assert.is_nil(S.candidates(b, 0, 0))
   end)
 
+  it("with on_ready an outdated tree is never parsed synchronously; a valid one is not parsed at all", function()
+    local b = buf_with({ "function M.f(a)", "  if a then", "    return a", "  end", "end" }, "lua")
+    local parser = vim.treesitter.get_parser(b)
+    -- record how the parser is asked (LanguageTree:parse(range, on_parse): no callback = it blocks until done)
+    local calls, held = {}, nil
+    local slow = false -- a parse that does not fit into its first slice: parse() returns nil, the callback comes later
+    local orig = parser.parse
+    parser.parse = function(self, range, on_parse)
+      calls[#calls + 1] = on_parse and "async" or "sync"
+      if slow and on_parse then
+        held = on_parse
+        return nil
+      end
+      return orig(self, range, on_parse)
+    end
+    local ready = 0
+    local function on_ready()
+      ready = ready + 1
+    end
+    -- fits into the first slice: ready at once, nothing announced
+    assert.are.same({ { 0, 0 }, { 1, 1 } }, rows(assert(S.candidates(b, 2, 4, nil, on_ready))))
+    assert.are.same({ "async" }, calls)
+    -- valid: the tree is used as it is
+    assert.are.same({ { 0, 0 }, { 1, 1 } }, rows(assert(S.candidates(b, 2, 4, nil, on_ready))))
+    assert.are.same({ "async" }, calls)
+    assert.equal(0, ready)
+    -- outdated and slow: false now (nil is "no parser"), on_ready when the parse is done
+    api.nvim_buf_set_lines(b, 2, 2, false, { "    print(a)" })
+    slow = true
+    assert.is_false(S.candidates(b, 3, 4, nil, on_ready))
+    assert.are.same({ "async", "async" }, calls)
+    assert.equal(0, ready)
+    slow = false
+    orig(parser, { { 3, 4 } }) -- the background parse ran
+    held(nil)
+    assert.equal(1, ready)
+    assert.are.same({ { 0, 0 }, { 1, 1 } }, rows(assert(S.candidates(b, 3, 4, nil, on_ready))))
+    -- a timeout announces nothing: the tree is still outdated, the next event asks again
+    held("TIMEOUT")
+    assert.equal(1, ready)
+    -- without on_ready (go_to_context, refresh()): parsed at once
+    api.nvim_buf_set_lines(b, 2, 2, false, { "    print(a)" })
+    calls = {}
+    assert.are.same({ { 0, 0 }, { 1, 1 } }, rows(assert(S.candidates(b, 4, 4))))
+    assert.are.same({ "sync" }, calls)
+    parser.parse = nil
+  end)
+
   it("pick: start rows above topline or under the float; trim outer / inner; threshold", function()
     local cands = {
       { row = 0, col = 0, last = 1 }, -- 2-row header

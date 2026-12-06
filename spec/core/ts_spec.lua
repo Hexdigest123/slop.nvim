@@ -101,6 +101,159 @@ describe("core.ts", function()
     assert.equal("struct_specifier", ts.scope(st, { 0, 16 }).type)
   end)
 
+  it("only types that define a function / method / class are scopes, not what mentions one", function()
+    for _, t in ipairs({
+      "method_invocation", -- java: every method call
+      "method_reference",
+      "class_literal",
+      "enum_constant",
+      "struct_expression", -- rust: a struct literal
+      "struct_pattern",
+      "enum_variant",
+      "enum_variant_list",
+      "function_modifiers", -- rust: `pub async`
+      "generic_function", -- rust: a call target `f::<T>`
+      "enum_assignment", -- typescript: an enum member
+      "template_function", -- c++: a call target `f<T>`
+      "template_method",
+      "lambda_default_capture",
+      "namespace_alias_definition",
+      "namespace_use_declaration", -- php: `use Foo\Bar;`
+      "class_constant_access_expression", -- php: `Foo::BAR`
+      "function_static_declaration",
+      "enum_case",
+      "anonymous_function_use_clause",
+      "class_selector", -- css: `.foo`
+      "class_pattern", -- python: `case Point(x=0):`
+      "method_expression", -- vim: `obj->method()`
+      "class_static_block",
+    }) do
+      assert.is_nil(ts.classify(t), t)
+    end
+    for t, kind in pairs({
+      function_item = "function",
+      function_expression = "function",
+      generator_function = "function",
+      generator_function_declaration = "function",
+      local_function_statement = "function",
+      anonymous_function = "function",
+      func_literal = "function",
+      lambda = "function",
+      lambda_expression = "function",
+      closure_expression = "function",
+      method = "method",
+      method_declaration = "method",
+      singleton_method = "method",
+      constructor_declaration = "method",
+      class = "class",
+      class_definition = "class",
+      class_specifier = "class",
+      abstract_class_declaration = "class",
+      struct_item = "class",
+      struct_specifier = "class",
+      interface_declaration = "class",
+      enum_item = "class",
+      enum_declaration = "class",
+      impl_item = "class",
+      namespace_definition = "class",
+      type_declaration = "class",
+    }) do
+      assert.equal(kind, ts.classify(t), t)
+    end
+    -- per language: Vim script's `function_declaration` is the `Name(args)` of a function_definition
+    assert.equal("function", ts.classify("function_declaration", "lua"))
+    assert.is_nil(ts.classify("function_declaration", "vim"))
+    local v = buf_with({ "function! s:Greet(name) abort", "  echo a:name", "endfunction" }, "vim")
+    local s = ts.scope(v, { 0, 14 }) -- on the name
+    assert.equal("function_definition", s.type)
+    assert.are.same({ 0, 2 }, { s.range[1], s.range[3] })
+  end)
+
+  it("a call is no scope: the smallest scope in a Java / Rust body is the method / function", function()
+    -- Nvim bundles neither parser: use installed ones, else skip (like spec/modules/doc/target_spec.lua)
+    vim.opt.rtp:append(vim.fn.expand("~/.local/share/nvim/site"))
+    local function has(lang)
+      local ok, added = pcall(vim.treesitter.language.add, lang)
+      return ok and added
+    end
+    if not has("java") and not has("rust") then
+      return pending("no java / rust parser installed")
+    end
+    if has("java") then
+      local b = buf_with({
+        "class Service {",
+        "  String handle(Request req) {",
+        '    log.info("handling {}", req.id());',
+        "    return client.fetch(req.url())",
+        "        .trim();",
+        "  }",
+        "}",
+      }, "java")
+      for _, pos in ipairs({ { 2, 10 }, { 3, 20 }, { 4, 0 } }) do
+        local s = ts.scope(b, pos)
+        assert.equal("method_declaration", s.type, vim.inspect(pos))
+        assert.are.same({ 1, 5 }, { s.range[1], s.range[3] })
+      end
+      assert.equal("method_declaration", ts.scope(b, { 4, 0 }, { kinds = { "function", "method", "class" } }).type)
+    end
+    if has("rust") then
+      local b = buf_with({
+        "struct P { x: i32 }",
+        "pub async fn make(a: i32) -> P {",
+        "    P {",
+        "        x: a,",
+        "    }",
+        "}",
+      }, "rust")
+      assert.equal("function_item", ts.scope(b, { 3, 8 }).type) -- in the struct literal
+      assert.equal("function_item", ts.scope(b, { 1, 5 }).type) -- on `async`
+    end
+  end)
+
+  it("the header keeps the signature row the body opens on", function()
+    local c = buf_with({ "int f(int a,", "      int b) {", "  return a + b;", "}" }, "c")
+    assert.are.same({ "int f(int a,", "      int b) {" }, ts.scope(c, { 2, 2 }).header)
+    local l = buf_with({
+      "local function f(a,",
+      "  b) return a",
+      "end",
+      "local function g(a,",
+      "  b)",
+      "  return a",
+      "end",
+    }, "lua")
+    assert.are.same({ "local function f(a,", "  b) return a" }, ts.scope(l, { 1, 8 }).header)
+    assert.are.same({ "local function g(a,", "  b)" }, ts.scope(l, { 5, 4 }).header)
+  end)
+
+  it("keeps the injected trees the highlighter parsed for the window (a one-cell parse dropped them)", function()
+    local lines = { "local M = {}", "function M.setup()" }
+    for i = 1, 8 do
+      lines[#lines + 1] = ('  vim.cmd("highlight G%d guifg=#%06x")'):format(i, i)
+      lines[#lines + 1] = ("  local y%d = %d"):format(i, i)
+    end
+    vim.list_extend(lines, { "end", "return M" })
+    local b = buf_with(lines, "lua")
+    api.nvim_set_current_buf(b)
+    api.nvim_win_set_cursor(0, { 12, 2 })
+    local parser = vim.treesitter.get_parser(b)
+    local function injected()
+      local child = parser:children().vim
+      return { vim.tbl_count(child and child:included_regions() or {}), vim.tbl_count(child and child:trees() or {}) }
+    end
+    local visible = { { vim.fn.line("w0") - 1, vim.fn.line("w$") + 1 } }
+    assert.are.same(visible, ts.parse_ranges(b, 11))
+    parser:parse(visible) -- what the highlighter parses on every redraw
+    assert.are.same({ 8, 8 }, injected())
+    -- typing, then the lookup the completion prompt makes
+    api.nvim_buf_set_text(b, 11, 2, 11, 2, { "x" })
+    assert.equal("M.setup", ts.scope(b, { 11, 2 }).name)
+    assert.are.same({ 8, 8 }, injected())
+    -- a row no window shows is parsed on top; a buffer no window shows only at that row
+    assert.are.same({ visible[1], { 500, 501 } }, ts.parse_ranges(b, 500))
+    assert.are.same({ { 3, 4 } }, ts.parse_ranges(buf_with({ "x" }, "lua"), 3))
+  end)
+
   it("scopes inside an injected language include the host language's scopes", function()
     local b = buf_with({
       "local M = {}",

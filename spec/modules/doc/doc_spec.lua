@@ -365,6 +365,142 @@ describe("doc module", function()
     require("slop.core.ui.diff").list(buf)[1]:reject_all()
     assert.equal("function M.sub(a, b)", vim.api.nvim_buf_get_lines(buf, 7, 8, false)[1])
   end)
+
+  it("the cursor goes to the review, where its keys act (from the body `gR` was Virtual Replace mode)", function()
+    package.loaded["slop.core.ui.diff"] = nil
+    local buf = open("m.lua")
+    for _, key in ipairs({ "gR", "gr" }) do
+      vim.api.nvim_win_set_cursor(0, { 10, 2 }) -- `  return a - b`, in the body of M.sub
+      require("slop").doc.generate()
+      assert.is_true(vim.wait(2000, function()
+        return vim.api.nvim_buf_get_lines(buf, 7, 8, false)[1] == "---Adds numbers."
+      end, 10))
+      assert.are.same({ 8, 0 }, vim.api.nvim_win_get_cursor(0), "on the first line of the comment")
+      h.feed(key)
+      assert.equal("n", vim.api.nvim_get_mode().mode, key)
+      assert.are.same(SRC, vim.api.nvim_buf_get_lines(buf, 0, -1, false), key .. " rejects the comment")
+      assert.are.same({}, require("slop.core.ui.diff").list(buf))
+      -- the place the cursor came from is one `` away
+      vim.cmd("normal! ``")
+      assert.equal(10, vim.api.nvim_win_get_cursor(0)[1])
+    end
+    vim.api.nvim_win_set_cursor(0, { 10, 2 })
+    require("slop").doc.generate()
+    assert.is_true(vim.wait(2000, function()
+      return vim.api.nvim_buf_get_lines(buf, 7, 8, false)[1] == "---Adds numbers."
+    end, 10))
+    h.feed("ga")
+    assert.are.same({}, require("slop.core.ui.diff").list(buf))
+    assert.equal("---Adds numbers.", vim.api.nvim_buf_get_lines(buf, 7, 8, false)[1])
+  end)
+
+  it("the cursor is only moved when it still is in the item, in Normal mode; else a message says where", function()
+    local buf = open("m.lua")
+    hold = true
+    -- still in the item (a few lines moved within it)
+    vim.api.nvim_win_set_cursor(0, { 9, 2 })
+    require("slop").doc.generate()
+    vim.api.nvim_win_set_cursor(0, { 10, 2 })
+    chat_reqs[1].on_done("---New.", nil)
+    wait_diff()
+    assert.is_true(diff_calls[1].opts.jump)
+    assert.is_false(noted("ready for review"))
+    -- the cursor left for another function meanwhile
+    vim.api.nvim_win_set_cursor(0, { 9, 2 })
+    require("slop").doc.generate()
+    vim.api.nvim_win_set_cursor(0, { 5, 2 })
+    chat_reqs[2].on_done("---New.", nil)
+    wait_diff(2)
+    assert.falsy(diff_calls[2].opts.jump)
+    assert.is_true(noted("doc comment of function `M%.sub` ready for review at line 8"))
+    -- Insert mode: typing must not suddenly land in the comment
+    notes = {}
+    vim.api.nvim_win_set_cursor(0, { 9, 2 })
+    require("slop").doc.generate()
+    local mode = vim.api.nvim_get_mode
+    vim.api.nvim_get_mode = function()
+      return { mode = "i", blocking = false }
+    end
+    local ok, err = pcall(function()
+      chat_reqs[3].on_done("---New.", nil)
+      wait_diff(3)
+      assert.falsy(diff_calls[3].opts.jump)
+      assert.is_true(noted("ready for review at line 8"))
+    end)
+    vim.api.nvim_get_mode = mode
+    assert.is_true(ok, err)
+    -- another buffer is current: no move, the message names the buffer
+    notes = {}
+    vim.api.nvim_win_set_cursor(0, { 9, 2 })
+    require("slop").doc.generate()
+    vim.cmd("enew")
+    chat_reqs[4].on_done("---New.", nil)
+    wait_diff(4)
+    assert.falsy(diff_calls[4].opts.jump)
+    assert.is_true(noted("ready for review in .*m%.lua"))
+    assert.equal(buf, diff_calls[4].buf)
+  end)
+
+  it("an answer equal to the existing doc comment says so", function()
+    package.loaded["slop.core.ui.diff"] = nil
+    local buf = open("m.lua")
+    answer = { "---Old doc." }
+    vim.api.nvim_win_set_cursor(0, { 5, 2 })
+    require("slop").doc.generate()
+    assert.is_true(vim.wait(2000, function()
+      return noted("up to date")
+    end, 10))
+    assert.are.same(SRC, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+    assert.is_false(require("slop").doc.is_running(buf))
+  end)
+
+  it("disabling the module while a request runs cancels it (the teardown threw on the job's timer)", function()
+    local buf = open("m.lua")
+    hold = true
+    vim.api.nvim_win_set_cursor(0, { 5, 2 })
+    assert.is_true(require("slop").doc.generate())
+    local request = require("slop.modules.doc.request")
+    assert.is_true(request.is_running(buf))
+    require("slop.core.registry").disable("doc")
+    assert.is_false(noted("teardown failed"), vim.inspect(notes))
+    assert.equal(1, cancelled)
+    assert.is_false(request.is_running(buf))
+    assert.equal(0, #vim.api.nvim_buf_get_extmarks(buf, require("slop.core.util").ns("doc"), 0, -1, {}))
+    chat_reqs[1].on_done("---late", nil)
+    vim.wait(50)
+    assert.equal(0, #diff_calls)
+  end)
+
+  it("the spinner of an item on the first line is shown behind it (a line above line 1 is not drawn)", function()
+    local buf = open("first.lua", { "local function first(a)", "  return a", "end", "", "local function second() end" })
+    hold = true
+    local function spinner()
+      local found
+      local doc_ns = require("slop.core.util").ns("doc")
+      vim.wait(1000, function()
+        for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, doc_ns, 0, -1, { details = true })) do
+          if m[4].virt_lines or m[4].virt_text then
+            found = m
+            return true
+          end
+        end
+        return false
+      end, 10)
+      return assert(found, "no spinner")
+    end
+    vim.api.nvim_win_set_cursor(0, { 2, 2 })
+    require("slop").doc.generate()
+    local m = spinner()
+    assert.equal(0, m[2])
+    assert.is_nil(m[4].virt_lines)
+    assert.equal("eol", m[4].virt_text_pos)
+    assert.matches("writing the doc comment", m[4].virt_text[1][1])
+    vim.api.nvim_win_set_cursor(0, { 5, 2 })
+    require("slop").doc.generate()
+    m = spinner()
+    assert.equal(4, m[2])
+    assert.truthy(m[4].virt_lines)
+  end)
 end)
 
 describe("doc health", function()

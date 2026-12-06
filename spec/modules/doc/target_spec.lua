@@ -137,6 +137,90 @@ describe("doc target (lua)", function()
     assert.equal("h", t.name)
   end)
 
+  it("a comment after code belongs to its line: the cursor on it means that line's item, not the next one", function()
+    buf = scratch({
+      "function M.a() return 1 end -- first helper", --  0
+      "function M.b() return 2 end", --  1
+      "local M = {} -- the module", --  2
+      "return M", --  3
+    }, "lua")
+    local t = assert(find(0, 35)) -- on the trailing comment
+    assert.equal("M.a", t.name)
+    assert.are.same({ 0, 0 }, t.range)
+    t = assert(find(0, 42)) -- at its end
+    assert.equal("M.a", t.name)
+    -- the end-of-line probe stops at the code too: `local M = {} -- ...` with the cursor on `local`
+    t = assert(find(2, 0))
+    assert.equal("class", t.kind)
+    assert.equal("M", t.name)
+    assert.equal("M", assert(find(2, 20)).name)
+  end)
+
+  it("a value that starts on the line after the `=` is documented through its declaration", function()
+    buf = scratch({
+      "local function outer()", --  0
+      "  local handler =", --  1
+      "    function(a, b)", --  2
+      "      return a + b", --  3
+      "    end", --  4
+      "  return handler", --  5
+      "end", --  6
+      "M.long_name =", --  7
+      "  function() end", --  8
+    }, "lua")
+    for _, pos in ipairs({ { 1, 8 }, { 2, 6 }, { 3, 8 } }) do
+      local t = assert(find(pos[1], pos[2]))
+      assert.equal("handler", t.name, vim.inspect(pos))
+      assert.are.same({ 1, 4 }, t.rows)
+      assert.are.same({ 1, 1 }, t.range)
+      assert.equal("  ", t.indent)
+    end
+    assert.equal("M.long_name", assert(find(7, 0)).name)
+    assert.equal("outer", assert(find(5, 4)).name)
+  end)
+
+  it("a directive above the doc comment is not part of the doc", function()
+    buf = scratch({
+      "-- stylua: ignore", --  0
+      "---Old.", --  1
+      "local function k(a)   return a   end", --  2
+    }, "lua")
+    local t = assert(find(2, 0))
+    assert.are.same({ 1, 2 }, t.range)
+    assert.are.same({ "---Old." }, t.doc)
+    assert.are.same({ 2, 2 }, t.rows)
+  end)
+
+  it("a license header of several comments is not the doc; a doc-style comment under it is", function()
+    buf = scratch({
+      "-- Copyright (c) 2024 Example", --  0
+      "-- Licensed under the MIT license.", --  1
+      "-- See LICENSE for details.", --  2
+      "local function main() end", --  3
+    }, "lua")
+    local t = assert(find(3, 0))
+    assert.are.same({}, t.doc)
+    assert.are.same({ 3, 3 }, t.range)
+    buf = scratch({
+      "-- Copyright (c) 2024 Example", --  0
+      "-- Licensed under the MIT license.", --  1
+      "---The entry point.", --  2
+      "local function main() end", --  3
+    }, "lua")
+    t = assert(find(3, 0))
+    assert.are.same({ "---The entry point." }, t.doc)
+    assert.are.same({ 2, 3 }, t.range)
+  end)
+
+  it("unknown kinds and invalid buffers are errors, not exceptions", function()
+    local t, err = doc.find(buf, { 3, 4 }, "function")
+    assert.is_nil(t)
+    assert.matches("unknown kind", err)
+    t, err = doc.find(99999)
+    assert.is_nil(t)
+    assert.matches("invalid buffer", err)
+  end)
+
   it("tool directives stay attached to the item: the doc goes above them", function()
     buf = scratch({
       "---Old.", --  0
@@ -206,6 +290,36 @@ describe("doc target (c)", function()
     assert.are.same({}, t.doc)
   end)
 
+  it("trailing comments, license lines and directives above the doc (C)", function()
+    buf = scratch({
+      "int a(void); // first", --  0
+      "int b(void); // second", --  1
+    }, "c")
+    assert.equal("a", assert(find(0, 20)).name) -- at the end of the line, on the comment
+    assert.equal("b", assert(find(1, 15)).name)
+    buf = scratch({
+      "// Copyright (c) 2024 Example Corp.", --  0
+      "// Licensed under the MIT license.", --  1
+      "// See LICENSE for details.", --  2
+      "int main(void) { return 0; }", --  3
+      "// SPDX-License-Identifier: MIT", --  4
+      "/** Old. */", --  5
+      "int f(void);", --  6
+      "// clang-format off", --  7
+      "/** Old. */", --  8
+      "int   g ( void );", --  9
+    }, "c")
+    local t = assert(find(3, 4))
+    assert.are.same({}, t.doc)
+    assert.are.same({ 3, 3 }, t.range)
+    t = assert(find(6, 4)) -- a doc comment (`/**`) under a license line (`//`) is the doc
+    assert.are.same({ "/** Old. */" }, t.doc)
+    assert.are.same({ 5, 6 }, t.range)
+    t = assert(find(9, 6)) -- the directive above the doc stays out of it
+    assert.are.same({ "/** Old. */" }, t.doc)
+    assert.are.same({ 8, 9 }, t.range)
+  end)
+
   it("a directive keeps its place above the item; a license header is never the doc", function()
     buf = scratch({
       "/** Old. */", --  0
@@ -252,6 +366,12 @@ describe("doc target (other)", function()
     local t = require("slop").doc.find(buf, { 1, 2 })
     assert.not_nil(t)
     assert.equal("func", t.kind)
+    -- also from the header line: the whole function, not its `Foo()` part (a `function_declaration` there)
+    assert.is_nil(langs.fallback_kind("function_declaration", "vim"))
+    t = assert(require("slop").doc.find(buf, { 0, 11 }))
+    assert.equal("function_definition", t.type)
+    assert.are.same({ 0, 2 }, t.rows)
+    assert.equal("Foo", t.name)
   end)
 
   it("python: a body on the header's last line is a one-line definition", function()
@@ -339,6 +459,24 @@ describe("doc target (other)", function()
       assert.are.same({ 1, 9 }, t.rows)
       assert.are.same({ 0, 1 }, t.range)
     end
+    -- an arrow function that starts on the line after the `=` (how prettier breaks long and curried ones)
+    buf = scratch({
+      "export function useThing() {", --  0
+      "  const onClick =", --  1
+      "    (id: string) =>", --  2
+      "    (ev: MouseEvent) => {", --  3
+      "      console.log(id, ev);", --  4
+      "    };", --  5
+      "  return onClick;", --  6
+      "}", --  7
+    }, "typescript")
+    for _, pos in ipairs({ { 1, 8 }, { 2, 6 }, { 3, 6 }, { 4, 8 } }) do
+      local t = assert(require("slop").doc.find(buf, pos))
+      assert.equal("onClick", t.name, vim.inspect(pos))
+      assert.are.same({ 1, 5 }, t.rows)
+      assert.are.same({ 1, 1 }, t.range)
+    end
+    assert.equal("useThing", assert(require("slop").doc.find(buf, { 6, 4 })).name)
   end)
 
   it("syntax_for() falls back to 'commentstring'", function()

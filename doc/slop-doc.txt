@@ -19,8 +19,8 @@ CONTENTS                                                   *slop-doc-contents*
 The `doc` module writes doc comments with an AI chat provider (default
 `chat`). It replaces neogen: neogen fills in a template, while `doc`
 writes the text as well. Put the cursor anywhere in a function, class or
-type and press `<leader>nd`. The comment is shown as an inline diff, and you
-keep it with `ga`/`gA` or drop it with `gr`/`gR`.
+type and press `<leader>nd`. The comment is shown as an inline diff with the
+cursor on it, and you keep it with `ga`/`gA` or drop it with `gr`/`gR`.
 
 If the item already has a doc comment, the model updates that comment and
 the diff replaces it. You never get a second comment.
@@ -34,12 +34,14 @@ treesitter parser for the buffer.
 1. Target. Treesitter finds the innermost item of the requested kind
    (`func`, `class` or `type`; any kind for `generate`) that contains the
    cursor. Two positions on the cursor line are tried: the cursor column
-   (or the first non-blank one) and the end of the line (before a trailing
-   `;` or `,`). The innermost result wins, so `local M = {}` and
+   (or the first non-blank one) and the end of the line's code (before a
+   trailing `;` or `,` and before a comment that follows the code). The
+   innermost result wins, so `local M = {} -- the module` and
    `export const f = (a) => a * 2;` are found with the cursor at the start
    of the line.
    - A cursor on a doc comment, a decorator or an attribute targets the item
-     below it.
+     below it. A cursor on a comment after code (`int a(void); // first`)
+     means that line's code.
    - Code embedded in another language (a `<script>` block of a Svelte, Vue
      or HTML file, a fenced code block in Markdown) is searched in its own
      language first, then in the language around it. Its doc comment uses
@@ -49,7 +51,10 @@ treesitter parser for the buffer.
      `const f = () => {}` or `M.x = {}`. A callback passed as an argument
      is skipped and the enclosing item is used instead.
    - The item includes the wrappers that start on its line (`export`,
-     `local x =`, `type X struct`), its decorators and C++ `template <...>`
+     `local x =`, `type X struct`), in Lua and JavaScript/TypeScript also a
+     declaration whose value starts on the line after its `=` or `:`
+     (`const f =` / `  (a) =>` / `  (b) => { ... }`, found from the
+     declaration's line as well), its decorators and C++ `template <...>`
      line, the Rust `#[...]` attributes above it, and the tool directives
      directly above it (`// eslint-disable-next-line`, `// @ts-ignore`,
      `// NOLINT...`, `//go:...`, `//nolint`, `---@diagnostic`,
@@ -57,8 +62,13 @@ treesitter parser for the buffer.
      goes above all of these; directives are kept as they are.
 2. Existing doc comment. Comment lines, or one block comment, directly above
    the item (no blank line in between, each comment on its own line) count
-   as its doc comment. A shebang line (`#!`), Rust `//!` lines and license
-   headers (`Copyright ...`, `SPDX-License-Identifier`) never do.
+   as its doc comment. A shebang line (`#!`), Rust `//!` lines and a tool
+   directive above the comment (`-- stylua: ignore`, `// clang-format off`,
+   `//go:generate ...`) never do, and nothing above them either. Neither
+   does a license header (`Copyright ...`, `SPDX-License-Identifier`),
+   including the plain comments under its license line
+   (`// Licensed under ...`); a comment in doc style under it (`/** */`,
+   `///`, `---`) is the item's doc.
    In Python the existing doc is the leading docstring of the body; a body
    on the header's line (also after a multi-line signature: `): return a`)
    is not supported.
@@ -72,21 +82,31 @@ treesitter parser for the buffer.
    - the existing doc comment.
    The system prompt asks for the doc comment only, in the style for the
    filetype (|slop-doc-styles|), plus `instructions`.
-4. Waiting. A spinner line appears above the item. The native progress
+4. Waiting. A spinner line appears above the item (behind its first line
+   when that is the first line of the buffer). The native progress
    message shows it as well (the statusline, OSC 9;4 in the terminal) and
    can be cancelled from there. `:Slop doc cancel` also cancels. Starting a
-   new request in the same buffer cancels the running one.
-5. Answer. `<think>` blocks and the code fence are removed. Code that the
-   model echoed after the comment is dropped (a line equal to or a prefix of
-   one of the item's lines), and so are echoed tool directives. What is left
+   new request in the same buffer cancels the running one, and so does
+   disabling the module.
+5. Answer. `<think>` blocks and the code fence around the answer are
+   removed (a fenced example inside the doc stays). Code that the model
+   echoed around the comment is dropped (a line equal to or a prefix of one
+   of the item's lines), and so are echoed tool directives. What is left
    must be comment lines, or one docstring for Python. Anything else is
    reported as an error and nothing is inserted. The raw answer is in
-   `:Slop log`. The lines are then re-indented to the item's indentation
-   (Python: the body's).
+   `:Slop log`. Empty lines between line comments become an empty comment
+   line (`---`, `//`). The lines are then re-indented to the item's
+   indentation (Python: the body's).
 6. Review. |slop-edit-diff| applies the lines as a preview. Keys
    (buffer-local, normal mode, see |slop-edit-workflow| step 4): `ga`
    accept the hunk, `gr` reject it, `gA` / `gR` all, `]h` / `[h` next /
-   previous hunk. The whole review is one undo step. If
+   previous hunk. They act on the review only, anywhere else they keep
+   their meaning (`gR` is Virtual Replace mode), so the cursor is put on
+   the first line of the comment, with a jumplist entry: |``| goes back.
+   It is not moved when it left the item meanwhile, outside Normal mode or
+   in another buffer: a message then says where the review is, and `]h`
+   jumps to it. The whole review is one undo step. An answer equal to the
+   existing comment changes nothing and says so. If
    the lines being replaced changed while the request ran, the answer is
    discarded with a warning (and the progress message reports it as
    failed). Lines added above the item (or above its doc comment) are fine:
@@ -234,7 +254,7 @@ doc.generate({kind}, {opts})                             *slop-doc.generate()*
         `buf` (default current), `pos` (0-based `{row, col}`, default
         cursor). Returns `true` when a request was sent. Otherwise it
         notifies (nothing found, blocked file, buffer not 'modifiable',
-        ...) and returns `false`.
+        an unknown {kind}, an invalid buffer, ...) and returns `false`.
 
 doc.cancel({buf})                                          *slop-doc.cancel()*
         Cancel the running request. Returns `false` if none was running.

@@ -239,8 +239,9 @@ local CLAUSES =
 local LITERALS = { object = true, dictionary = true, table_constructor = true, hash = true }
 
 ---@param t string
+---@param lang? string
 ---@return boolean
-function M.generic(t)
+function M.generic(t, lang)
   if LITERALS[t] then
     return true
   end
@@ -255,7 +256,7 @@ function M.generic(t)
       end
     end
   end
-  return require("slop.core.ts").classify(t) ~= nil
+  return require("slop.core.ts").classify(t, lang) ~= nil
 end
 
 local sets = setmetatable({}, { __mode = "k" }) ---@type table<string[], table<string, true>>
@@ -268,7 +269,7 @@ local sets = setmetatable({}, { __mode = "k" }) ---@type table<string[], table<s
 function M.is_context(lang, t, user)
   local list = (user and user[lang]) or M.types[lang]
   if not list then
-    return M.generic(t)
+    return M.generic(t, lang)
   end
   local set = sets[list]
   if not set then
@@ -334,44 +335,47 @@ function M.header_last(node)
   return srow
 end
 
---- The buffer's parser, parsed (main tree + injections around `rows`). nil without a parser.
+--- The buffer's parser with trees that are up to date for `rows` (main tree + injections around them).
+---
+--- Without `on_ready` an outdated tree is parsed at once, however long that takes. With it nothing blocks: a tree
+--- that is still valid (the highlighter parsed it for the last redraw) is used as it is, an outdated one is parsed
+--- the way the highlighter does it (LanguageTree:parse() with a callback: 3 ms slices between other events, one
+--- shared run when the highlighter asks for the same rows) and `on_ready` is called when that is done. After a text
+--- change a synchronous parse took 15 ms (a 9000-line Markdown file) to 150 ms (a 100k-line data table), on every
+--- typed character.
 ---@param buf integer
 ---@param rows? {[1]: integer, [2]: integer}|{[1]: integer, [2]: integer}[]  a row range or a sorted list of them
----@return vim.treesitter.LanguageTree?
-function M.parser(buf, rows)
+---@param on_ready? fun()  called once the trees are up to date, unless they were at once
+---@return vim.treesitter.LanguageTree? parser  nil without a parser
+---@return boolean ready  false: being parsed, `on_ready` follows
+function M.parser(buf, rows, on_ready)
   local ok, parser = pcall(vim.treesitter.get_parser, buf, nil, { error = false })
   if not ok or not parser then
-    return nil
+    return nil, false
   end
-  if not pcall(parser.parse, parser, rows) then
-    return nil
+  local vok, valid = pcall(parser.is_valid, parser, nil, rows)
+  if vok and valid then
+    return parser, true
   end
-  return parser
-end
-
---- The rows to parse for `row`: what the buffer's treesitter highlighter parses on every redraw (w0-1 .. w$+1 of
---- each window of the tabpage showing `buf`, highlighter.lua `_on_start`), plus `row` if none of them shows it.
---- A partial LanguageTree:parse() drops the injected regions outside its range (0.12, see included_regions()): any
---- other range made the highlighter re-create and re-parse every injected tree in view after each edit.
----@param buf integer
----@param row integer
----@return {[1]: integer, [2]: integer}[]
-local function parse_ranges(buf, row)
-  local ranges, shown = {}, false
-  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
-    if api.nvim_win_get_buf(w) == buf then
-      local first, last = vim.fn.line("w0", w) - 1, vim.fn.line("w$", w) + 1
-      ranges[#ranges + 1] = { first, last }
-      shown = shown or (row >= first and row <= last)
+  if not on_ready then
+    if not pcall(parser.parse, parser, rows) then
+      return nil, false
     end
+    return parser, true
   end
-  if not shown then
-    ranges[#ranges + 1] = { row, row + 1 }
-  end
-  table.sort(ranges, function(a, b)
-    return a[1] < b[1]
+  local returned = false
+  local pok, trees = pcall(parser.parse, parser, rows, function(err)
+    -- (a parse that fits into its first slice calls back before parse() returns: nothing to announce then;
+    -- after a timeout the tree is still outdated: the next event asks again)
+    if returned and not err then
+      on_ready()
+    end
   end)
-  return ranges
+  returned = true
+  if not pok then
+    return nil, false
+  end
+  return parser, trees ~= nil
 end
 
 --- Every context node enclosing (row, col), in all language trees, outermost first, one per start row (the outermost
@@ -380,11 +384,15 @@ end
 ---@param row integer
 ---@param col integer
 ---@param user? table<string, string[]>
----@return slop.context.Candidate[]? nil without a parser
-function M.candidates(buf, row, col, user)
-  local parser = M.parser(buf, parse_ranges(buf, row))
+---@param on_ready? fun()  do not block on an outdated tree (see M.parser)
+---@return slop.context.Candidate[]|false|nil  nil without a parser, false while the buffer is being parsed
+function M.candidates(buf, row, col, user, on_ready)
+  local parser, ready = M.parser(buf, require("slop.core.ts").parse_ranges(buf, row), on_ready)
   if not parser then
     return nil
+  end
+  if not ready then
+    return false
   end
   local found = {} ---@type {row: integer, col: integer, erow: integer, last: integer}[]
   parser:for_each_tree(function(tstree, ltree)
@@ -478,12 +486,14 @@ local function indent_col(buf, row)
   return #(line:match("^%s*"))
 end
 
---- The context of a window: groups (outer -> inner) and their total height. nil when the buffer has no parser.
+--- The context of a window: groups (outer -> inner) and their total height. nil when the buffer has no parser;
+--- false (with `on_ready`) while the buffer is being parsed, the number then being the rows a float may cover now.
 ---@param win integer
 ---@param cfg table  context config
 ---@param limit integer  max rows (window height minus what must stay visible)
----@return slop.context.Group[]?, integer
-function M.compute(win, cfg, limit)
+---@param on_ready? fun()  do not block on an outdated tree (see M.parser)
+---@return slop.context.Group[]|false|nil, integer
+function M.compute(win, cfg, limit, on_ready)
   local buf = api.nvim_win_get_buf(win)
   local top = vim.fn.line("w0", win) - 1
   local cursor = api.nvim_win_get_cursor(win)
@@ -514,8 +524,10 @@ function M.compute(win, cfg, limit)
     return require("slop.core.ts").has_parser(buf) and {} or nil, 0
   end
   if cfg.mode ~= "topline" then
-    local cands = M.candidates(buf, crow, ccol, cfg.node_types)
-    if not cands then
+    local cands = M.candidates(buf, crow, ccol, cfg.node_types, on_ready)
+    if cands == false then
+      return false, limit
+    elseif not cands then
       return nil, 0
     end
     for _, c in ipairs(cands) do
@@ -531,8 +543,10 @@ function M.compute(win, cfg, limit)
   for _ = 1, 4 do
     -- the buffer row on screen row h (the filler lines above the topline belong to it)
     local row = h < fill and top or height({ max_height = h - fill + 1 }).end_row
-    local cands = M.candidates(buf, row, indent_col(buf, row), cfg.node_types)
-    if not cands then
+    local cands = M.candidates(buf, row, indent_col(buf, row), cfg.node_types, on_ready)
+    if cands == false then
+      return false, limit
+    elseif not cands then
       return nil, 0
     end
     for _, c in ipairs(cands) do

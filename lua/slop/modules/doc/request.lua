@@ -8,6 +8,7 @@ local api = vim.api
 ---@field buf integer
 ---@field target slop.doc.Target
 ---@field mark integer                region of the doc range (tracks edits while in flight)
+---@field item integer                region of the item's rows (is the cursor still in it when the answer comes?)
 ---@field old string[]                lines of the doc range when the request started
 ---@field next_line string            line right after the doc range (the item / body line)
 ---@field handle? slop.http.Handle
@@ -57,6 +58,7 @@ local function finish(job, status, msg)
   end
   if api.nvim_buf_is_valid(job.buf) then
     pcall(api.nvim_buf_del_extmark, job.buf, ns(), job.mark)
+    pcall(api.nvim_buf_del_extmark, job.buf, ns(), job.item)
     if job.vline then
       pcall(api.nvim_buf_del_extmark, job.buf, ns(), job.vline)
     end
@@ -71,11 +73,11 @@ local function draw(job, frame)
     return
   end
   local text = ("%s slop doc: writing the doc comment… (:Slop doc cancel)"):format(frame)
-  local ok, id = pcall(api.nvim_buf_set_extmark, job.buf, ns(), r[1], 0, {
-    id = job.vline,
-    virt_lines = { { { text, "SlopSpinner" } } },
-    virt_lines_above = true,
-  })
+  -- a line above the first line of the buffer is not shown (only with topfill): there the spinner goes behind it
+  local opts = r[1] > 0 and { virt_lines = { { { text, "SlopSpinner" } } }, virt_lines_above = true }
+    or { virt_text = { { "  " .. text, "SlopSpinner" } }, virt_text_pos = "eol" }
+  opts.id = job.vline
+  local ok, id = pcall(api.nvim_buf_set_extmark, job.buf, ns(), r[1], 0, opts)
   if ok then
     job.vline = id
   end
@@ -93,10 +95,35 @@ local function label(t)
   return #sig > 40 and (sig:sub(1, 40) .. "…") or sig
 end
 
+--- May the cursor be moved onto the review? Only when that cannot get in the way: the current window shows the
+--- buffer, Normal mode with nothing pending (not Insert / Visual / operator-pending, no count typed), and the cursor
+--- still is in the item (or on its doc), where it was when the comment was asked for.
+---@param job slop.doc.Job
+---@param s integer  first row of the doc range
+---@param e integer  end row of the doc range (exclusive)
+---@return boolean
+local function at_item(job, s, e)
+  if api.nvim_get_current_buf() ~= job.buf then
+    return false
+  end
+  local mode = api.nvim_get_mode()
+  if mode.mode ~= "n" or mode.blocking then
+    return false
+  end
+  local row = api.nvim_win_get_cursor(0)[1] - 1
+  local it = require("slop.core.util").mark_range(job.buf, ns(), job.item)
+  local first, last = s, math.max(e, s)
+  if it then
+    first, last = math.min(first, it[1]), math.max(last, it[4] > 0 and it[3] or it[3] - 1)
+  end
+  return row >= first - 1 and row <= last
+end
+
 --- Apply a parsed answer: re-check the tracked region, then open the inline diff.
 ---@param job slop.doc.Job
 ---@param lines string[]
 ---@return boolean shown
+---@return string? note  for the progress message, instead of "done"
 local function apply(job, lines)
   local buf = job.buf
   local r = require("slop.core.util").mark_range(buf, ns(), job.mark)
@@ -110,19 +137,36 @@ local function apply(job, lines)
     log().notify("the target changed while waiting; doc comment discarded", vim.log.levels.WARN)
     return false
   end
-  local ok, handle = pcall(
-    require("slop.core.ui.diff").show,
-    buf,
-    { s, e },
-    lines,
-    { title = "slop doc: " .. label(job.target) }
-  )
+  local diff = require("slop.core.ui.diff")
+  -- The review keys (ga / gr / gA / gR) only act on the review; anywhere else they keep their meaning, so from
+  -- the item's body, where the cursor usually is, `gR` started Virtual Replace mode and `gr` replaced a character.
+  -- The cursor goes to the comment (with a jumplist entry: `` comes back).
+  local jump = at_item(job, s, e)
+  if jump then
+    pcall(vim.cmd, "normal! m'")
+  end
+  local ok, handle = pcall(diff.show, buf, { s, e }, lines, { title = "slop doc: " .. label(job.target), jump = jump })
   if not ok then
     log().notify("diff preview failed: " .. tostring(handle), vim.log.levels.ERROR)
     return false
   end
-  if vim.fn.bufwinid(buf) == -1 then
-    log().notify(("doc comment ready for review in %s"):format(vim.fn.bufname(buf)), vim.log.levels.INFO)
+  if type(handle) == "table" and type(handle.is_active) == "function" and not handle:is_active() then
+    log().notify(("the doc comment of %s is up to date"):format(label(job.target)), vim.log.levels.INFO)
+    return true, "unchanged"
+  end
+  if not jump then
+    -- the cursor is elsewhere (another buffer, another function, Insert mode): say where the review is and how
+    -- to get onto it, the keys do nothing from here
+    local key = (diff.default_keymaps or {}).next
+    local where = vim.fn.bufwinid(buf) == -1 and ("in " .. vim.fn.bufname(buf)) or ("at line " .. (s + 1))
+    log().notify(
+      ("doc comment of %s ready for review %s%s"):format(
+        label(job.target),
+        where,
+        (key and api.nvim_get_current_buf() == buf) and (" (%s jumps to it)"):format(key) or ""
+      ),
+      vim.log.levels.INFO
+    )
   end
   return true
 end
@@ -138,6 +182,10 @@ end
 function M.generate(kind, opts)
   opts = opts or {}
   local buf = bufnr(opts.buf)
+  if type(buf) ~= "number" or not api.nvim_buf_is_valid(buf) then
+    log().notify(("invalid buffer %s"):format(tostring(buf)), vim.log.levels.WARN)
+    return false
+  end
   local c = cfg()
   local secrets = require("slop.core.secrets")
   if secrets.is_blocked(buf) then
@@ -176,6 +224,7 @@ function M.generate(kind, opts)
     -- right gravity at the start too: a line opened right above the doc range (or above the item when there is no
     -- doc) moves it down instead of becoming part of it
     mark = require("slop.core.util").region_mark(buf, ns(), { s, 0, e, 0 }, { right_gravity = true }),
+    item = require("slop.core.util").region_mark(buf, ns(), { target.rows[1], 0, target.rows[2] + 1, 0 }),
     old = api.nvim_buf_get_lines(buf, s, e, false),
     next_line = line(buf, e) or "",
   }
@@ -244,8 +293,9 @@ function M.generate(kind, opts)
           )
           return
         end
-        if apply(job, lines) then
-          finish(job, "success", "done")
+        local shown, note = apply(job, lines)
+        if shown then
+          finish(job, "success", note or "done")
         else
           finish(job, "failed", "discarded")
         end
@@ -285,7 +335,9 @@ end
 
 --- Cancel everything (teardown).
 function M.reset()
-  for buf in pairs(vim.deepcopy(jobs)) do
+  -- (the keys only: a job holds a uv timer and a process handle, which vim.deepcopy() refuses, so disabling the
+  -- module while a request ran threw and left the request running)
+  for _, buf in ipairs(vim.tbl_keys(jobs)) do
     M.cancel(buf)
   end
 end

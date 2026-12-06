@@ -12,8 +12,14 @@ local uv = vim.uv
 ---@field fwin? integer  text float window
 ---@field gbuf? integer  gutter float buffer
 ---@field gwin? integer  gutter float window
----@field key? string    what is on screen (skip identical redraws)
+---@field tkey? string   what the text float shows (skip identical redraws)
+---@field gkey? string   what the gutter float shows
 ---@field groups slop.context.Group[]
+---@field src? integer   source buffer the cached captures belong to
+---@field caps? table<string, {segs: slop.context.Seg[], ms: number}>  treesitter captures per header (row + text)
+---@field ncaps? integer
+---@field slow? number   ms the copy of the shown headers' captures took, when that was slow (see M.SLOW_MS)
+---@field slow_until? number  uv.now() before which no further slow copy is made
 
 local S = {
   cfg = nil, ---@type table?
@@ -22,11 +28,25 @@ local S = {
   timer = nil, ---@type uv.uv_timer_t?
   last = 0,
   drawing = false, -- draw() sets options (tabstop, list, wrap, ...) that OptionSet listens for
-  tokens = nil, ---@type slop.util.Debounced?
+  closing = false, -- close_win() is closing a float: its WinClosed is not a float closed from outside
+  tokens = nil, ---@type slop.util.Debounced?  extmark highlights changed (semantic tokens, diagnostics)
+  recolor = nil, ---@type slop.util.Debounced?  the text changed: copy the treesitter captures again
+  late = nil, ---@type slop.util.Debounced?  captures left out after a slow copy
+  seen_buf = nil, ---@type integer?  buffer and changedtick of the last request()
+  seen_tick = nil, ---@type integer?
+  pending = nil, ---@type boolean|string|nil  `force` of an update that waits for the buffer to be parsed
+  announced = false, -- an update is scheduled for the end of that parse
 }
 M._state = S
 
 M.THROTTLE_MS = 30
+-- pause after the last text change before the captures of the shown headers are copied again
+M.RECOLOR_MS = 150
+-- Copying the captures of one header costs a query over the tree: ~0.1 ms, but 40 ms where a node on the header's
+-- row has 50k children (a data table, a big JSON array). Slower than this is "slow": such captures are kept until
+-- the header itself changes, and at most one slow copy is made per SLOW_PAUSE_MS (20x its own time if longer).
+M.SLOW_MS = 15
+M.SLOW_PAUSE_MS = 1000
 
 local function ns()
   return require("slop.core.util").ns("context")
@@ -50,10 +70,17 @@ end
 
 -- Windows --------------------------------------------------------------------------------------
 
+--- Close a float. False when it is still there: closing fails while the command-line window is open (E11) and
+--- under textlock.
+---@param w integer?
+---@return boolean closed
 local function close_win(w)
   if valid_win(w) then
+    S.closing = true
     pcall(api.nvim_win_close, w, true)
+    S.closing = false
   end
+  return not valid_win(w)
 end
 
 --- Hide the context of `win` (its buffers are kept for the next show).
@@ -63,9 +90,14 @@ function M.close(win)
   if not st then
     return
   end
-  close_win(st.fwin)
-  close_win(st.gwin)
-  st.fwin, st.gwin, st.key, st.groups = nil, nil, nil, {}
+  -- a float that could not be closed keeps its handle: the next update tries again
+  if close_win(st.fwin) then
+    st.fwin = nil
+  end
+  if close_win(st.gwin) then
+    st.gwin = nil
+  end
+  st.tkey, st.gkey, st.groups = nil, nil, {}
 end
 
 --- Hide and forget the context of `win` (WinClosed).
@@ -76,6 +108,9 @@ function M.free(win)
     return
   end
   M.close(win)
+  if st.fwin or st.gwin then
+    return -- not closed (see close_win): sweep() frees it with the next update
+  end
   for _, b in ipairs({ st.buf, st.gbuf }) do
     if valid_buf(b) then
       pcall(api.nvim_buf_delete, b, { force = true })
@@ -87,6 +122,21 @@ end
 function M.close_all()
   for win in pairs(S.wins) do
     M.close(win)
+  end
+end
+
+--- Free the contexts of windows that are gone and, for an update of the current window `keep`, close the floats
+--- of every other window. WinClosed / WinLeave do that, but they never arrive for a window closed or left with
+--- `:noautocmd`, under 'eventignore' or from inside another autocmd (autocmds do not nest by default): the floats
+--- of a closed window stayed on screen for good, re-anchored to the top left corner of the editor.
+---@param keep? integer
+local function sweep(keep)
+  for win, st in pairs(S.wins) do
+    if not valid_win(win) then
+      M.free(win)
+    elseif keep and win ~= keep and (st.fwin or st.gwin) then
+      M.close(win)
+    end
   end
 end
 
@@ -135,6 +185,16 @@ local function border(cfg)
   return "none"
 end
 
+--- Set an option only when it differs: every write fires OptionSet (ours and other plugins' handlers).
+---@param name string
+---@param value any
+---@param o vim.api.keyset.option
+local function set_option(name, value, o)
+  if api.nvim_get_option_value(name, o) ~= value then
+    api.nvim_set_option_value(name, value, o)
+  end
+end
+
 --- Open or move a float.
 ---@param w integer?
 ---@param buf integer
@@ -169,80 +229,93 @@ end
 -- Highlights -----------------------------------------------------------------------------------
 
 ---@class slop.context.Seg
----@field [1] integer row (float buffer)
+---@field [1] integer row (relative to the first row of its header; in the float buffer once placed)
 ---@field [2] integer col
 ---@field [3] integer end col
----@field [4] integer|string hl group
+---@field [4] integer|string|string[] hl group
 ---@field [5] integer priority
----@field [6] integer order
+---@field [6]? integer order
 
---- Highlight segments of source rows [srow, srow + #lines) mapped to float rows starting at `dst`.
+--- Add the part of the highlight (sr, sc) .. (er, ec) that lies on source rows [srow, srow + #lines) to `segs`.
+---@param segs slop.context.Seg[]
+---@param srow integer
+---@param lines string[]
+local function clip(segs, srow, lines, sr, sc, er, ec, hl, prio)
+  for row = math.max(sr, srow), math.min(er, srow + #lines - 1) do
+    local len = #lines[row - srow + 1]
+    local s = row == sr and sc or 0
+    local e = math.min(row == er and ec or len, len)
+    if e > s then
+      segs[#segs + 1] = { row - srow, s, e, hl, prio }
+    end
+  end
+end
+
+--- Treesitter captures of source rows [srow, srow + #lines): the buffer's own highlighter queries.
 ---@param src integer
 ---@param srow integer
 ---@param lines string[]
----@param dst integer
----@param segs slop.context.Seg[]
-local function collect(src, srow, lines, dst, segs)
+---@return slop.context.Seg[]
+local function captures(src, srow, lines)
+  local segs = {}
   local erow = srow + #lines -- exclusive
-  local function add(sr, sc, er, ec, hl, prio)
-    for row = math.max(sr, srow), math.min(er, erow - 1) do
-      local len = #lines[row - srow + 1]
-      local s = row == sr and sc or 0
-      local e = math.min(row == er and ec or len, len)
-      if e > s then
-        segs[#segs + 1] = { dst + row - srow, s, e, hl, prio, #segs }
-      end
-    end
-  end
-
-  -- treesitter: the buffer's own highlighter queries over the source rows
   local hl = vim.treesitter.highlighter.active[src]
-  if hl then
-    hl.tree:for_each_tree(function(tstree, ltree)
-      if not tstree then
-        return
-      end
-      local root = tstree:root()
-      local rsr, _, rer = root:range()
-      if rer < srow or rsr >= erow then
-        return
-      end
-      local ok, q = pcall(hl.get_query, hl, ltree:lang())
-      local query = ok and q and q:query()
-      if not query then
-        return
-      end
-      for id, node, metadata in query:iter_captures(root, src, srow, erow) do
-        local name = query.captures[id]
-        if name ~= "spell" and name ~= "nospell" then
-          local hlid = q:get_hl_from_capture(id)
-          if hlid and hlid ~= 0 then
-            local r = vim.treesitter.get_range(node, src, metadata[id])
-            local prio = tonumber(metadata.priority or (metadata[id] and metadata[id].priority))
-              or vim.hl.priorities.treesitter
-            add(r[1], r[2], r[4], r[5], hlid, prio)
-          end
+  if not hl then
+    return segs
+  end
+  hl.tree:for_each_tree(function(tstree, ltree)
+    if not tstree then
+      return
+    end
+    local root = tstree:root()
+    local rsr, _, rer = root:range()
+    if rer < srow or rsr >= erow then
+      return
+    end
+    local ok, q = pcall(hl.get_query, hl, ltree:lang())
+    local query = ok and q and q:query()
+    if not query then
+      return
+    end
+    for id, node, metadata in query:iter_captures(root, src, srow, erow) do
+      local name = query.captures[id]
+      if name ~= "spell" and name ~= "nospell" then
+        local hlid = q:get_hl_from_capture(id)
+        if hlid and hlid ~= 0 then
+          local r = vim.treesitter.get_range(node, src, metadata[id])
+          local prio = tonumber(metadata.priority or (metadata[id] and metadata[id].priority))
+            or vim.hl.priorities.treesitter
+          clip(segs, srow, lines, r[1], r[2], r[4], r[5], hlid, prio)
         end
       end
-    end)
-  end
+    end
+  end)
+  return segs
+end
 
-  -- extmark highlights of every namespace (semantic tokens, diagnostics, other plugins)
+--- Extmark highlights of every namespace on those rows (semantic tokens, diagnostics, other plugins).
+---@param src integer
+---@param srow integer
+---@param lines string[]
+---@return slop.context.Seg[]
+local function marks(src, srow, lines)
+  local segs = {}
   local own = ns()
-  local ok, marks = pcall(
+  local ok, found = pcall(
     api.nvim_buf_get_extmarks,
     src,
     -1,
     { srow, 0 },
-    { erow - 1, -1 },
+    { srow + #lines - 1, -1 },
     { details = true, overlap = true, type = "highlight" }
   )
-  for _, m in ipairs(ok and marks or {}) do
+  for _, m in ipairs(ok and found or {}) do
     local d = m[4]
     if d.hl_group and d.ns_id ~= own and not d.invalid and d.end_row then
-      add(m[2], m[3], d.end_row, d.end_col or 0, d.hl_group, d.priority or 4096)
+      clip(segs, srow, lines, m[2], m[3], d.end_row, d.end_col or 0, d.hl_group, d.priority or 4096)
     end
   end
+  return segs
 end
 
 --- Set the collected segments on `buf`, re-ranked by (priority, order) so equal priorities stay deterministic.
@@ -279,6 +352,17 @@ end
 
 -- Gutter ---------------------------------------------------------------------------------------
 
+--- The relative number Neovim shows for `lnum`: the count `k` / `j` needs to get there, so a closed fold between
+--- that line and the cursor counts as one line (v:relnum; plain `|lnum - cursor|` overshoots by the folded lines).
+---@param win integer
+---@param lnum integer
+---@param cursor integer
+---@return integer
+local function relnum(win, lnum, cursor)
+  local ok, res = pcall(api.nvim_eval_statusline, "%{v:relnum}", { winid = win, use_statuscol_lnum = lnum })
+  return ok and res and tonumber(res.str) or math.abs(lnum - cursor)
+end
+
 --- Gutter text (+ highlights) of one source line, `width` cells wide.
 ---@param win integer
 ---@param lnum integer
@@ -312,7 +396,7 @@ local function gutter_line(win, lnum, cursor, width)
   end
   local num = ""
   if wo.relativenumber and lnum ~= cursor then
-    num = tostring(math.abs(lnum - cursor))
+    num = tostring(relnum(win, lnum, cursor))
   elseif wo.number or wo.relativenumber then
     num = tostring(lnum)
   end
@@ -336,108 +420,83 @@ local function leftcol(win)
   end)
 end
 
---- Draw `groups` over `win`.
----@param win integer
----@param info vim.fn.getwininfo.ret.item
+--- Fill the text float buffer: the source rows of every group and their highlights. The treesitter captures of a
+--- header are copied once and kept until its row or text changes (`force == true`: copied again): the copy is a
+--- query over the tree, and that is what made every redraw cost 40 ms in a 50k-field table.
+---@param st slop.context.WinState
+---@param src integer
 ---@param groups slop.context.Group[]
----@param height integer
----@param force? boolean
-local function draw(win, info, groups, height, force)
+---@param rows string[][]  source lines per group
+---@param force? boolean|string
+local function fill_text(st, src, groups, rows, force)
   local cfg = assert(S.cfg)
-  local src = info.bufnr
-  local width = info.width - info.textoff
-  if width <= 0 then
-    M.close(win)
-    return
-  end
-  local gutter = cfg.line_numbers and info.textoff > 0
-  local cursor = api.nvim_win_get_cursor(win)[1]
-  local lc = leftcol(win)
-  local parts = {
-    src,
-    api.nvim_buf_get_changedtick(src),
-    width,
-    info.textoff,
-    lc,
-    tostring(cfg.separator),
-    tostring(gutter),
-    vim.bo[src].tabstop,
-  }
-  if gutter and (vim.wo[win].relativenumber or vim.wo[win].statuscolumn ~= "") then
-    parts[#parts + 1] = cursor
-  end
-  for _, g in ipairs(groups) do
-    parts[#parts + 1] = g.row .. "+" .. g.rows
-  end
-  local key = table.concat(parts, ":")
-  local st = S.wins[win]
-  if not st then
-    st = { groups = {} }
-    S.wins[win] = st
-  end
-  st.groups = groups
-  if not force and st.key == key and valid_win(st.fwin) and (not gutter or valid_win(st.gwin)) then
-    return
-  end
-  st.key = key
-
-  -- text
   if not valid_buf(st.buf) then
     st.buf = scratch()
   end
   local buf = st.buf ---@cast buf integer
+  if st.src ~= src then
+    st.src, st.caps, st.ncaps, st.slow, st.slow_until = src, {}, 0, nil, nil
+  elseif force == true or not st.caps then
+    st.caps, st.ncaps = {}, 0
+  end
   local lines, segs, dst = {}, {}, 0
-  for _, g in ipairs(groups) do
-    local rows = api.nvim_buf_get_lines(src, g.row, g.row + g.rows, false)
-    vim.list_extend(lines, rows)
-    collect(src, g.row, rows, dst, segs)
-    dst = dst + #rows
+  local late, worst = false, 0
+  for i, g in ipairs(groups) do
+    local r = rows[i]
+    local key = g.row .. "\n" .. table.concat(r, "\n")
+    local cap = st.caps[key]
+    if not cap then
+      if force ~= true and st.slow_until and uv.now() < st.slow_until then
+        late = true -- too soon after a slow copy: the text now, its colors later
+      else
+        local t0 = uv.hrtime()
+        cap = { segs = captures(src, g.row, r), ms = 0 }
+        cap.ms = (uv.hrtime() - t0) / 1e6
+        if cap.ms > M.SLOW_MS then
+          st.slow_until = uv.now() + math.max(M.SLOW_PAUSE_MS, 20 * cap.ms)
+        end
+        if st.ncaps >= 64 then
+          st.caps, st.ncaps = {}, 0
+        end
+        st.caps[key], st.ncaps = cap, st.ncaps + 1
+      end
+    end
+    if cap then
+      worst = math.max(worst, cap.ms)
+      for _, s in ipairs(cap.segs) do
+        segs[#segs + 1] = { dst + s[1], s[2], s[3], s[4], s[5], #segs }
+      end
+    end
+    for _, s in ipairs(marks(src, g.row, r)) do
+      segs[#segs + 1] = { dst + s[1], s[2], s[3], s[4], s[5], #segs }
+    end
+    vim.list_extend(lines, r)
+    dst = dst + #r
+  end
+  st.slow = worst > M.SLOW_MS and worst or nil
+  if late and S.late then
+    S.late()
   end
   api.nvim_buf_clear_namespace(buf, ns(), 0, -1)
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].tabstop = vim.bo[src].tabstop
-  vim.bo[buf].vartabstop = vim.bo[src].vartabstop
+  set_option("tabstop", vim.bo[src].tabstop, { buf = buf })
+  set_option("vartabstop", vim.bo[src].vartabstop, { buf = buf })
   -- cloak (and core.secrets) treat the float like the file it shows
   vim.b[buf].slop_secret_path = require("slop.core.secrets").effective_path(src)
   apply(buf, segs)
   if not cfg.separator then
     bottom(buf, #lines - 1)
   end
-  local conf = {
-    relative = "win",
-    win = win,
-    row = 0,
-    col = info.textoff,
-    width = width,
-    height = height,
-    focusable = false,
-    zindex = cfg.zindex,
-    border = border(cfg),
-  }
-  st.fwin = place(
-    st.fwin,
-    buf,
-    conf,
-    "Normal:SlopContext,NormalNC:SlopContext,EndOfBuffer:SlopContext,FloatBorder:SlopContextSeparator"
-  )
-  if not st.fwin then
-    M.close(win)
-    return
-  end
-  local fo = { win = st.fwin }
-  api.nvim_set_option_value("list", vim.wo[win].list, fo)
-  api.nvim_set_option_value("listchars", vim.wo[win].listchars, fo)
-  local fwin = st.fwin
-  api.nvim_win_call(fwin, function()
-    vim.fn.winrestview({ topline = 1, lnum = 1, col = 0, leftcol = lc })
-  end)
+end
 
-  -- gutter
-  if not gutter then
-    close_win(st.gwin)
-    st.gwin = nil
-    return
-  end
+--- Fill the gutter float buffer: the number / sign columns of the context rows.
+---@param st slop.context.WinState
+---@param win integer
+---@param groups slop.context.Group[]
+---@param cursor integer
+---@param width integer
+local function fill_gutter(st, win, groups, cursor, width)
+  local cfg = assert(S.cfg)
   if not valid_buf(st.gbuf) then
     st.gbuf = scratch()
   end
@@ -445,7 +504,7 @@ local function draw(win, info, groups, height, force)
   local glines, ghls = {}, {}
   for _, g in ipairs(groups) do
     for lnum = g.row + 1, g.row + g.rows do
-      local text, hls = gutter_line(win, lnum, cursor, info.textoff)
+      local text, hls = gutter_line(win, lnum, cursor, width)
       glines[#glines + 1] = text
       ghls[#glines] = hls
     end
@@ -460,21 +519,145 @@ local function draw(win, info, groups, height, force)
   if not cfg.separator then
     bottom(gbuf, #glines - 1)
   end
-  conf.col, conf.width = 0, info.textoff
-  st.gwin = place(
-    st.gwin,
-    gbuf,
-    conf,
-    "Normal:SlopContextLineNumber,NormalNC:SlopContextLineNumber,EndOfBuffer:SlopContextLineNumber,"
-      .. "FloatBorder:SlopContextSeparator"
-  )
 end
+
+--- Draw `groups` over `win`. The two floats are redrawn independently, each only when what it shows changed: a
+--- cursor move with 'relativenumber' changes the numbers, not the text (and not its highlights).
+---@param win integer
+---@param info vim.fn.getwininfo.ret.item
+---@param groups slop.context.Group[]
+---@param height integer
+---@param force? boolean|string  true: redraw and copy the captures again; "soft": redraw with the captures kept
+local function draw(win, info, groups, height, force)
+  local cfg = assert(S.cfg)
+  local src = info.bufnr
+  local width = info.width - info.textoff
+  if width <= 0 then
+    M.close(win)
+    return
+  end
+  local gutter = cfg.line_numbers and info.textoff > 0
+  local cursor = api.nvim_win_get_cursor(win)[1]
+  local lc = leftcol(win)
+  local st = S.wins[win]
+  if not st then
+    st = { groups = {} }
+    S.wins[win] = st
+  end
+  st.groups = groups
+
+  -- the text is part of the key, not the buffer's changedtick: typing below the headers changes neither float
+  local rows, shape, text = {}, {}, {}
+  for i, g in ipairs(groups) do
+    rows[i] = api.nvim_buf_get_lines(src, g.row, g.row + g.rows, false)
+    shape[i] = g.row .. "+" .. g.rows
+    text[i] = table.concat(rows[i], "\n")
+  end
+  local layout = table.concat({ src, height, info.textoff, tostring(cfg.separator), table.concat(shape, ",") }, ":")
+  local conf = {
+    relative = "win",
+    win = win,
+    row = 0,
+    col = info.textoff,
+    width = width,
+    height = height,
+    focusable = false,
+    zindex = cfg.zindex,
+    border = border(cfg),
+  }
+
+  -- text
+  local tkey = table.concat({ layout, width, lc, vim.bo[src].tabstop, table.concat(text, "\n") }, ":")
+  if force or st.tkey ~= tkey or not valid_win(st.fwin) then
+    st.tkey = nil
+    fill_text(st, src, groups, rows, force)
+    st.fwin = place(
+      st.fwin,
+      st.buf,
+      conf,
+      "Normal:SlopContext,NormalNC:SlopContext,EndOfBuffer:SlopContext,FloatBorder:SlopContextSeparator"
+    )
+    if not st.fwin then
+      M.close(win)
+      return
+    end
+    local fo = { win = st.fwin }
+    set_option("list", vim.wo[win].list, fo)
+    set_option("listchars", vim.wo[win].listchars, fo)
+    api.nvim_win_call(st.fwin, function()
+      vim.fn.winrestview({ topline = 1, lnum = 1, col = 0, leftcol = lc })
+    end)
+    st.tkey = tkey
+  end
+
+  -- gutter
+  if not gutter then
+    if close_win(st.gwin) then
+      st.gwin = nil
+    end
+    st.gkey = nil
+    return
+  end
+  local moving = vim.wo[win].relativenumber or vim.wo[win].statuscolumn ~= ""
+  local gkey = layout .. ":" .. (moving and cursor or "")
+  if force or st.gkey ~= gkey or not valid_win(st.gwin) then
+    st.gkey = nil
+    fill_gutter(st, win, groups, cursor, info.textoff)
+    conf.col, conf.width = 0, info.textoff
+    st.gwin = place(
+      st.gwin,
+      st.gbuf,
+      conf,
+      "Normal:SlopContextLineNumber,NormalNC:SlopContextLineNumber,EndOfBuffer:SlopContextLineNumber,"
+        .. "FloatBorder:SlopContextSeparator"
+    )
+    st.gkey = st.gwin and gkey or nil
+  end
+end
+
+--- The parse an update waited for is done: update (once, however many updates waited).
+local function parsed()
+  if S.announced then
+    return
+  end
+  S.announced = true
+  vim.schedule(function()
+    S.announced = false
+    if S.cfg then
+      M.update()
+    end
+  end)
+end
+
+--- While a command line is typed Neovim draws the windows only when the command line asks for it ('incsearch'
+--- does, before CmdlineChanged): a float changed from there would show on the next key at the earliest.
+local function show_now()
+  if api.nvim_get_mode().mode:sub(1, 1) == "c" then
+    if not pcall(api.nvim__redraw, { flush = true }) then
+      pcall(vim.cmd, "redraw")
+    end
+  end
+end
+
+local update
 
 --- Recompute and redraw the context of `win` (default: current window).
 ---@param win? integer
----@param force? boolean  redraw even when nothing changed (highlights may have)
-function M.update(win, force)
-  win = (win == nil or win == 0) and api.nvim_get_current_win() or win
+---@param force? boolean|string  redraw even when nothing changed: true = the highlights may have (the treesitter
+---  captures are copied again), "soft" = only the extmark highlights may have
+---@param sync? boolean  parse an outdated tree now instead of in the background (see scopes.parser)
+function M.update(win, force, sync)
+  update(win, force, sync)
+  show_now()
+end
+
+---@param win? integer
+---@param force? boolean|string
+---@param sync? boolean
+function update(win, force, sync)
+  local current = win == nil or win == 0
+  win = current and api.nvim_get_current_win() or win
+  sweep(current and win or nil)
   if M.hidden(win) then
     M.close(win)
     return
@@ -484,11 +667,26 @@ function M.update(win, force)
   if not info then
     return
   end
+  if S.pending ~= nil then
+    -- the update that waited for the parse wanted this much (true beats "soft")
+    force = (force == true or S.pending == true) and true or force or S.pending
+    S.pending = nil
+  end
   local limit = info.height - 1 - (cfg.separator and 1 or 0)
-  local ok, groups, height = pcall(scopes().compute, win, cfg, limit)
+  local ok, groups, height = pcall(scopes().compute, win, cfg, limit, not sync and parsed or nil)
   if not ok then
     log().debug("compute: %s", groups)
     M.close(win)
+    return
+  end
+  if groups == false then
+    -- the buffer is being parsed: what is shown stays (while typing in a scope its context does not change),
+    -- unless it would cover the cursor line now
+    S.pending = force or false
+    local st = S.wins[win]
+    if st and valid_win(st.fwin) and api.nvim_win_get_height(st.fwin) > height then
+      M.close(win)
+    end
     return
   end
   if not groups or height == 0 then
@@ -519,12 +717,20 @@ end
 --- Leading + trailing throttle of M.update(current window): runs at once unless it ran within THROTTLE_MS, else
 --- once at the end of the interval. The last request always runs.
 function M.request()
-  local now = uv.now()
   local timer = S.timer
   if timer and timer:is_active() then
     return
   end
+  local now = uv.now()
   local wait = S.last + M.THROTTLE_MS - now
+  -- After a text change never at once: a typed character asks twice (CursorMovedI, TextChangedI) and the tree is
+  -- outdated until the redraw that follows, in which the highlighter starts parsing. One update per key, after it.
+  local buf = api.nvim_get_current_buf()
+  local tick = api.nvim_buf_get_changedtick(buf)
+  if S.seen_buf == buf and S.seen_tick ~= tick then
+    wait = math.max(wait, M.THROTTLE_MS)
+  end
+  S.seen_buf, S.seen_tick = buf, tick
   if wait <= 0 then
     S.last = now
     M.update()
@@ -569,12 +775,23 @@ function M.start(cfg)
       vim.tbl_extend("force", { group = group, desc = "slop: context", callback = fn }, opts or {})
     )
   end
-  au({ "CursorMoved", "CursorMovedI", "WinScrolled", "TextChanged", "TextChangedI" }, function()
+  au({ "CursorMoved", "CursorMovedI", "WinScrolled" }, function()
     M.request()
+  end)
+  au({ "TextChanged", "TextChangedI" }, function()
+    M.request()
+    if S.recolor then
+      S.recolor()
+    end
   end)
   au({ "BufEnter", "WinEnter", "WinResized", "VimResized", "BufReadPost", "BufNewFile" }, function()
     vim.schedule(M.request)
   end)
+  -- 'incsearch' moves the view (and the cursor, to the match) while a pattern is typed, without CursorMoved or
+  -- WinScrolled: the float kept the header of the function the search started in over the previewed text
+  au({ "CmdlineChanged", "CmdlineLeave" }, function()
+    vim.schedule(M.request)
+  end, { pattern = { "/", "\\?" } })
   local function forced()
     vim.schedule(function()
       if S.cfg then
@@ -603,6 +820,7 @@ function M.start(cfg)
       "list",
       "listchars",
       "tabstop",
+      "vartabstop",
       "wrap",
     },
   })
@@ -611,13 +829,28 @@ function M.start(cfg)
   end)
   au("WinClosed", function(ev)
     local w = tonumber(ev.match)
-    if w then
+    if not w then
+      return
+    end
+    if S.wins[w] then
       M.free(w)
+      return
+    end
+    if S.closing then
+      return
+    end
+    -- one of the floats, closed from outside (`:only`, <C-w>o, a "close all floats" mapping): nothing else would
+    -- bring the context back before the cursor moves
+    for _, st in pairs(S.wins) do
+      if st.fwin == w or st.gwin == w then
+        vim.schedule(M.request)
+        return
+      end
     end
   end)
   S.tokens = S.tokens or util.debounce(function()
     if S.cfg then
-      M.update(nil, true)
+      M.update(nil, "soft")
     end
   end, 100)
   -- highlight extmarks of the source rows that change without a text change (the redraw key would skip them)
@@ -626,6 +859,20 @@ function M.start(cfg)
       S.tokens()
     end
   end)
+  -- a text change elsewhere can change how a shown header is highlighted (an unclosed string or comment above
+  -- it): its captures are copied again once typing pauses, unless that copy is slow (see M.SLOW_MS)
+  S.recolor = S.recolor
+    or util.debounce(function()
+      local st = S.wins[api.nvim_get_current_win()]
+      if S.cfg and st and valid_win(st.fwin) and not st.slow then
+        M.update(nil, true)
+      end
+    end, M.RECOLOR_MS)
+  S.late = S.late or util.debounce(function()
+    if S.cfg then
+      M.update(nil, "soft")
+    end
+  end, M.SLOW_PAUSE_MS)
   vim.schedule(function()
     if S.cfg then
       M.update()
@@ -637,7 +884,7 @@ end
 function M.reconfigure(cfg)
   S.cfg = cfg
   for _, st in pairs(S.wins) do
-    st.key = nil
+    st.tkey, st.gkey = nil, nil
   end
   M.update()
 end
@@ -653,12 +900,15 @@ function M.stop()
     end
     S.timer = nil
   end
-  if S.tokens then
-    S.tokens:close()
-    S.tokens = nil
+  for _, name in ipairs({ "tokens", "recolor", "late" }) do
+    if S[name] then
+      S[name]:close()
+      S[name] = nil
+    end
   end
   pcall(api.nvim_del_augroup_by_name, "slop.context")
   S.cfg, S.enabled, S.last = nil, true, 0
+  S.seen_buf, S.seen_tick, S.pending = nil, nil, nil
 end
 
 return M

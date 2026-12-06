@@ -46,11 +46,12 @@ function api.is_enabled()
   return state.cfg ~= nil and render()._state.enabled
 end
 
---- Recompute and redraw the context of `win` (default current window).
+--- Recompute and redraw the context of `win` (default current window), now: an outdated tree is parsed at once
+--- (the updates that follow events leave that to the background).
 ---@param win? integer
 function api.refresh(win)
   if ready() then
-    render().update(win, true)
+    render().update(win, true, true)
   end
 end
 
@@ -84,6 +85,10 @@ function api.go_to_context(depth)
   end
   vim.cmd("normal! m'")
   vim.api.nvim_win_set_cursor(win, { target.row + 1, target.col })
+  -- like `[{` ('foldopen' has "block" by default): not onto a closed fold that hides the scope's first line
+  if vim.o.foldopen:find("block", 1, true) or vim.o.foldopen:find("all", 1, true) then
+    vim.cmd("normal! zv")
+  end
   return true
 end
 

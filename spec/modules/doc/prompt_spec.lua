@@ -94,6 +94,66 @@ describe("doc prompt", function()
       assert.are.same({ "    r'''Add \\d.'''" }, prompt.parse("r'''Add \\d.'''", t, code))
     end)
 
+    it("python: an updated docstring may keep lines of the old one (the model is told to keep them)", function()
+      local t = target({ docstring = true, indent = "    " })
+      local one = { "def area(w, h):", '    """Return the area."""', "    return w * h" }
+      local multi = { "def area(w, h):", '    """', "    Return the area.", '    """', "    return w * h" }
+      local new = '"""Return the area.\n\nArgs:\n    w: Width.\n"""'
+      local want = { '    """Return the area.', "", "    Args:", "        w: Width.", '    """' }
+      -- the kept summary line is a line of the item (its old docstring): it is no echo of the code
+      assert.are.same(want, prompt.parse(new, t, one))
+      assert.are.same(want, prompt.parse("```python\ndef area(w, h):\n" .. new .. "\n```", t, one))
+      assert.are.same({ '    """Return the area."""' }, prompt.parse('"""Return the area."""', t, one))
+      -- quotes on their own line: the opening `"""` equals the old closing line
+      assert.are.same(
+        { '    """', "    Compute the area.", '    """' },
+        prompt.parse('"""\nCompute the area.\n"""', t, multi)
+      )
+    end)
+
+    it("a doc may hold fenced examples of its own: the wrapping fence ends at the last one", function()
+      local t = target({ docstring = true, indent = "    " })
+      local code = { "def area(w, h):", "    return w * h" }
+      local doc = '"""Return the area.\n\nExample:\n    ```python\n    area(2, 3)\n    ```\n"""'
+      local want = {
+        '    """Return the area.',
+        "",
+        "    Example:",
+        "        ```python",
+        "        area(2, 3)",
+        "        ```",
+        '    """',
+      }
+      assert.are.same(want, prompt.parse("```python\n" .. doc .. "\n```", t, code))
+      assert.are.same(want, prompt.parse(doc, t, code), "no wrapper: the first fence is the doc's own")
+      -- a block comment without ` * ` leaders
+      local c = "/**\n   Return the area.\n\n   ```c\n   area(2, 3);\n   ```\n */"
+      assert.are.same(
+        { "/**", "   Return the area.", "", "   ```c", "   area(2, 3);", "   ```", " */" },
+        prompt.parse(c, target({ indent = "" }), { "int area(int w, int h);" }, langs.syntax.c)
+      )
+      -- prose and a second fenced block after the answer are still dropped
+      assert.are.same(
+        { "  ---Add." },
+        prompt.parse("```lua\n---Add.\n```\nUsage:\n```lua\nadd(1, 2)\n```", target(), LUA_CODE, langs.syntax.lua)
+      )
+    end)
+
+    it("empty lines between line comments become a bare leader line (one block above the item)", function()
+      assert.are.same(
+        { "  ---Adds two numbers.", "  ---", "  ---@param a number" },
+        prompt.parse("---Adds two numbers.\n\n\n---@param a number", target(), LUA_CODE, langs.syntax.lua)
+      )
+      assert.are.same(
+        { "// Sum adds.", "//", "// It never fails." },
+        prompt.parse("// Sum adds.\n\n// It never fails.", target({ indent = "" }), {}, langs.syntax.go)
+      )
+      -- code after an empty line still is code
+      local lines, err = prompt.parse("---Add.\n\nprint('hi')", target(), LUA_CODE, langs.syntax.lua)
+      assert.is_nil(lines)
+      assert.matches("code after the comment", err)
+    end)
+
     it("python: non-docstring answers are rejected", function()
       local t = target({ docstring = true, indent = "    " })
       local lines, err = prompt.parse("# Add a and b", t, {})

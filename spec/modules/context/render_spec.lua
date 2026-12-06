@@ -559,6 +559,226 @@ describe("context render", function()
     assert.matches("^E>%s*3%s*$", gutter_lines()[1])
   end)
 
+  it("a host window closed without WinClosed / left without WinLeave does not keep its floats", function()
+    open(LUA, "lua")
+    local R = require("slop.modules.context.render")
+    local first = api.nvim_get_current_win()
+    view(15, 25, 4)
+    local ffloat = wstate().fwin
+    -- left without WinLeave: only the current window shows a context
+    vim.cmd("noautocmd vsplit")
+    local other = api.nvim_get_current_win()
+    assert.is_true(api.nvim_win_is_valid(ffloat), "(no WinLeave: still there)")
+    view(15, 25, 4)
+    assert.is_false(api.nvim_win_is_valid(ffloat), "the float of the window that was left is closed")
+    local st = wstate()
+    local fwin, gwin, fbuf, gbuf = st.fwin, st.gwin, st.buf, st.gbuf
+    assert.is_true(api.nvim_win_is_valid(fwin) and api.nvim_win_is_valid(gwin))
+    -- closed without WinClosed (`:noautocmd`, 'eventignore', a close from inside another plugin's autocmd)
+    vim.cmd("noautocmd close")
+    assert.equal(first, api.nvim_get_current_win())
+    assert.is_true(api.nvim_win_is_valid(fwin), "(nothing told the module yet)")
+    vim.fn.winrestview({ topline = 1, lnum = 1 })
+    api.nvim_exec_autocmds("WinScrolled", { pattern = tostring(first) })
+    vim.wait(200, function()
+      return not api.nvim_win_is_valid(fwin)
+    end)
+    assert.is_false(api.nvim_win_is_valid(fwin), "orphaned text float closed by the next update")
+    assert.is_false(api.nvim_win_is_valid(gwin), "orphaned gutter float closed")
+    assert.is_false(api.nvim_buf_is_valid(fbuf) or api.nvim_buf_is_valid(gbuf), "their buffers are deleted")
+    assert.is_nil(R._state.wins[other], "state of the closed window freed")
+  end)
+
+  it("floats closed from outside (:only) come back without a cursor move", function()
+    open(LUA, "lua")
+    view(15, 25, 4)
+    local fwin = wstate().fwin
+    vim.wait(100) -- what open() and view() queued
+    -- (nothing else may ask for an update here: in a real UI nothing does until the cursor moves)
+    vim.o.eventignore = "CursorMoved,WinScrolled,WinResized,BufEnter,WinEnter"
+    local ok, err = pcall(function()
+      vim.cmd("only") -- closes every other window of the tab page, floats included
+      assert.is_false(api.nvim_win_is_valid(fwin))
+      assert.is_true(vim.wait(500, function()
+        return #float_lines() == 3
+      end, 10))
+      assert.are.same({ { row = 2, col = 0, rows = 2 }, { row = 4, col = 2, rows = 1 } }, ctx.contexts())
+    end)
+    vim.o.eventignore = ""
+    assert.is_true(ok, err)
+  end)
+
+  it("gutter: relative numbers count a closed fold as one line, like `k` does", function()
+    open(LUA, "lua")
+    vim.wo.relativenumber = true
+    vim.wo.foldmethod = "manual"
+    vim.cmd("8,17fold") -- ten lines between the headers and the cursor
+    view(20, 30, 4)
+    assert.are.same({ "function M.outer(a,", "  b)", "  if a then" }, float_lines())
+    -- 30 - 3 = 27 lines up, nine of them inside the fold
+    assert.are.same({ " 18 ", " 17 ", " 16 " }, gutter_lines())
+    vim.cmd("normal! 18k")
+    assert.equal(3, api.nvim_win_get_cursor(0)[1])
+  end)
+
+  it("typing: one update per key, no synchronous parse, floats untouched while the headers stay the same", function()
+    local buf = open(LUA, "lua")
+    vim.wo.relativenumber = true
+    view(15, 25, 4)
+    local R = require("slop.modules.context.render")
+    local st = wstate()
+    local parser = vim.treesitter.get_parser(buf)
+    local parses, orig_parse = {}, parser.parse
+    parser.parse = function(self, range, on_parse)
+      parses[#parses + 1] = on_parse and "async" or "sync"
+      return orig_parse(self, range, on_parse)
+    end
+    local updates, orig_update = 0, R.update
+    R.update = function(...)
+      updates = updates + 1
+      return orig_update(...)
+    end
+    local ok, err = pcall(function()
+      vim.wait(100) -- what open() and view() queued
+      updates, parses = 0, {}
+      local text_tick, gutter_tick = api.nvim_buf_get_changedtick(st.buf), api.nvim_buf_get_changedtick(st.gbuf)
+      -- a character typed on the cursor line: CursorMovedI and TextChangedI both fire
+      api.nvim_buf_set_text(buf, 24, 4, 24, 4, { "x" })
+      api.nvim_exec_autocmds("CursorMovedI", {})
+      api.nvim_exec_autocmds("TextChangedI", {})
+      R._state.recolor:cancel() -- (once typing pauses the captures are copied again: not what is looked at here)
+      assert.equal(0, updates, "not at once: the tree is outdated until the redraw that follows")
+      vim.wait(R.THROTTLE_MS + 60)
+      -- one update for the key (a second one only if the background parse was not done by then)
+      assert.truthy(updates == 1 or updates == 2, "updates: " .. updates)
+      assert.is_nil(vim.tbl_contains(parses, "sync") or nil, "parsed synchronously: " .. vim.inspect(parses))
+      assert.are.same({ "function M.outer(a,", "  b)", "  if a then" }, float_lines())
+      assert.equal(text_tick, api.nvim_buf_get_changedtick(st.buf), "the text float was rewritten")
+      assert.equal(gutter_tick, api.nvim_buf_get_changedtick(st.gbuf), "the gutter float was rewritten")
+      -- a cursor move with 'relativenumber': new numbers, the same text (and no highlights copied again)
+      api.nvim_win_set_cursor(0, { 26, 4 })
+      api.nvim_exec_autocmds("CursorMoved", {})
+      vim.wait(R.THROTTLE_MS + 60)
+      assert.are.same({ " 23 ", " 22 ", " 21 " }, gutter_lines())
+      assert.equal(text_tick, api.nvim_buf_get_changedtick(st.buf), "the text float was rewritten for a cursor move")
+      -- a header line that changes is drawn again
+      api.nvim_buf_set_text(buf, 4, 6, 4, 6, { "bc" })
+      api.nvim_exec_autocmds("TextChanged", {})
+      vim.wait(1000, function()
+        return float_lines()[3] == "  if abc then"
+      end, 10)
+      assert.are.same({ "function M.outer(a,", "  b)", "  if abc then" }, float_lines())
+      -- once typing pauses the captures are copied again: text elsewhere can change how a header is highlighted
+      R._state.recolor:cancel()
+      text_tick = api.nvim_buf_get_changedtick(st.buf)
+      api.nvim_buf_set_text(buf, 24, 4, 24, 4, { "y" })
+      api.nvim_exec_autocmds("TextChanged", {})
+      assert.is_true(R._state.recolor:pending())
+      R._state.recolor:flush()
+      assert.is_true(vim.wait(1000, function()
+        return api.nvim_buf_get_changedtick(st.buf) > text_tick
+      end, 10))
+    end)
+    R.update = orig_update
+    parser.parse = nil
+    assert.is_true(ok, err)
+  end)
+
+  it("after a slow copy of captures a new header is drawn at once, colored later; cached ones keep theirs", function()
+    local R = require("slop.modules.context.render")
+    R.SLOW_MS, R.SLOW_PAUSE_MS = -1, 300 -- every copy counts as slow (really: a header on a node with 50k children)
+    open(LUA, "lua")
+    local function captured(row)
+      local n = 0
+      for _, m in ipairs(api.nvim_buf_get_extmarks(wstate().buf, -1, { row, 0 }, { row, -1 }, { details = true })) do
+        n = n + (tostring(m[4].hl_group):sub(1, 1) == "@" and 1 or 0)
+      end
+      return n
+    end
+    view(15, 25, 4)
+    vim.wait(100) -- what open() queued (FileType, OptionSet: forced, they copy whatever it costs)
+    view(15, 25, 4)
+    assert.are.same({ "function M.outer(a,", "  b)", "  if a then" }, float_lines())
+    assert.truthy(captured(0) > 0 and captured(2) > 0)
+    assert.truthy(wstate().slow, "(the copy counted as slow)")
+    -- into the `for` loop: one header is new
+    vim.fn.winrestview({ topline = 40, lnum = 45, col = 6 })
+    R.update()
+    assert.are.same({ "  if a then", "    for i = 1, 3 do" }, float_lines())
+    assert.truthy(captured(0) > 0, "the header that was copied before keeps its captures")
+    assert.equal(0, captured(1), "no second slow copy right away")
+    assert.is_true(vim.wait(1000, function()
+      return captured(1) > 0
+    end, 10), "its colors follow after the pause")
+    vim.wait(R.SLOW_PAUSE_MS + 60)
+    -- typing does not copy the captures of slow headers again (only what changed is drawn)
+    local tick = api.nvim_buf_get_changedtick(wstate().buf)
+    api.nvim_buf_set_text(api.nvim_get_current_buf(), 44, 6, 44, 6, { "x" })
+    api.nvim_exec_autocmds("TextChanged", {})
+    vim.wait(R.RECOLOR_MS + 150)
+    assert.equal(tick, api.nvim_buf_get_changedtick(wstate().buf))
+  end)
+
+  it("while the buffer is being parsed the context stays, unless it would cover the cursor line", function()
+    local buf = open(LUA, "lua")
+    view(15, 25, 4)
+    assert.equal(3, #float_lines())
+    local R = require("slop.modules.context.render")
+    local parser = vim.treesitter.get_parser(buf)
+    local held
+    parser.parse = function(_, _, on_parse)
+      held = on_parse -- a parse that takes longer than its first slice
+      return nil
+    end
+    local ok, err = pcall(function()
+      api.nvim_buf_set_text(buf, 24, 4, 24, 4, { "x" }) -- outdates the tree
+      R.update()
+      assert.is_not_nil(held, "asked to be told when the parse is done")
+      assert.equal(3, #float_lines(), "kept as it was")
+      -- the cursor line now is the second screen row: three context rows would cover it
+      vim.fn.winrestview({ topline = 15, lnum = 16, col = 4 })
+      R.update()
+      assert.are.same({}, float_lines())
+      -- the parse is done
+      parser.parse = nil
+      parser:parse({ { 14, 40 } })
+      held(nil)
+      assert.is_true(vim.wait(500, function()
+        return #float_lines() == 1
+      end, 10))
+      assert.are.same({ "  if a then" }, float_lines())
+    end)
+    parser.parse = nil
+    assert.is_true(ok, err)
+  end)
+
+  it("a search typed with 'incsearch' updates the context (CmdlineChanged, CmdlineLeave)", function()
+    open(LUA, "lua")
+    view(15, 25, 4)
+    local R = require("slop.modules.context.render")
+    local updates, orig_update = 0, R.update
+    R.update = function(...)
+      updates = updates + 1
+      return orig_update(...)
+    end
+    local ok, err = pcall(function()
+      vim.wait(100)
+      for _, ev in ipairs({ { "CmdlineChanged", "/" }, { "CmdlineLeave", "?" } }) do
+        updates = 0
+        api.nvim_exec_autocmds(ev[1], { pattern = ev[2] })
+        vim.wait(R.THROTTLE_MS + 60)
+        assert.equal(1, updates, ev[1] .. " " .. ev[2])
+      end
+      -- other command lines do not ask
+      updates = 0
+      api.nvim_exec_autocmds("CmdlineChanged", { pattern = ":" })
+      vim.wait(R.THROTTLE_MS + 60)
+      assert.equal(0, updates)
+    end)
+    R.update = orig_update
+    assert.is_true(ok, err)
+  end)
+
   it("go_to_context climbs scopes (count = depth), with a jumplist entry", function()
     open(LUA, "lua")
     vim.fn.winrestview({ topline = 40, lnum = 45, col = 6 })
@@ -574,6 +794,14 @@ describe("context render", function()
     assert.is_false(ctx.go_to_context(), "nothing above the outermost scope")
     -- <Plug> mapping exists, no default lhs
     assert.truthy(vim.fn.maparg("<Plug>(slop-context-jump)", "n") ~= "")
+    -- a target inside a closed fold: the fold opens ('foldopen' has "block", as for `[{`)
+    vim.wo.foldmethod = "manual"
+    vim.cmd("28,32fold")
+    api.nvim_win_set_cursor(0, { 45, 6 })
+    assert.equal(28, vim.fn.foldclosed(30))
+    assert.is_true(ctx.go_to_context())
+    assert.are.same({ 30, 4 }, api.nvim_win_get_cursor(0))
+    assert.equal(-1, vim.fn.foldclosed(30))
   end)
 
   it("cloak masks secrets in the float (it carries the source path)", function()

@@ -17,37 +17,56 @@ local api = vim.api
 ---@field header string[]                signature line(s) of the scope
 
 --- Node-type classification: first match wins. Patterns are matched against the full node type.
+--- The built-in ones are anchored at both ends, <head><tail>: the head names the construct, the tail says that the
+--- node DEFINES one. Prefixes alone ("^method", "^class", "^struct", "^enum_", "^function", "_function$") also
+--- matched what only mentions one: Java's `method_invocation` (every call), Rust's `struct_expression`,
+--- `enum_variant` and `function_modifiers`, C++'s `template_function` (a call target), CSS's `class_selector`.
 ---@type {[1]: string, [2]: string}[]
-M.kinds = {
-  { "^method", "method" },
-  { "_method$", "method" },
-  { "^constructor", "method" },
-  { "^function", "function" },
-  { "_function$", "function" },
-  { "^func_literal$", "function" },
-  { "^lambda", "function" },
-  { "^arrow_function$", "function" },
-  { "^closure_expression$", "function" },
-  { "^anonymous_function", "function" },
-  { "^local_function", "function" },
-  { "^def$", "function" },
-  { "^class", "class" },
-  { "^struct", "class" },
-  { "^interface", "class" },
-  { "^impl_item$", "class" },
-  { "^trait_item$", "class" },
-  { "^enum_", "class" },
-  { "^object_declaration$", "class" },
-  { "^module$", "class" },
-  { "^namespace", "class" },
-  { "^type_declaration$", "class" },
-}
+M.kinds = {}
+
+---@param kind string
+---@param heads string[]
+---@param tails string[]
+local function kinds(kind, heads, tails)
+  for _, head in ipairs(heads) do
+    for _, tail in ipairs(tails) do
+      M.kinds[#M.kinds + 1] = { "^" .. head .. tail .. "$", kind }
+    end
+  end
+end
+
+kinds("method", { "method", "singleton_method" }, { "", "_declaration", "_definition", "_elem", "_spec" })
+kinds("method", { "constructor", "compact_constructor" }, { "_declaration", "_definition" })
+kinds("method", { "secondary_constructor" }, { "" })
+kinds("function", {
+  "function",
+  "local_function",
+  "generator_function",
+  "arrow_function",
+  "anonymous_function",
+  "short_function",
+  "protocol_function",
+}, { "", "_declaration", "_definition", "_item", "_expression", "_statement", "_literal", "_clause" })
+kinds("function", { "anonymous_function_creation_expression", "func_literal", "closure_expression", "def" }, { "" })
+kinds("function", { "lambda" }, { "", "_expression", "_literal" })
+kinds(
+  "class",
+  { "class", "abstract_class" },
+  { "", "_declaration", "_definition", "_specifier", "_interface", "_implementation" }
+)
+kinds("class", { "struct", "interface" }, { "", "_declaration", "_definition", "_item", "_specifier" })
+kinds("class", { "enum" }, { "_declaration", "_definition", "_item", "_specifier" })
+kinds("class", { "namespace" }, { "_declaration", "_definition" })
+kinds("class", { "impl_item", "trait_item", "object_declaration", "module", "type_declaration" }, { "" })
 
 -- node types that look like scopes but aren't (calls, parameters, names, bodies)
 local NOT_SCOPE = { "call", "parameter", "argument", "name", "identifier", "body", "type_identifier", "signature" }
 -- parts of a scope's header or type references, matched against the end of the type: C `function_declarator`,
 -- Lua `M:name` (`method_index_expression`), JS `class_heritage`, Go/TS `function_type`, struct fields
 local NOT_SCOPE_SUFFIX = { "_declarator$", "_index_expression$", "_heritage$", "_type$", "_field$" }
+-- per language: a definition's type in most grammars, a part of one here (Vim script: `function_declaration` is
+-- the `Name(args)` of a `function_definition`)
+local NOT_SCOPE_LANG = { vim = { function_declaration = true } }
 
 --- Body-ish child node types (header stops where the body starts).
 local BODY = {
@@ -71,9 +90,14 @@ local function bufnr(buf)
   return (buf == nil or buf == 0) and api.nvim_get_current_buf() or buf
 end
 
+--- Scope kind of a node type ("function" | "method" | "class"), nil when it is none.
 ---@param t string
+---@param lang? string  parser language of the node (some types are a scope in one grammar and a part of one in another)
 ---@return string?
-function M.classify(t)
+function M.classify(t, lang)
+  if lang and NOT_SCOPE_LANG[lang] and NOT_SCOPE_LANG[lang][t] then
+    return nil
+  end
   for _, bad in ipairs(NOT_SCOPE) do
     if t:find(bad, 1, true) and not t:match("_definition$") and not t:match("_declaration$") then
       return nil
@@ -113,18 +137,43 @@ function M.has_parser(buf)
   return M.lang(buf) ~= nil
 end
 
---- Parser of `buf`, parsed (root tree + the injections at `row`/`col` only: a full parse re-parses every injection
---- of the buffer on each call).
+--- The rows to parse for a lookup at `row`: what the buffer's treesitter highlighter parses on every redraw
+--- (w0-1 .. w$+1 of each window of the tabpage showing `buf`, highlighter.lua `_on_start`), plus `row` if none of
+--- them shows it. A partial LanguageTree:parse() drops the injected regions outside its range (0.12, see
+--- included_regions()): any other range (a single cell at the cursor, say) made the highlighter re-create and
+--- re-parse every injected tree in view after each edit.
 ---@param buf integer
 ---@param row integer
----@param col integer
+---@return {[1]: integer, [2]: integer}[]  sorted by start row
+function M.parse_ranges(buf, row)
+  local ranges, shown = {}, false
+  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+    if api.nvim_win_get_buf(w) == buf then
+      local first, last = vim.fn.line("w0", w) - 1, vim.fn.line("w$", w) + 1
+      ranges[#ranges + 1] = { first, last }
+      shown = shown or (row >= first and row <= last)
+    end
+  end
+  if not shown then
+    ranges[#ranges + 1] = { row, row + 1 }
+  end
+  table.sort(ranges, function(a, b)
+    return a[1] < b[1]
+  end)
+  return ranges
+end
+
+--- Parser of `buf`, parsed: the root tree + the injections in view and at `row` only (a full parse re-parses
+--- every injection of the buffer on each call).
+---@param buf integer
+---@param row integer
 ---@return vim.treesitter.LanguageTree?
-local function parse(buf, row, col)
+local function parse(buf, row)
   local ok, parser = pcall(vim.treesitter.get_parser, buf, nil, { error = false })
   if not ok or not parser then
     return nil
   end
-  local pok = pcall(parser.parse, parser, { row, col, row, col + 1 })
+  local pok = pcall(parser.parse, parser, M.parse_ranges(buf, row))
   if not pok then
     return nil
   end
@@ -151,9 +200,9 @@ end
 ---@param buf integer
 ---@param row integer
 ---@param col integer
----@return TSNode[]
+---@return {[1]: TSNode, [2]: string}[]  node and the language of its tree
 local function nodes_at(buf, row, col)
-  local parser = parse(buf, row, col)
+  local parser = parse(buf, row)
   if not parser then
     return {}
   end
@@ -164,7 +213,7 @@ local function nodes_at(buf, row, col)
   while tree do
     local nok, node = pcall(tree.named_node_for_range, tree, range, { ignore_injections = true })
     if nok and node then
-      out[#out + 1] = node
+      out[#out + 1] = { node, tree:lang() }
     end
     tree = tree:parent()
   end
@@ -214,13 +263,15 @@ local function header(node, buf)
   local body = body_of(node)
   local last = srow
   if body then
-    local brow = body:range()
-    last = math.max(srow, brow == srow and srow or brow - 1)
-    -- a body starting on a later line whose first line is just "{" belongs to the header
+    local brow, bcol = body:range()
     if brow > srow then
       local l = api.nvim_buf_get_lines(buf, brow, brow + 1, false)[1] or ""
-      if l:match("^%s*[{:]%s*$") then
+      -- the body's first row belongs to the header when the signature ends on it (`      int b) {`) or when it
+      -- is just "{"
+      if l:sub(1, bcol):find("%S") or l:match("^%s*[{:]%s*$") then
         last = brow
+      else
+        last = brow - 1
       end
     end
   end
@@ -253,13 +304,14 @@ function M.scopes(buf, pos, opts)
   local row, col = position(buf, pos)
   local out = {}
   local want = opts and opts.kinds
-  for _, node in ipairs(nodes_at(buf, row, col)) do
+  for _, at in ipairs(nodes_at(buf, row, col)) do
+    local node, lang = at[1], at[2]
     local found = {}
     while node do
       local parent = node:parent()
       local t = node:type()
       -- the root (the whole file) is no scope: Python's root `module` would be classified like a Ruby module
-      local kind = parent and M.classify(t)
+      local kind = parent and M.classify(t, lang)
       -- C/C++ `struct foo` / `enum bar` without a body is a type reference, not a scope
       if kind and (not want or vim.tbl_contains(want, kind)) and (not t:match("_specifier$") or body_of(node)) then
         table.insert(found, 1, make_scope(node, kind, buf))

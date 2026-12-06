@@ -13,6 +13,8 @@ local M = {}
 ---@field anon? table<string, true>          documentable only when anchored at a `decl` node (a declaration value)
 ---@field decl? table<string, true>          anchors that make an anonymous node documentable
 ---@field wrap? table<string, true>          parents climbed to the anchor when they start on the node's row
+---@field value? table<string, true>         `wrap` parents also climbed from their value (last named child) when it
+---                                          starts on a later row: `const f =⏎  (a) => ...`
 ---@field wrap_any? table<string, true>      parents climbed on any row (decorators, templates)
 ---@field attrs? table<string, true>         preceding sibling node types that belong to the item (#[derive])
 ---@field check? table<string, fun(node: TSNode): boolean>  extra test for a node type
@@ -80,6 +82,14 @@ local JS_WRAP = set({
   "expression_statement",
   "ambient_declaration",
 })
+-- declarations whose value may start on the line after the `=` / `:` (prettier breaks long and curried arrows so)
+local JS_VALUE = set({
+  "variable_declarator",
+  "assignment_expression",
+  "pair",
+  "field_definition",
+  "public_field_definition",
+})
 local JS_ANON = set({ "arrow_function", "function_expression", "function", "class", "generator_function" })
 local JS_DECL = set({
   "export_statement",
@@ -106,6 +116,7 @@ local js = {
   anon = JS_ANON,
   decl = JS_DECL,
   wrap = JS_WRAP,
+  value = JS_VALUE,
   -- `@Component({...})` above `export class X`: the decorators belong to the export statement, which then starts
   -- rows above the class
   wrap_any = set({ "export_statement" }),
@@ -157,6 +168,7 @@ M.langs = {
     anon = set({ "function_definition", "table_constructor" }),
     decl = set({ "assignment_statement", "variable_declaration", "field" }),
     wrap = set({ "expression_list", "assignment_statement", "variable_declaration", "field" }),
+    value = set({ "assignment_statement", "field" }),
     check = {
       -- a table is a "class" only when assigned to a variable, not as a field value
       table_constructor = function(node)
@@ -231,9 +243,10 @@ end
 
 --- core.ts fallback for languages without a table.
 ---@param t string
+---@param lang? string  parser language (Vim script's `function_declaration` is only the head of a function)
 ---@return slop.doc.Kind?
-function M.fallback_kind(t)
-  local k = require("slop.core.ts").classify(t)
+function M.fallback_kind(t, lang)
+  local k = require("slop.core.ts").classify(t, lang)
   if k == "function" or k == "method" then
     return "func"
   elseif k == "class" then
@@ -257,6 +270,24 @@ end
 
 --- License headers are never a doc comment (matched against every line of a comment).
 M.license = { "SPDX%-License%-Identifier", "^[%p%s]*[Cc]opyright%f[%W]" }
+
+--- Leaders of a doc comment as opposed to a plain one (`///` vs `//`, `---` vs `--`, `/**` vs `/*`).
+M.doc_leaders = { "///", "//!", "/**", "/*!", "---", "##", "#'", ";;;" }
+
+--- The doc leader a comment line starts with, nil for a plain comment (and for rulers: `////`, `-----`, `/***`).
+--- A license header is several comments more often than one: the plain ones under its `Copyright` line continue
+--- it, a comment in doc style under it is the item's doc.
+---@param text string
+---@return string?
+function M.doc_leader(text)
+  local t = vim.trim(text)
+  for _, d in ipairs(M.doc_leaders) do
+    if t:sub(1, #d) == d and t:sub(#d + 1, #d + 1) ~= d:sub(-1) then
+      return d
+    end
+  end
+  return nil
+end
 
 -- Tool directives bound to the next line or declaration. A doc inserted between them and the item would break them
 -- (`eslint-disable-next-line` would apply to the doc), and the model must not rewrite them. Matched against the
