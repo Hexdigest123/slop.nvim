@@ -548,6 +548,157 @@ describe("core.http", function()
       assert.falsy(out.err.message:find("sk-FAKE-rc", 1, true), "a verbose trace leaked the key into the error")
     end)
 
+    it("passes the proxy and credential options through the private file, never on argv", function()
+      -- the mock is the proxy: it gets the absolute url and the Proxy-Authorization built from the proxy url
+      srv = mock.start(function(req, res)
+        res.json(200, { target = req.target, proxy_auth = req.headers["proxy-authorization"] })
+      end)
+      local function check_argv(cmd)
+        for _, a in ipairs(cmd) do
+          assert.falsy(a:find("FAKE", 1, true), "secret on argv: " .. a)
+        end
+      end
+      local proxy = ("http://jdoe:pw-FAKE-1@127.0.0.1:%d"):format(srv.port)
+      local out = run({ url = "http://upstream.invalid/v1/x", proxy = proxy })
+      local cmd = calls[#calls].cmd
+      check_argv(cmd)
+      assert.falsy(vim.tbl_contains(cmd, "--proxy"), "the option goes with its value")
+      assert.is_nil(out.err and out.err.message)
+      local j = out.res:json()
+      assert.equal("http://upstream.invalid/v1/x", j.target)
+      assert.equal("Basic " .. vim.base64.encode("jdoe:pw-FAKE-1"), j.proxy_auth)
+      -- raw args: short and long forms, and "--name=value" (which curl reads like "--name value")
+      srv.stop()
+      srv = mock.start(function(req, res)
+        res.json(200, { q = req.query, auth = req.headers.authorization, k = req.headers["x-k"] })
+      end)
+      local function raw(args)
+        local got
+        http.curl(args, {
+          on_exit = function(code, stdout)
+            got = { code = code, body = code == 0 and vim.json.decode(stdout) or stdout }
+          end,
+        })
+        check_argv(calls[#calls].cmd)
+        mock.wait(function()
+          return got ~= nil
+        end)
+        assert.equal(0, got.code)
+        return got.body
+      end
+      local url = "--url=" .. srv.url .. "/p?k=sk-FAKE-3"
+      local b = raw({ "-sS", "-u", "me:pw-FAKE-2", url, "--header=X-K: sk-FAKE-4=x" })
+      assert.equal("Basic " .. vim.base64.encode("me:pw-FAKE-2"), b.auth)
+      assert.equal("k=sk-FAKE-3", b.q)
+      assert.equal("sk-FAKE-4=x", b.k)
+      b = raw({ "-sS", "--oauth2-bearer", "tok-FAKE-5", "--user=x:pw-FAKE-6", srv.url .. "/q" })
+      assert.equal("Bearer tok-FAKE-5", b.auth)
+      b = raw({ "-sSume:pw-FAKE-7", "--max-time=5", srv.url .. "/r" })
+      assert.equal("Basic " .. vim.base64.encode("me:pw-FAKE-7"), b.auth)
+    end)
+
+    it("a header value loses the white space at its end; NUL and line breaks never glue two headers", function()
+      srv = mock.start(function(req, res)
+        res.json(200, { a = req.headers["x-a"], b = req.headers["x-b"], c = req.headers["x-c"] })
+      end)
+      -- "tok \n": what a key read from a command looks like (an HTTP/2 server drops a field ending in a space)
+      local headers = { { "X-A", "tok \r\n" }, { "X-B", "a\0b\nX-C: injected" }, { "X-C", "1" } }
+      local out = run({ url = srv.url, headers = headers })
+      assert.are.same({ a = "tok", b = "a b X-C: injected", c = "1" }, out.res:json())
+    end)
+
+    it("a cookie jar whose path has '=' in it is read as a file: its path is never sent as a cookie", function()
+      srv = mock.start(function(req, res)
+        if req.path == "/set" then
+          res.send(200, "ok", { ["Set-Cookie"] = "sid=abc; Path=/" })
+        else
+          res.send(200, req.headers.cookie or "none")
+        end
+      end)
+      -- "=" in a directory name, and in the file name itself (curl takes a -b argument with "=" for "name=value")
+      for _, name in ipairs({ "/env=dev/cookies.txt", "/cookies=dev.txt" }) do
+        local jar = h.tmpdir("jar") .. name
+        vim.fn.mkdir(vim.fs.dirname(jar), "p")
+        local n = #srv.requests
+        run({ url = srv.url .. "/set", cookie_jar = jar })
+        assert.is_nil(srv.requests[n + 1].headers.cookie, "the path of the jar went out as a cookie")
+        assert.truthy(vim.uv.fs_stat(jar), "the jar is written")
+        -- the next request reads the jar through a private copy, removed when the run ends
+        local done
+        http.request({
+          url = srv.url .. "/get",
+          cookie_jar = jar,
+          on_done = function(res)
+            done = res
+          end,
+        })
+        local cmd, copy = calls[#calls].cmd, nil
+        for i, a in ipairs(cmd) do
+          if a == "-b" then
+            copy = cmd[i + 1]
+          end
+        end
+        assert.truthy(copy and not copy:find("=", 1, true), "no -b without '=' in " .. table.concat(cmd, " "))
+        local st = vim.uv.fs_stat(copy)
+        mock.wait(function()
+          return done ~= nil
+        end)
+        assert.equal(384, st and st.mode % 512, "the copy of the jar must be 0600")
+        assert.equal("sid=abc", done.body)
+        vim.wait(30)
+        assert.is_nil(vim.uv.fs_stat(copy), "the copy is removed after the run")
+      end
+      -- pure: never a -b that curl would read as cookie data (the jar is still written)
+      local args = http.build_args({ url = "http://x/", cookie_jar = "/a=b/jar" })
+      assert.falsy(vim.tbl_contains(args, "-b"))
+      assert.truthy(table.concat(args, " "):find("-c /a=b/jar", 1, true))
+    end)
+
+    it("a url that starts with '-' is a url, never a curl option", function()
+      local out = run({ url = "-K/etc/hostname", timeout = 2000 })
+      local cmd = calls[#calls].cmd
+      for _, a in ipairs(cmd) do
+        assert.falsy(a:find("/etc/hostname", 1, true), "the url is an argument: " .. a)
+      end
+      assert.equal("curl", out.err.kind)
+      assert.falsy(out.err.message:find("config file", 1, true), out.err.message)
+    end)
+
+    it("timeout = 0 is no limit: no --max-time, no backstop that reports a timeout after 0 ms", function()
+      assert.falsy(vim.tbl_contains(http.build_args({ url = "http://x/", timeout = 0 }), "--max-time"))
+      assert.truthy(vim.tbl_contains(http.build_args({ url = "http://x/" }), "--max-time"))
+      srv = mock.start(function(_, res)
+        res.send(200, "ok")
+      end)
+      local wrapped, limit = vim.system, "unset"
+      vim.system = function(cmd, opts, cb)
+        limit = opts.timeout
+        return wrapped(cmd, opts, cb)
+      end
+      local ok, out = pcall(run, { url = srv.url, timeout = 0 })
+      vim.system = wrapped
+      assert(ok, out)
+      assert.is_nil(limit)
+      assert.equal("ok", out.res.body)
+    end)
+
+    it("keeps the body of a streamed answer that held no chunk (it was no stream)", function()
+      srv = mock.start(function(_, res)
+        res.json(200, { choices = {} })
+      end)
+      local n = 0
+      local out = run({
+        url = srv.url,
+        stream = "sse",
+        on_chunk = function()
+          n = n + 1
+        end,
+      })
+      assert.is_nil(out.err)
+      assert.equal(0, n)
+      assert.equal('{"choices":[]}', out.res.body)
+    end)
+
     it("reports a curl killed by a signal as an error, not as a truncated success", function()
       srv = mock.start(function(_, res)
         res.stream(200, { 'data: {"t":"partial"}\n\n' }, { hang = true })

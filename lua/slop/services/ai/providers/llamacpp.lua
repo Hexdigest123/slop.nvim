@@ -38,11 +38,13 @@ function M.delta(ev, kind)
     return openai.delta(ev)
   end
   local ok, obj = pcall(vim.json.decode, ev.data, { luanil = { object = true, array = true } })
-  if not ok or type(obj) ~= "table" then
-    return nil
+  obj = ok and obj or nil
+  local emsg = P.stream_error(ev, obj)
+  if emsg then
+    return nil, true, emsg
   end
-  if obj.error then
-    return nil, true, P.error_message(obj)
+  if type(obj) ~= "table" then
+    return nil
   end
   local text = obj.content
   return type(text) == "string" and text ~= "" and text or nil, obj.stop == true or nil

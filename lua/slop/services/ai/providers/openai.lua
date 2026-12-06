@@ -86,11 +86,14 @@ function M.delta(ev)
     return nil, true
   end
   local ok, obj = pcall(vim.json.decode, data, { luanil = { object = true, array = true } })
-  if not ok or type(obj) ~= "table" then
-    return nil
+  obj = ok and obj or nil
+  -- an error in any shape ends the stream as an error: never as the text so far
+  local emsg = P.stream_error(ev, obj)
+  if emsg then
+    return nil, true, emsg
   end
-  if obj.error then
-    return nil, true, P.error_message(obj)
+  if type(obj) ~= "table" then
+    return nil
   end
   -- with n > 1 the chunks of every candidate arrive interleaved, each with its index: stream the first candidate
   local c

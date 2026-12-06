@@ -125,6 +125,8 @@ function M.error_message(body)
   end
   if type(body.message) == "string" then
     return body.message
+  elseif type(body.message) == "table" then
+    return M.error_message(body.message) -- mistral 422: {message = {detail = {{msg = ...}}}}
   end
   local d = body.detail
   if type(d) == "string" then
@@ -137,6 +139,47 @@ function M.error_message(body)
     return vim.inspect(d)
   end
   return nil
+end
+
+--- Error text of a body or stream chunk that reports an error instead of an answer: {error = ...} in any shape, or
+--- {object = "error", message = ...} (mistral, FastChat, older vLLM). Never nil for such a value (an error
+--- without a text must not pass as an empty answer); nil for anything else.
+---@param body any
+---@return string?
+function M.body_error(body)
+  if type(body) ~= "table" then
+    return nil
+  end
+  local e = body.error
+  if (e == nil or e == false or e == "" or e == 0) and body.object ~= "error" then
+    return nil
+  end
+  local msg = M.error_message(body)
+  if msg and msg ~= "" then
+    return msg
+  end
+  -- no text: name what there is ({error = {code = 502, type = "upstream_error"}})
+  local parts, src = {}, type(e) == "table" and e or body
+  for _, k in ipairs({ "type", "status", "code" }) do
+    local v = src[k]
+    if type(v) == "string" or type(v) == "number" then
+      parts[#parts + 1] = tostring(v)
+    end
+  end
+  return #parts > 0 and ("error (" .. table.concat(parts, ", ") .. ")") or "error without a message"
+end
+
+--- Error text of a streamed chunk: body_error(), or an SSE `event: error` whatever its data says.
+---@param ev slop.http.SseEvent|table|string
+---@param obj any  the decoded data
+---@return string?
+function M.stream_error(ev, obj)
+  local msg = M.body_error(obj)
+  if not msg and type(ev) == "table" and ev.event == "error" then
+    local raw = type(ev.data) == "string" and type(obj) ~= "table" and vim.trim(ev.data):sub(1, 200) or ""
+    msg = M.error_message(obj) or (raw ~= "" and raw) or "stream error"
+  end
+  return msg
 end
 
 --- Raw FIM prompt templates for models whose endpoint has no `suffix` field.

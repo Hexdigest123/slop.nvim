@@ -766,4 +766,215 @@ describe("services.ai providers", function()
       assert.is_nil(t:find("`", 1, true), t)
     end
   end)
+
+  --- One request to `name` (FIM or chat by the provider's kind); streamed when `stream`.
+  local function ask(name, stream)
+    return wait_done(function(done)
+      local req = { provider = name, stream = stream, timeout = 3000, on_done = done }
+      req.on_chunk = stream and function() end or nil
+      if ai.provider(name).kind == "fim" then
+        req.prompt, req.suffix = "local x = ", "\n"
+        ai.complete_fim(req)
+      else
+        req.messages = { { role = "user", content = "q" } }
+        ai.chat(req)
+      end
+    end)
+  end
+
+  it("an answer that is no answer is an error, streamed or not: redirect, error body with status 200", function()
+    local handler
+    srv = mock.start(function(req, res)
+      handler(req, res)
+    end)
+    setup({
+      fim = { kind = "fim", service = "ollama", url = srv.url .. "/v1/completions/", model = "m", api_key = false },
+      chat = { kind = "chat", service = "openrouter", url = srv.url, model = "m", api_key = false },
+    })
+    -- a redirect is not followed (the key headers would go where it points) and must not pass as an empty success
+    handler = function(_, res)
+      res.send(307, "", { Location = "/v1/completions?token=tok-SECRET" })
+    end
+    for _, name in ipairs({ "fim", "chat" }) do
+      for _, stream in ipairs({ true, false }) do
+        local out = ask(name, stream)
+        local label = ("%s, stream = %s"):format(name, tostring(stream))
+        assert.is_nil(out.value, label)
+        assert.equal("http", out.err.kind, label)
+        assert.equal(307, out.err.code, label)
+        assert.matches("redirects to /v1/completions ", out.err.message)
+        assert.falsy(out.err.message:find("tok-SECRET", 1, true), "the query of a Location is not shown")
+      end
+    end
+    handler = function(_, res)
+      res.json(200, { error = { message = "model 'm' not found" } })
+    end
+    for _, name in ipairs({ "fim", "chat" }) do
+      for _, stream in ipairs({ true, false }) do
+        local out = ask(name, stream)
+        assert.is_nil(out.value)
+        assert.equal("http", out.err.kind)
+        assert.matches("model 'm' not found", out.err.message)
+      end
+    end
+  end)
+
+  it("a streamed request answered without any event: a JSON answer is used, anything else is an error", function()
+    local handler
+    srv = mock.start(function(req, res)
+      handler(req, res)
+    end)
+    setup({
+      fim = { kind = "fim", service = "ollama", url = srv.url, model = "m", api_key = false },
+      chat = { kind = "chat", service = "openrouter", url = srv.url, model = "m", api_key = false },
+    })
+    -- a server that ignores `stream`
+    handler = function(_, res)
+      res.json(200, { choices = { { text = "42", message = { content = "42" } } } })
+    end
+    assert.are.same({ "42" }, ask("fim", true).value)
+    assert.equal("42", ask("chat", true).value)
+    local bodies = {
+      { "<html><body>Sign in to the network</body></html>", { ["Content-Type"] = "text/html" }, "text/html" },
+      { "", nil, "0 bytes" },
+      { '{"choices":[]}', { ["Content-Type"] = "application/json" }, "no event stream" },
+    }
+    for _, b in ipairs(bodies) do
+      handler = function(_, res)
+        res.send(200, b[1], b[2])
+      end
+      for _, name in ipairs({ "fim", "chat" }) do
+        local out = ask(name, true)
+        assert.is_nil(out.value, b[1])
+        assert.equal("decode", out.err and out.err.kind, b[1])
+        assert.truthy(out.err.message:find(b[3], 1, true), out.err.message)
+      end
+    end
+  end)
+
+  it("an error in the middle of a stream is an error in every shape, never the text so far", function()
+    local chunks
+    srv = mock.start(function(_, res)
+      res.stream(200, chunks)
+    end)
+    local function p(service, kind)
+      return { kind = kind, service = service, url = srv.url .. "/v1/x", model = "m", api_key = false }
+    end
+    setup({
+      openai = p("openrouter", "chat"),
+      mistral = p("mistral", "fim"),
+      gemini = p("gemini", "chat"),
+      llamacpp = p("llamacpp", "fim"),
+      anthropic = p("anthropic", "chat"),
+    })
+    local text = mock.sse({ choices = { { index = 0, delta = { content = "local x" } } } })
+    local cases = {
+      { "openai", { text, mock.sse({ error = { code = 502, type = "upstream_error" } }) }, "upstream_error" },
+      { "openai", { text, 'event: error\ndata: {"message":"rate limited","code":429}\n\n' }, "rate limited" },
+      { "openai", { text, "event: error\ndata: upstream timed out\n\n" }, "upstream timed out" },
+      -- the body shape of mistral's HTTP errors (also FastChat, older vLLM)
+      { "mistral", { text, mock.sse({ object = "error", message = "capacity exceeded", code = "3505" }) }, "capacity" },
+      { "mistral", { mock.sse({ error = true }) }, "error" },
+      { "gemini", { mock.sse({ error = { code = 500, status = "INTERNAL" } }) }, "INTERNAL" },
+      { "llamacpp", { mock.sse({ content = "ab" }), mock.sse({ error = { code = 500 } }) }, "500" },
+      { "anthropic", { 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n' }, "overloaded" },
+    }
+    for i, c in ipairs(cases) do
+      chunks = c[2]
+      local out = ask(c[1], true)
+      assert.is_nil(out.value, "case " .. i)
+      assert.equal("http", out.err and out.err.kind, "case " .. i)
+      assert.truthy(out.err.message:find(c[3], 1, true), out.err.message)
+    end
+    -- no error: a chunk that says `"error": null` (or false) beside its text
+    chunks = { 'data: {"error":null,"choices":[{"delta":{"content":"ok"}}]}\n\n', mock.sse("[DONE]") }
+    assert.equal("ok", ask("openai", true).value)
+  end)
+
+  it("a transform that returns something that is no request is a config error, never thrown at the caller", function()
+    local function p(transform)
+      local url = "http://127.0.0.1:9/"
+      return { kind = "chat", service = "openrouter", url = url, model = "m", api_key = false, transform = transform }
+    end
+    setup({
+      returns_true = p(function(r)
+        r.body.x = 1
+        return true
+      end),
+      returns_url = p(function(r)
+        return r.url
+      end),
+    })
+    for _, name in ipairs({ "returns_true", "returns_url" }) do
+      local out = wait_done(function(done)
+        local messages = { { role = "user", content = "x" } }
+        local ok, err = pcall(ai.chat, { provider = name, messages = messages, on_done = done })
+        assert(ok, err)
+      end)
+      assert.equal("config", out.err.kind)
+      assert.matches("transform returned a %a+, not a request", out.err.message)
+    end
+  end)
+
+  it("a key read from a command arrives as the key: no line end in the header, a whole entry is refused", function()
+    srv = mock.start(function(_, res)
+      res.json(200, { choices = { { message = { content = "ok" } } } })
+    end)
+    vim.uv.os_setenv("KEY_CRLF", "sk-from-a-crlf-file\r")
+    local function p(service, key)
+      return { kind = "chat", service = service, url = srv.url, model = "m", api_key = key }
+    end
+    local one_line = function()
+      return "sk-one-line\n" -- vim.fn.system({ "pass", "show", "x" })
+    end
+    setup({
+      bearer = p("openrouter", one_line),
+      anthropic = p("anthropic", one_line),
+      gemini = p("gemini", one_line),
+      crlf = p("openrouter", "KEY_CRLF"),
+      entry = p("openrouter", function()
+        return "sk-first-line\nlogin: bob\notpauth://totp/x?secret=JBSWY3DP\n"
+      end),
+    })
+    local function header(name)
+      local n = #srv.requests
+      local out = wait_done(function(done)
+        ai.chat({ provider = name, stream = false, messages = { { role = "user", content = "hi" } }, on_done = done })
+      end)
+      local h = #srv.requests > n and srv.requests[#srv.requests].headers or {}
+      return h.authorization or h["x-api-key"] or h["x-goog-api-key"], out
+    end
+    assert.equal("Bearer sk-one-line", (header("bearer")))
+    assert.equal("sk-one-line", (header("anthropic")))
+    assert.equal("sk-one-line", (header("gemini")))
+    assert.equal("Bearer sk-from-a-crlf-file", (header("crlf")))
+    local sent, out = header("entry")
+    assert.is_nil(sent, "nothing of a multi-line value is sent")
+    assert.equal("config", out.err.kind)
+    assert.matches("more than a key", out.err.message)
+    assert.falsy(out.err.message:find("JBSWY3DP", 1, true) or out.err.message:find("sk-first", 1, true))
+  end)
+
+  it("gemini: the query of a models base url stays the query of the method url", function()
+    local g = require("slop.services.ai.providers.gemini")
+    local p = { url = "https://g.test/v1beta/models/?key=K&alt=json", model = "gemini-x" }
+    assert.equal("https://g.test/v1beta/models/gemini-x:streamGenerateContent?alt=sse&key=K", g.endpoint(p, true))
+    assert.equal("https://g.test/v1beta/models/gemini-x:generateContent?key=K", g.endpoint(p, false))
+  end)
+
+  it("chat-FIM: parsing takes linear time in a run of white space; CRLF never shows in the preview", function()
+    local cf = require("slop.services.ai.chat_fim")
+    local run = string.rep(" \n", 40000) -- (the old patterns needed seconds for a tenth of this)
+    local t0 = vim.uv.hrtime()
+    local items = cf.parse("foo(" .. run .. ")" .. run .. "<END>\nbar" .. run)
+    local first = cf.first_partial("foo(" .. run .. ")" .. run .. "<EN")
+    assert.truthy((vim.uv.hrtime() - t0) / 1e6 < 1000, "parse / first_partial are quadratic again")
+    -- (is_true, not equal: a failure would print 80000 characters)
+    assert.is_true(#items == 2 and items[1] == "foo(" .. run .. ")" and items[2] == "bar")
+    assert.is_true(first == "foo(" .. run .. ") ", "up to the first line break of the white space at the end")
+    assert.are.same({ "a  b", "  c" }, cf.parse("a  b  \n\n<END>\n  c\n \n"))
+    assert.equal("a\nb", cf.first_partial("a\r\nb\r"))
+    assert.equal("a", cf.first_partial("a\r\n<END>\r\nb"))
+    assert.equal("x\n  y ", cf.first_partial("x\n  y \n \n<E"))
+  end)
 end)

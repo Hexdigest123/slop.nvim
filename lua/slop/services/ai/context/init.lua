@@ -11,6 +11,10 @@
 ---   <comment> Compare this snippet from yanked.lua: ...      -- ring          /
 ---   ...prefix (cut on line boundaries from the top)           -- prefix (35% + every unused share)
 ---   suffix (rest of the line + following lines)               -- suffix (15% + unused prefix share)
+---
+--- Git message buffers (COMMIT_EDITMSG, ...): only the message is context. Nothing from the scissors line on
+--- (`git commit -v` puts the diff of the staged files there, blocked ones included, under a name no secrets rule
+--- matches) and no comment line of git is sent; such a buffer is no neighbour, and is not tracked for edits / ring.
 ---@class slop.ai.context
 local M = {}
 
@@ -241,7 +245,17 @@ local function scope_block(buf, row, col, cut_row)
   return lines
 end
 
-local function diagnostics_block(buf, row, rel, ft)
+--- Diagnostics near the cursor. A message often quotes the text it is about ("Possible hardcoded password:
+--- 'hunter2'"), in a wording no rule recognises: diagnostics of rows that hold a secret (or that are not sent at
+--- all) are left out, and a secret value of the window quoted by another message is replaced.
+---@param buf integer
+---@param row integer
+---@param rel string
+---@param ft string
+---@param sendable fun(row: integer): boolean  the row is part of what may be sent and holds no secret
+---@param scrub fun(text: string): string       `text` without the secret values of the window
+---@return string[]
+local function diagnostics_block(buf, row, rel, ft, sendable, scrub)
   local ok, diags = pcall(vim.diagnostic.get, buf, { severity = { min = vim.diagnostic.severity.WARN } })
   if not ok or #diags == 0 then
     return {}
@@ -253,9 +267,18 @@ local function diagnostics_block(buf, row, rel, ft)
   local lines = { ("Consider the following %s diagnostics from %s:"):format(ft ~= "" and ft or "", rel) }
   for i = 1, math.min(5, #diags) do
     local d = diags[i]
-    if math.abs(d.lnum - row) <= 30 then
+    local clean = math.abs(d.lnum - row) <= 30
+    if clean then
+      for r = d.lnum, math.max(d.lnum, d.end_lnum or d.lnum) do
+        if not sendable(r) then
+          clean = false
+          break
+        end
+      end
+    end
+    if clean then
       local msg = (d.message or ""):gsub("\n.*", "")
-      lines[#lines + 1] = ("%d:%d - %s"):format(d.lnum + 1, d.col + 1, (secrets.redact_text(msg, buf)))
+      lines[#lines + 1] = ("%d:%d - %s"):format(d.lnum + 1, d.col + 1, scrub((secrets.redact_text(msg, buf))))
     end
   end
   return #lines > 1 and lines or {}
@@ -275,10 +298,10 @@ local function edits_blocks(buf)
     local e = ev[i]
     -- the buffer's current name counts too: one renamed to a blocked file (:saveas .env) is a secrets file now
     if api.nvim_buf_is_valid(e.buf) and not secrets.is_blocked(e.path) and not secrets.is_blocked(e.buf) then
-      -- redact_diff is hunk-aware: it sees the lines without their "+"/"-"/" " prefix, so the PEM rule and the
-      -- path's providers apply (redact_text would miss a pasted key). It wants a git header, dropped again.
-      local hdr = ("diff --git a/%s b/%s\n"):format(e.path, e.path)
-      local diff = secrets.redact_diff(hdr .. e.diff):gsub("^[^\n]*\n", "", 1)
+      -- redacted when it was recorded; again with the rules of now. redact_diff is hunk-aware: it sees the lines
+      -- without their "+"/"-"/" " prefix, so the PEM rule and the path's providers apply (redact_text would miss
+      -- a pasted key). The diff has no file header: `path` names its file, for both sides.
+      local diff = secrets.redact_diff(e.diff, { path = e.path })
       local lines = { "File: " .. relpath(e.path, buf) }
       vim.list_extend(lines, vim.split(diff:gsub("\n$", ""), "\n", { plain = true }))
       out[#out + 1] = lines
@@ -287,13 +310,23 @@ local function edits_blocks(buf)
   return out
 end
 
-local function ring_blocks(buf, win_first, win_last)
+---@param buf integer
+---@param win_first integer
+---@param win_last integer
+---@param taken {buf: integer, srow: integer, erow: integer}[]  neighbour snippets that are in the prompt
+---@return string[][]
+local function ring_blocks(buf, win_first, win_last, taken)
   local ring = require("slop.services.ai.context.edits").ring()
   local secrets = require("slop.core.secrets")
   local out = {}
   for i = #ring, 1, -1 do
     local c = ring[i]
     local overlaps = c.buf == buf and c.srow <= win_last and (c.srow + #c.lines) >= win_first
+    -- most of the chunk is in a neighbour snippet already: the same lines twice only use up the budget
+    for _, t in ipairs(taken) do
+      local shared = math.min(c.srow + #c.lines - 1, t.erow) - math.max(c.srow, t.srow) + 1
+      overlaps = overlaps or (t.buf == c.buf and shared * 2 > #c.lines)
+    end
     if
       not overlaps
       and api.nvim_buf_is_valid(c.buf)
@@ -305,6 +338,61 @@ local function ring_blocks(buf, win_first, win_last)
     end
   end
   return out
+end
+
+-- Git message buffers ----------------------------------------------------------------------------
+
+local GIT_MESSAGE =
+  { COMMIT_EDITMSG = true, MERGE_MSG = true, TAG_EDITMSG = true, NOTES_EDITMSG = true, EDIT_DESCRIPTION = true }
+-- the end of git's scissors line, "<comment string> ------------------------ >8 ------------------------"
+local SCISSORS = " " .. ("-"):rep(24) .. " >8 " .. ("-"):rep(24)
+-- what core.commentChar = auto chooses from
+local COMMENT_CHARS = "#;@!$%^&|:"
+
+--- Is `buf` a message git opened in the editor (filetype gitcommit, or one of git's file names when filetype
+--- detection is off)? Its name says nothing about its content: with `git commit -v` it holds the diff of the
+--- staged files, so no path rule (block globs, cloak rules) applies to that text.
+---@param buf integer
+---@return boolean
+function M.git_message(buf)
+  if not api.nvim_buf_is_valid(buf) then
+    return false
+  end
+  return vim.bo[buf].filetype == "gitcommit" or GIT_MESSAGE[api.nvim_buf_get_name(buf):match("[^/\\]*$")] == true
+end
+
+--- What of a git message buffer is the message: the rows above `cut` that do not start with `leader`.
+--- `cut` is the row of the scissors line; without one, of a first `diff --git` line (a verbose diff whose scissors
+--- line was edited away), else the line count. `leader` is the scissors line's prefix; without one, the first
+--- character of git's comment block at the end when that is a comment character (core.commentChar, `auto`
+--- included), else "#".
+---@param buf integer
+---@return {cut: integer, leader: string}
+local function git_message_layout(buf)
+  local n = api.nvim_buf_line_count(buf)
+  local cut, leader, last_text ---@type integer?, string?, string?
+  local at = 0
+  while at < n and not cut do
+    -- in pieces: the message and git's comments are short, the diff below them need not be read at all
+    local lines = api.nvim_buf_get_lines(buf, at, at + 500, false)
+    for i, l in ipairs(lines) do
+      if #l > #SCISSORS and l:sub(-#SCISSORS) == SCISSORS then
+        cut, leader = at + i - 1, l:sub(1, #l - #SCISSORS)
+        break
+      elseif l:sub(1, 11) == "diff --git " then
+        cut = at + i - 1
+        break
+      elseif l:find("%S") then
+        last_text = l
+      end
+    end
+    at = at + #lines
+  end
+  if not leader then
+    local c = last_text and last_text:sub(1, 1) or ""
+    leader = (c ~= "" and COMMENT_CHARS:find(c, 1, true)) and c or "#"
+  end
+  return { cut = cut or n, leader = leader }
 end
 
 -- FIM --------------------------------------------------------------------------------------------
@@ -339,10 +427,20 @@ function M.fim(buf, row, col, opts)
 
   -- raw window around the cursor, redacted with spans computed over the whole window
   local nlines = api.nvim_buf_line_count(buf)
+  -- a git message: nothing from the scissors line on is read, and git's comment lines are not sent. With the
+  -- cursor in either there is nothing to complete.
+  local msg = M.git_message(buf) and git_message_layout(buf) or nil
+  local limit = msg and msg.cut or nlines -- rows from `limit` on are no context
+  local function git_comment(line)
+    return msg ~= nil and vim.startswith(line, msg.leader)
+  end
+  if msg and (row >= limit or git_comment(api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or "")) then
+    return { prompt = "", suffix = "", parts = {}, blocked = true, meta = meta }
+  end
   -- read only as many lines as the budget can use (≥ 8 chars per line on average), capped by M.window
   local span = math.floor(B / 8) + 20
   local first = math.max(0, row - math.min(M.window.before, span))
-  local last = math.min(nlines - 1, row + math.min(M.window.after, span))
+  local last = math.min(limit - 1, row + math.min(M.window.after, span))
   local raw = api.nvim_buf_get_lines(buf, first, last + 1, false)
   -- spans over LOOKBACK more rows above the window: a PEM block that begins above it still covers its rows
   local lb = math.max(0, first - secrets.LOOKBACK)
@@ -372,10 +470,45 @@ function M.fim(buf, row, col, opts)
   local red = M.apply_spans(raw, other, first, ph)
   local cur_before = M.apply_spans({ cur:sub(1, col) }, before_spans, row, ph)[1]
   local cur_after = M.apply_spans({ cur:sub(col + 1) }, after_spans, row, ph)[1]
-  local prefix_lines = vim.list_slice(red, 1, row - first)
-  prefix_lines[#prefix_lines + 1] = cur_before
-  local suffix_lines = { cur_after }
-  vim.list_extend(suffix_lines, vim.list_slice(red, row - first + 2))
+  -- the lines of each side with their rows (not every row of the window is sent: git's comment lines)
+  local prefix_lines, prefix_rows, suffix_lines, suffix_rows = {}, {}, { cur_after }, { row }
+  for i, l in ipairs(red) do
+    local r = first + i - 1
+    if r ~= row and not git_comment(raw[i]) then
+      local lines, rows = prefix_lines, prefix_rows
+      if r > row then
+        lines, rows = suffix_lines, suffix_rows
+      end
+      lines[#lines + 1], rows[#rows + 1] = l, r
+    end
+  end
+  prefix_lines[#prefix_lines + 1], prefix_rows[#prefix_rows + 1] = cur_before, row
+  -- for what is derived from the buffer's text (diagnostics): the rows with a secret, and the secrets themselves
+  local secret_rows, secret_values = {}, {}
+  for _, s in ipairs(spans) do
+    secret_rows[s.row] = true
+    local value = (raw[s.row - first + 1] or ""):sub(s.col + 1, s.end_col)
+    if #value >= 4 then -- (shorter ones would shred every message)
+      secret_values[#secret_values + 1] = value
+    end
+  end
+  local function sendable(r)
+    return r >= first and r <= last and not secret_rows[r] and not git_comment(raw[r - first + 1])
+  end
+  local function scrub(text)
+    for _, value in ipairs(secret_values) do
+      local init = 1
+      while true do
+        local s, e = text:find(value, init, true)
+        if not s then
+          break
+        end
+        text = text:sub(1, s - 1) .. ph .. text:sub(e + 1)
+        init = s + #ph
+      end
+    end
+    return text
+  end
 
   local name = api.nvim_buf_get_name(buf)
   local rel = relpath(name, buf)
@@ -395,7 +528,7 @@ function M.fim(buf, row, col, opts)
   local parts = {}
   local min_prefix = B - suffix_used - share.stable - share.volatile
   local est = M.take_tail(prefix_lines, math.max(min_prefix, share.prefix))
-  local cut_row = row - #est + 1
+  local cut_row = prefix_rows[#prefix_rows - #est + 1]
   local stable = {}
   if opts.header ~= false then
     parts.header = block(header_block(rel, ft))
@@ -406,17 +539,19 @@ function M.fim(buf, row, col, opts)
     stable[#stable + 1] = parts.scope
   end
   if opts.diagnostics ~= false then
-    parts.diagnostics = block(diagnostics_block(buf, row, rel, ft))
+    parts.diagnostics = block(diagnostics_block(buf, row, rel, ft, sendable, scrub))
     stable[#stable + 1] = parts.diagnostics
   end
   local neighbor_blocks = {}
+  local snippet_of = {} ---@type table<string, slop.ai.Snippet>  block text -> its snippet
   if opts.neighbors ~= false then
     local ref = table.concat(vim.list_slice(prefix_lines, math.max(1, #prefix_lines - 59)), "\n")
     local ok, snips = pcall(require("slop.services.ai.context.neighbors").snippets, buf, ref)
     if ok then
       -- priority: best first; output order: best last
       for i = #snips, 1, -1 do
-        neighbor_blocks[#neighbor_blocks + 1] = block(snippet_block(relpath(snips[i].path, buf), snips[i].lines))
+        local b = block(snippet_block(relpath(snips[i].path, buf), snips[i].lines))
+        neighbor_blocks[#neighbor_blocks + 1], snippet_of[b] = b, snips[i]
       end
     end
   end
@@ -433,10 +568,13 @@ function M.fim(buf, row, col, opts)
     end
   end
   local kept_neighbors = {}
+  local taken = {} -- the buffer rows the kept snippets show (a ring chunk of the same rows adds nothing)
   for i = #neighbor_blocks, 1, -1 do
     if kept_set[neighbor_blocks[i]] then
       kept_neighbors[#kept_neighbors + 1] = neighbor_blocks[i]
       out_blocks[#out_blocks + 1] = neighbor_blocks[i]
+      local s = snippet_of[neighbor_blocks[i]]
+      taken[#taken + 1] = { buf = s.buf, srow = s.srow, erow = s.srow + #s.lines - 1 }
     end
   end
   parts.neighbors = table.concat(kept_neighbors, "\n")
@@ -472,7 +610,7 @@ function M.fim(buf, row, col, opts)
   end
   if opts.ring ~= false then
     local rb = {}
-    for _, lines in ipairs(ring_blocks(buf, first, last)) do
+    for _, lines in ipairs(ring_blocks(buf, first, last, taken)) do
       rb[#rb + 1] = block(lines)
     end
     local kept, used = M.pack(rb, share.volatile - volatile_used)
@@ -504,10 +642,10 @@ function M.fim(buf, row, col, opts)
     end, ctx_blocks),
     "\n"
   )
-  meta.prefix_row = row - #prefix_take + 1
-  meta.suffix_row = row + #suffix_take - 1
+  meta.prefix_row = prefix_rows[#prefix_rows - #prefix_take + 1]
+  meta.suffix_row = suffix_rows[#suffix_take]
   meta.prefix_complete = prefix_done and first == 0
-  meta.suffix_complete = suffix_done and last == nlines - 1
+  meta.suffix_complete = suffix_done and last == limit - 1
   return {
     prompt = (context ~= "" and (context .. "\n") or "") .. prefix,
     suffix = table.concat(suffix_take, "\n"),
@@ -532,10 +670,14 @@ local SKIP_DIRS = {
 }
 
 local files_cache = {} ---@type table<string, {time: number, files: string[]}>
-local files_jobs = {} ---@type table<string, true>  roots with a `git ls-files` in flight
+local files_jobs = {} ---@type table<string, true>  roots with a listing in flight (`git ls-files`, then its filter)
+local files_gen = 0 -- invalidations so far: a listing that began before the last one is stored as expired
 M.files_ttl = 30000
-M.files_wait = 500 -- ms the FIRST listing of a root waits for git (later ones return the cache, git refreshes it)
+-- ms the FIRST listing of a root may take: waiting for git, then filtering its list (what is not filtered by
+-- then follows in the background). Later listings return the cache at once and refresh it in the background.
+M.files_wait = 500
 M.files_walk_ms = 300 -- time budget of the directory walk (no git, not a repository, git still running)
+M.files_slice_ms = 8 -- main-loop time of one background step of a listing
 local files_au = false
 
 local function files_autocmds()
@@ -548,6 +690,7 @@ local function files_autocmds()
     desc = "slop: invalidate project file list",
     callback = function()
       files_cache = {}
+      files_gen = files_gen + 1
     end,
   })
 end
@@ -575,33 +718,133 @@ local function walk(root)
   return out
 end
 
---- Secrets-filtered, sorted copy of `rel` (paths relative to root).
+---@class slop.ai.context.FilterJob
+---@field out string[]                    the paths kept so far, in the order they came
+---@field files? string[]                 the result (sorted), once step() returned true
+---@field step fun(ms: number): boolean   work for about `ms`; true when there is nothing left to do
+
+--- Secrets-filtered, sorted list of `rel` (paths relative to root: a list, or the NUL-separated output of
+--- `git ls-files -z`), as a job that works in steps. The filter costs a realpath per file (a link is judged by its
+--- target too), about 15 µs each: done in one go, the list of a repository with 50000 files held the main loop
+--- for 3/4 s, on the first call and on every refresh.
 ---@param root string
----@param rel string[]
----@return string[]
-local function keep_files(root, rel)
-  local abs = {}
-  for i, f in ipairs(rel) do
-    abs[i] = vim.fs.joinpath(root, f)
-  end
-  local keep = {}
-  for _, a in ipairs(require("slop.core.secrets").filter_paths(abs)) do
-    keep[a] = true
-  end
-  local out = {}
-  for i, f in ipairs(rel) do
-    if keep[abs[i]] then
-      out[#out + 1] = f
+---@param rel string[]|string
+---@return slop.ai.context.FilterJob
+local function filter_job(root, rel)
+  local job = { out = {} } ---@type slop.ai.context.FilterJob
+  local deadline = 0
+  local function pause()
+    if vim.uv.hrtime() >= deadline then
+      coroutine.yield()
     end
   end
-  table.sort(out)
-  return out
+  local co = coroutine.create(function()
+    local secrets = require("slop.core.secrets")
+    local out = job.out
+    local runs = { 1 } -- where the sorted runs of `out` start (git lists its files in order: few runs)
+    local at = 0
+    local next_path = type(rel) == "string" and rel:gmatch("[^%z]+")
+      or function()
+        at = at + 1
+        return rel[at]
+      end
+    while true do
+      local batch, abs, keep = {}, {}, {}
+      for i = 1, 256 do
+        batch[i] = next_path()
+        if not batch[i] then
+          break
+        end
+        abs[i] = vim.fs.joinpath(root, batch[i])
+      end
+      if #batch == 0 then
+        break
+      end
+      for _, a in ipairs(secrets.filter_paths(abs)) do
+        keep[a] = true
+      end
+      for i, f in ipairs(batch) do
+        if keep[abs[i]] then
+          if #out > 0 and f < out[#out] then
+            runs[#runs + 1] = #out + 1
+          end
+          out[#out + 1] = f
+        end
+      end
+      pause()
+    end
+    -- natural merge sort: pairs of runs are merged until one is left (table.sort cannot stop half-way)
+    local src, n = out, #out
+    runs[#runs + 1] = n + 1
+    while #runs > 2 do
+      local dst, starts, moved = {}, {}, 0
+      local function put(v)
+        dst[#dst + 1] = v
+        moved = moved + 1
+        if moved % 1024 == 0 then
+          pause()
+        end
+      end
+      for r = 1, #runs - 1, 2 do
+        local a, a_end = runs[r], runs[r + 1] - 1
+        local b, b_end = runs[r + 1], (runs[r + 2] or (n + 1)) - 1 -- (no second run: empty)
+        starts[#starts + 1] = #dst + 1
+        while a <= a_end and b <= b_end do
+          if src[b] < src[a] then
+            put(src[b])
+            b = b + 1
+          else
+            put(src[a])
+            a = a + 1
+          end
+        end
+        for k = a, a_end do
+          put(src[k])
+        end
+        for k = b, b_end do
+          put(src[k])
+        end
+      end
+      starts[#starts + 1] = n + 1
+      src, runs = dst, starts
+    end
+    job.files = src
+  end)
+  function job.step(ms)
+    deadline = vim.uv.hrtime() + ms * 1e6
+    local ok, err = coroutine.resume(co)
+    if not ok then
+      -- (fail closed: no list rather than an unfiltered one)
+      job.files = {}
+      require("slop.core.log").scope("ai").debug("project file list of %s failed: %s", root, err)
+    end
+    return coroutine.status(co) == "dead"
+  end
+  return job
+end
+
+--- Finish `job` in the background, a few ms at a time, and make its result the cached list of `root`.
+---@param root string
+---@param job slop.ai.context.FilterJob
+---@param gen integer  files_gen when the listing began
+local function finish_later(root, job, gen)
+  files_jobs[root] = true
+  local function step()
+    if job.step(M.files_slice_ms) then
+      files_jobs[root] = nil
+      files_cache[root] = { time = gen == files_gen and vim.uv.now() or 0, files = job.files or {} }
+    else
+      vim.defer_fn(step, 2) -- (a timer, not vim.schedule: typed keys are handled in between)
+    end
+  end
+  vim.defer_fn(step, 2)
 end
 
 --- Start `git ls-files` for `root` without waiting. `on_exit(list)` runs in the luv callback (fast context) with
---- the relative paths, or false when git failed (e.g. not a repository). Returns false when git cannot start.
+--- git's output (the relative paths, NUL-separated; splitting megabytes of it is left to the job), or false when
+--- git failed (e.g. not a repository). Returns false when git cannot start.
 ---@param root string
----@param on_exit fun(list: string[]|false)
+---@param on_exit fun(list: string|false)
 ---@return boolean started
 local function git_ls(root, on_exit)
   if vim.fn.executable("git") ~= 1 then
@@ -609,22 +852,17 @@ local function git_ls(root, on_exit)
   end
   local cmd = { "git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard", "-z" }
   local ok = pcall(vim.system, cmd, { text = true }, function(res)
-    local list = false ---@type string[]|false
-    if res.code == 0 then
-      list = {}
-      for f in (res.stdout or ""):gmatch("[^%z]+") do
-        list[#list + 1] = f
-      end
-    end
-    on_exit(list)
+    on_exit(res.code == 0 and (res.stdout or "") or false)
   end)
   return ok
 end
 
 --- Project files relative to `root` (git ls-files --cached --others --exclude-standard, else a directory walk),
---- secrets-filtered, cached per root (30 s; invalidated on file create/delete/rename). Never blocks for long: git
---- runs in the background; the first call per root waits up to `M.files_wait` ms for it (else it returns a walk
---- bounded by `M.files_walk_ms`), later calls return the cache while git refreshes it.
+--- secrets-filtered, sorted, cached per root (30 s; invalidated on file create/delete/rename). Never blocks for
+--- long: git runs in the background and its list is filtered in steps. The first call per root takes at most
+--- `M.files_wait` ms with git's list (in a very large repository it returns the part filtered by then, the rest
+--- follows), or returns a walk bounded by `M.files_walk_ms` when git has not answered; later calls return the
+--- cache while a new listing replaces it.
 ---@param root? string                    default core.project.root()
 ---@return string[]
 function M.files(root)
@@ -634,16 +872,21 @@ function M.files(root)
   if c and vim.uv.now() - c.time < M.files_ttl then
     return c.files
   end
-  local result ---@type string[]|false|nil  nil = git still running
-  local used = false -- the git list was consumed right here (the scheduled refresh must not redo it)
+  local t0, gen = vim.uv.hrtime(), files_gen
+  local result ---@type string|false|nil  git's list; false = no list; nil = git still running
+  local used = false -- git's answer was taken right here (its scheduled half must not start a second listing)
   if not files_jobs[root] then
     files_jobs[root] = true
     local started = git_ls(root, function(list)
       result = list
       vim.schedule(function()
-        files_jobs[root] = nil
-        if list and not used then
-          files_cache[root] = { time = vim.uv.now(), files = keep_files(root, list) }
+        if used then
+          return
+        end
+        if list then
+          finish_later(root, filter_job(root, list), gen)
+        else
+          files_jobs[root] = nil
         end
       end)
     end)
@@ -658,17 +901,37 @@ function M.files(root)
     end
   end
   if result == nil and c then
-    return c.files -- stale but instant; the git listing in flight replaces it
+    return c.files -- stale but instant; the listing in flight replaces it
   end
   used = result ~= nil
-  local list = keep_files(root, result or walk(root))
-  files_cache[root] = { time = vim.uv.now(), files = list }
-  return list
+  local job, budget
+  if result then
+    job, budget = filter_job(root, result), math.max(20, M.files_wait - (vim.uv.hrtime() - t0) / 1e6)
+  else
+    job, budget = filter_job(root, walk(root)), M.files_walk_ms
+  end
+  local done = job.step(budget)
+  local list = job.files
+  if not done then
+    -- more files than the time allows: those filtered so far now, all of them once the job is through
+    list = vim.list_slice(job.out)
+    table.sort(list)
+  end
+  files_cache[root] = { time = vim.uv.now(), files = list or {} }
+  if used then -- (else the listing in flight replaces the walk)
+    if done then
+      files_jobs[root] = nil
+    else
+      finish_later(root, job, gen)
+    end
+  end
+  return files_cache[root].files
 end
 
 --- Invalidate the files cache (all roots or one).
 ---@param root? string
 function M.invalidate_files(root)
+  files_gen = files_gen + 1
   if root then
     files_cache[root] = nil
   else
@@ -683,22 +946,51 @@ end
 ---@field filetype? string
 ---@field truncated? boolean
 
+--- Normalized path, nothing expanded: `$NAME` in a file name is part of the name ("routes/$id.tsx"), no variable.
+---@param path string
+---@return string
+local function norm(path)
+  return vim.fs.normalize(path, { expand_env = false })
+end
+
+--- The file a name stands for: absolute, in the home directory (`~/...`), else below `root`. (vim.fs.normalize
+--- alone reads every leading "~" as the home directory: "~notes.md" became "<home>notes.md".)
+---@param path string
+---@param root string
+---@return string
+local function resolve(path, root)
+  local home = path == "~" or path:sub(1, 2) == "~/"
+  if not home and path:sub(1, 1) ~= "/" and not path:match("^%a:[/\\]") then
+    path = vim.fs.joinpath(root, path)
+  end
+  return norm(path)
+end
+
+---@param s string
+---@return boolean
+local function valid_utf8(s)
+  if not s:find("[\128-\255]") then
+    return true
+  end
+  -- every well-formed sequence becomes a letter: what is left of the high bytes is malformed
+  local rest = s:gsub("[\194-\223][\128-\191]", "a")
+    :gsub("[\224-\239][\128-\191][\128-\191]", "a")
+    :gsub("[\240-\244][\128-\191][\128-\191][\128-\191]", "a")
+  return not rest:find("[\128-\255]")
+end
+
 --- Content of a project file for prompts (live buffer first, else disk), redacted; blocked files are refused.
----@param path string                      absolute or relative to root
+---@param path string                      absolute, `~/...`, or relative to root
 ---@param opts? {root?: string, max_bytes?: integer}
 ---@return slop.ai.FileContent?, string? err
 function M.file(path, opts)
   opts = opts or {}
   local root = opts.root or require("slop.core.project").root()
-  local abs = vim.fs.normalize(path)
-  if not abs:match("^/") and not abs:match("^%a:[/\\]") then
-    abs = vim.fs.joinpath(root, abs)
-  end
-  abs = vim.fs.normalize(abs)
+  local abs = resolve(path, root)
   local secrets = require("slop.core.secrets")
   -- a symlink with an innocent name must not expose a blocked file (block globs and cloak rules match names)
   local real = vim.uv.fs_realpath(abs)
-  real = real and vim.fs.normalize(real) or nil
+  real = real and norm(real) or nil
   if secrets.is_blocked(abs) or (real and secrets.is_blocked(real)) then
     return nil, "blocked by secrets rules: " .. path
   end
@@ -706,7 +998,7 @@ function M.file(path, opts)
   local text
   local b = -1 -- exact name match (bufnr() takes a file-pattern and accepts partial matches)
   for _, x in ipairs(api.nvim_list_bufs()) do
-    local name = api.nvim_buf_is_loaded(x) and vim.fs.normalize(api.nvim_buf_get_name(x))
+    local name = api.nvim_buf_is_loaded(x) and norm(api.nvim_buf_get_name(x))
     if name and (name == abs or name == real) then
       b = x
       break
@@ -733,6 +1025,11 @@ function M.file(path, opts)
   if truncated then
     text = text:sub(1, max)
     text = text:gsub("[^\n]*$", "")
+  end
+  -- a file in another encoding, read from disk: as a buffer would hold it ('fileencodings' ends in latin1), not
+  -- bytes that make the request invalid UTF-8
+  if b <= 0 and not valid_utf8(text) then
+    text = vim.iconv(text, "latin1", "utf-8") or text
   end
   local rel = abs
   pcall(function()
@@ -761,10 +1058,10 @@ end
 ---@return {path: string, rel: string, text: string}[]
 function M.rules(root, names, opts)
   opts = opts or {}
-  root = vim.fs.normalize(root or require("slop.core.project").root())
+  root = norm(root or require("slop.core.project").root())
   local dirs = { root }
   if opts.from then
-    local from = vim.fs.normalize(opts.from)
+    local from = norm(opts.from)
     if vim.startswith(from, root .. "/") then
       local chain = {}
       local d = from
@@ -778,7 +1075,7 @@ function M.rules(root, names, opts)
   local out, seen = {}, {}
   for _, dir in ipairs(dirs) do
     for _, name in ipairs(names or {}) do
-      local p = vim.fs.normalize(vim.fs.joinpath(dir, name))
+      local p = norm(vim.fs.joinpath(dir, name))
       if not seen[p] and vim.uv.fs_stat(p) then
         seen[p] = true
         local fc = M.file(p, { root = root, max_bytes = opts.max_bytes })
@@ -791,9 +1088,57 @@ function M.rules(root, names, opts)
   return out
 end
 
---- Start recent-edits / ring tracking (idempotent; complete calls this in setup).
-function M.track()
+-- Tracking -----------------------------------------------------------------------------------------
+
+local trackers = {} ---@type table<string, true>  who asked for tracking
+local tracker_au = false
+
+--- The slop module that called track() / untrack().
+---@return string?
+local function caller_module()
+  for level = 3, 8 do
+    local info = debug.getinfo(level, "S")
+    if not info then
+      return nil
+    end
+    local name = info.source:match("slop[/\\]modules[/\\]([%w_]+)[/\\]")
+    if name then
+      return name
+    end
+  end
+end
+
+--- Start recent-edits / ring tracking (idempotent; complete calls this in setup). It lasts as long as one of
+--- those who asked for it is left: `owner` (default: the calling slop module) leaves with untrack(), a module
+--- also when it is disabled (User SlopModuleDisabled). Nothing goes on taking copies of every buffer and diffing
+--- every edit for a feature that is off.
+---@param owner? string
+function M.track(owner)
+  trackers[owner or caller_module() or "*"] = true
+  if not tracker_au then
+    tracker_au = true
+    require("slop.core.events").on(nil, "ModuleDisabled", function(data)
+      if type(data) == "table" and type(data.name) == "string" then
+        M.untrack(data.name)
+      end
+    end)
+  end
   require("slop.services.ai.context.edits").attach()
+end
+
+--- Stop tracking for `owner` (default: the calling slop module). With no owner left the autocmds and timers go,
+--- and what was recorded (baselines, recent edits, ring, neighbour token sets) is dropped.
+---@param owner? string
+function M.untrack(owner)
+  owner = owner or caller_module() or "*"
+  if not trackers[owner] then
+    return
+  end
+  trackers[owner] = nil
+  if next(trackers) == nil then
+    require("slop.services.ai.context.edits").reset()
+    require("slop.services.ai.context.neighbors").reset()
+  end
 end
 
 return M

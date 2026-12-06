@@ -116,4 +116,74 @@ describe("ai api key resolution", function()
     end
     assert.matches("environment variable NAME", all)
   end)
+
+  it("a key is used without the white space around it; white space inside is no key, and never echoed", function()
+    local calls = 0
+    local function fn(value)
+      return {
+        service = "x",
+        api_key = function()
+          calls = calls + 1
+          return value
+        end,
+      }
+    end
+    -- what a command prints: vim.fn.system({ "pass", "show", "x" }), a key from a CRLF file
+    local p = fn("sk-one-line\n")
+    assert.equal("sk-one-line", ai.api_key(p))
+    assert.equal("sk-one-line", ai.api_key(p))
+    assert.equal(1, calls, "the cleaned key is what is cached")
+    assert.equal("sk-padded", ai.api_key(fn("  sk-padded \r\n")))
+    vim.uv.os_setenv("MY_KEY", "sk-env\r")
+    assert.equal("sk-env", ai.api_key({ service = "x", api_key = "MY_KEY" }))
+    -- a whole password entry (or two words): refused, nothing of it shown
+    local entry = "sk-first-line\nlogin: bob\notpauth://totp/x?secret=JBSWY3DP\n"
+    for _, value in ipairs({ entry, "sk-a sk-b", "sk-a\tb" }) do
+      local key, err = ai.api_key(fn(value))
+      assert.is_nil(key)
+      assert.matches("api_key function returned more than a key", err)
+      assert.falsy(err:find("sk-", 1, true) or err:find("JBSWY3DP", 1, true), err)
+    end
+    vim.uv.os_setenv("MY_KEY", "sk-first-line\nlogin: bob")
+    local key, err = ai.api_key({ service = "x", api_key = "MY_KEY" })
+    assert.is_nil(key)
+    assert.matches("^%$MY_KEY holds more than a key", err)
+    assert.falsy(err:find("sk-first", 1, true))
+    -- nothing but white space is no key at all
+    for _, value in ipairs({ "", " \n", 42 }) do
+      key, err = ai.api_key(fn(value))
+      assert.is_nil(key)
+      assert.equal("api_key function returned no key", err)
+    end
+    vim.uv.os_setenv("MY_KEY", " \n")
+    assert.equal("$MY_KEY is not set", select(2, ai.api_key({ service = "x", api_key = "MY_KEY" })))
+  end)
+
+  it("a service whose name gives no variable name says so (not that api_key, which is unset, were no NAME)", function()
+    local p = { kind = "chat", service = "302ai", url = "u", model = "m" }
+    assert.are.same({ "env", "302AI_API_KEY" }, { ai.api_key_source(p) })
+    local key, err = ai.api_key(p)
+    assert.is_nil(key)
+    assert.matches("service name gives no variable name", err)
+    assert.falsy(err:find("environment variable NAME", 1, true), err)
+    require("slop.config").setup({ ai = { providers = { digits = p } } })
+    vim.uv.os_setenv("MY_KEY", "two words")
+    local words = { kind = "chat", service = "x", url = "u", model = "m", api_key = "MY_KEY" }
+    require("slop.config").setup({ ai = { providers = { digits = p, words = words } } })
+    local out, orig = {}, vim.health
+    vim.health = setmetatable({}, {
+      __index = function(_, kind)
+        return function(msg)
+          out[#out + 1] = kind .. ": " .. tostring(msg)
+        end
+      end,
+    })
+    local ok, herr = pcall(ai.health)
+    vim.health = orig
+    assert(ok, herr)
+    local all = table.concat(out, "\n")
+    assert.matches("error: provider `digits` [^\n]*service name gives no variable name", all)
+    assert.matches("error: provider `words` [^\n]*%$MY_KEY holds more than a key", all)
+    assert.falsy(all:find("two words", 1, true))
+  end)
 end)

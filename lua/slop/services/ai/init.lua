@@ -10,6 +10,8 @@
 ---   3. `api_key = false`                        -> no key (local servers: ollama, llama.cpp)
 ---   4. `api_key` unset                          -> os.getenv(<SERVICE>_API_KEY) with SERVICE = upper(p.service)
 ---                                                  e.g. service = "mistral" -> MISTRAL_API_KEY
+--- The white space around a key is dropped (the line end a command prints after it). A value with white space
+--- inside (several lines, a whole password entry) is refused: nothing of it is sent.
 ---@class slop.ai: slop.ServiceSpec
 local M = {
   name = "ai",
@@ -207,6 +209,31 @@ end
 M.key_ttl = 5 * 60 * 1000
 local key_cache = setmetatable({}, { __mode = "k" }) ---@type table<slop.ai.ProviderConfig, {key: string, time: number}>
 
+M.NOT_A_KEY = "more than a key (white space inside): give the key alone, e.g. the first line of a password entry"
+
+--- The key as it goes into a header: without the white space around it (the line end a command prints, the `\r`
+--- of a CRLF file; an HTTP/2 server drops a header that ends in a space). "" when there is none, nil when white
+--- space is left inside: several lines (a whole password entry) or words are no key, and nothing of them is sent.
+---@param key string
+---@return string?
+local function clean_key(key)
+  key = vim.trim(key)
+  if key:find("[%s%c]") then
+    return nil
+  end
+  return key
+end
+
+M.NO_DEFAULT_VAR = "its service name gives no variable name: set api_key (a variable NAME, a function or false)"
+
+--- Why a provider has no usable key variable: its `api_key` string is no NAME, or the default name derived from
+--- `service` is none (a service like "302ai": a variable cannot start with a digit). Never with a value.
+---@param p slop.ai.ProviderConfig
+---@return string
+function M.no_var_reason(p)
+  return type(p.api_key) == "string" and M.NOT_A_NAME or M.NO_DEFAULT_VAR
+end
+
 --- Resolve a provider's API key (never log the result).
 ---@param name_or_cfg string|slop.ai.ProviderConfig
 ---@return string? key, string? err
@@ -225,17 +252,23 @@ function M.api_key(name_or_cfg)
     if not ok then
       return nil, "api_key function failed: " .. tostring(key)
     end
-    if type(key) ~= "string" or key == "" then
+    key = type(key) == "string" and key or ""
+    key = clean_key(key)
+    if key == nil then
+      return nil, "api_key function returned " .. M.NOT_A_KEY
+    elseif key == "" then
       return nil, "api_key function returned no key"
     end
     key_cache[p] = { key = key, time = vim.uv.now() }
     return key
   elseif source == "env" then
     if not M.valid_var(var) then
-      return nil, M.NOT_A_NAME
+      return nil, M.no_var_reason(p)
     end
-    local key = os.getenv(var --[[@as string]])
-    if key and key ~= "" then
+    local key = clean_key(os.getenv(var --[[@as string]]) or "")
+    if key == nil then
+      return nil, ("%s holds %s"):format(M.var_label(var --[[@as string]]), M.NOT_A_KEY)
+    elseif key ~= "" then
       return key
     end
     return nil, ("%s is not set"):format(M.var_label(var --[[@as string]]))
@@ -400,6 +433,10 @@ local function run(kind, req, finish, on_text)
     if not ok then
       return fail(cb, "config", ("provider %s: transform failed: %s"):format(label, r))
     end
+    if r ~= nil and type(r) ~= "table" then
+      -- (nil keeps the request it was given; anything else would fail below, thrown at the caller)
+      return fail(cb, "config", ("provider %s: transform returned a %s, not a request"):format(label, type(r)))
+    end
     hreq = r or hreq
   end
 
@@ -407,18 +444,20 @@ local function run(kind, req, finish, on_text)
   local text = ""
   local stream_err
   local bad_chunk -- first chunk the adapter could not read (an error only when no text came at all)
+  local chunks = 0 -- events of the stream, whatever they held
   local shown = ""
   local t0 = vim.uv.hrtime()
   if stream then
     hreq.stream = adapter.stream_mode or "sse"
     hreq.on_chunk = function(chunk)
+      chunks = chunks + 1
       local ok, delta, _, emsg = pcall(adapter.delta, chunk, akind)
       if not ok then
         bad_chunk = bad_chunk or (tostring(delta):gsub("^[^\n]-:%d+: ", ""))
         return
       end
       if emsg then
-        stream_err = emsg
+        stream_err = stream_err or emsg
       end
       if not delta then
         return
@@ -458,17 +497,45 @@ local function run(kind, req, finish, on_text)
       local items = partial and (chat_fim and require("slop.services.ai.chat_fim").parse(partial) or { partial }) or nil
       return finish(partial, items, err)
     end
+    local status = tonumber(res.status) or 0
+    local headers = type(res.headers) == "table" and res.headers or {}
+    if status >= 300 then
+      -- a redirect is not followed (curl would hand the key headers to wherever it points) and is no answer:
+      -- an empty success would hide a url that needs fixing (http:// for https://, a trailing slash)
+      local to = headers.location
+      local msg = ("HTTP %d: no answer"):format(status)
+      if type(to) == "string" and to ~= "" then
+        to = to:gsub("[?#].*$", "") -- (a query may carry a token)
+        msg = ("HTTP %d: the url redirects to %s (set the provider's url to the final address)"):format(status, to)
+      end
+      return finish(nil, nil, { kind = "http", code = status, message = msg })
+    end
     if stream_err then
       return finish(nil, nil, { kind = "http", message = stream_err })
     end
     if bad_chunk and text == "" then
       return finish(nil, nil, { kind = "decode", message = "unexpected stream data: " .. bad_chunk })
     end
+    -- a streamed request answered without a single event: a server that ignores `stream` (its JSON answer is
+    -- read like a non-streamed one), an error body, a proxy's page, nothing at all. Never an empty success.
+    local eventless = stream and chunks == 0
+    local function no_stream()
+      local ctype, size = headers["content-type"] or "no content-type", #(res.body or "")
+      local what = ("the answer is no event stream (HTTP %d, %s, %d bytes)"):format(status, ctype, size)
+      return finish(nil, nil, { kind = "decode", message = what })
+    end
     local items
-    if not stream then
+    if not stream or eventless then
       local body, derr = res:json()
-      if body == nil then
-        return finish(nil, nil, { kind = "decode", message = "invalid JSON response: " .. tostring(derr) })
+      if eventless and type(body) ~= "table" then
+        return no_stream()
+      elseif body == nil then
+        return finish(nil, nil, { kind = "decode", message = "invalid JSON response: " .. tostring(derr or "null") })
+      end
+      -- an error reported with status 200 ({"error": ...}) is an error, not an empty answer
+      local emsg = providers.body_error(body)
+      if emsg then
+        return finish(nil, nil, { kind = "http", code = status, message = emsg })
       end
       -- a body of another shape (another server's endpoint) must still end in exactly one on_done
       local parsed, perr = pcall(function()
@@ -482,6 +549,9 @@ local function run(kind, req, finish, on_text)
       if not parsed then
         local why = tostring(perr):gsub("^[^\n]-:%d+: ", "")
         return finish(nil, nil, { kind = "decode", message = "unexpected response: " .. why })
+      end
+      if eventless and text == "" then
+        return no_stream()
       end
     end
     if chat_fim then
@@ -556,13 +626,15 @@ function M.health()
     local label = ("provider `%s` (%s, %s)"):format(name, tostring(p.kind), tostring(p.service))
     if source == "env" and not M.valid_var(var) then
       -- never echo the value: it is most likely the key itself
-      h.error(("%s: %s"):format(label, M.NOT_A_NAME), {
+      h.error(("%s: %s"):format(label, M.no_var_reason(p)), {
         ('set ai.providers.%s.api_key = "SOME_ENV_VAR" (and export SOME_ENV_VAR=...) or a function'):format(name),
       })
     elseif source == "env" then
-      local set = os.getenv(var --[[@as string]])
+      local set = clean_key(os.getenv(var --[[@as string]]) or "")
       local shown = M.var_label(var --[[@as string]])
-      if set and set ~= "" then
+      if set == nil then
+        h.error(("%s: %s holds %s"):format(label, shown, M.NOT_A_KEY))
+      elseif set ~= "" then
         h.ok(("%s: key from %s (set)"):format(label, shown))
       else
         h.warn(("%s: key from %s (NOT set)"):format(label, shown), {

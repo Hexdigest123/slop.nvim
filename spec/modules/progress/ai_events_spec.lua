@@ -20,8 +20,13 @@ describe("services.ai request events", function()
     }
   end
 
+  -- a response the way core.http hands it over (the service reads status / headers / body as well as json())
   local function respond(i, body, err)
     calls[i].on_done(body and {
+      status = 200,
+      headers = { ["content-type"] = "application/json" },
+      header_list = { { "content-type", "application/json" } },
+      body = vim.json.encode(body),
       json = function()
         return body
       end,

@@ -4,9 +4,9 @@
 --- Rules: never blocks (vim.system; callbacks run on the main loop); body goes via stdin
 --- (`--data-binary @-`, never argv); `--globoff`; metadata from `-w '%{json}'` (no stderr parsing of -v output);
 --- optional cookie jar (`-b/-c <path>`); every request is cancellable and has a timeout.
---- Every curl run (M.curl) starts with `-q` (~/.curlrc is ignored) and gets its `-H` values (`-H @file`) and URLs
---- (`-K file`) from 0600 files in Neovim's private temp dir, so API keys (headers, `?key=`, `user:password@`)
---- never appear on argv (ps, /proc/<pid>/cmdline).
+--- Every curl run (M.curl) starts with `-q` (~/.curlrc is ignored) and gets its `-H` values (`-H @file`), its URLs
+--- and the options that carry credentials (`--proxy`, `--user`, ...; `-K file`) from 0600 files in Neovim's private
+--- temp dir, so API keys (headers, `?key=`, `user:password@`) never appear on argv (ps, /proc/<pid>/cmdline).
 ---
 --- request() layout of a curl run:
 ---   stdout  = response body (streamed through a decoder when `stream` is set)
@@ -33,27 +33,29 @@ local DEFAULT_TIMEOUT = 30000
 ---@field headers? table<string, string>|{[1]: string, [2]: string}[]  list form keeps order + duplicates
 ---@field query? table<string, string|number|boolean>  appended url-encoded (sorted keys)
 ---@field body? string|table                     table => JSON-encoded (+ Content-Type: application/json)
----@field timeout? integer                       ms, whole request (--max-time); default 30000
+---@field timeout? integer                       ms, whole request (--max-time); default 30000, 0 = no limit
 ---@field connect_timeout? integer               ms
 ---@field stream? slop.http.StreamMode           decode stdout incrementally and call on_chunk
 ---@field on_chunk? fun(chunk: slop.http.SseEvent|table|string, handle: slop.http.Handle)  sse | ndjson | raw
 ---@field on_done fun(res: slop.http.Response?, err: slop.http.Error?)  exactly once, on the main loop
 ---@field follow_redirects? boolean              -L (default false)
 ---@field max_redirs? integer
----@field cookie_jar? string                     path; enables -b/-c
+---@field cookie_jar? string                     path; enables -b/-c (any path: see build_args for one with "=")
 ---@field insecure? boolean                      -k
 ---@field http_version? "1.1"|"2"|"3"
 ---@field output? string                         write body to this file instead of memory (-o)
----@field proxy? string                          --proxy
+---@field proxy? string                          --proxy (kept off argv: it may be `http://user:password@host`)
 ---@field env? table<string, string>             extra environment for curl
----@field extra_args? string[]                   appended verbatim to curl argv (before the url)
+---@field extra_args? string[]                   more curl arguments (before the url); see M.curl for what is kept
+---                                              off argv
 ---@field name? string                           label for core.log entries
 
 ---@class slop.http.Response
 ---@field status integer                         0 when no response (see err)
 ---@field headers table<string, string>          lower-cased names, last value wins
 ---@field header_list {[1]: string, [2]: string}[]  all headers of the final hop, in order
----@field body string                            "" when streamed (kept for HTTP errors) or `output` set
+---@field body string                            "" when streamed (kept for HTTP errors and for an answer without
+---                                              any chunk: it was no stream) or `output` set
 ---@field meta table                             curl -w '%{json}' (response_code, time_total, size_download, ...)
 ---@field duration_ms number
 ---@field json fun(self: slop.http.Response): any, string?  decode body
@@ -146,7 +148,9 @@ local function seconds(ms)
 end
 
 --- Pure: curl argv + stdin for a request (tests, "copy as curl"). Does not include the -D / -w / -N flags that
---- request() adds.
+--- request() adds. The last two arguments are `--url <url>` (never a bare argument: a url starting with "-" would
+--- be read as an option). A cookie jar whose path has "=" in it gets no `-b` here (curl would read the path as a
+--- cookie, see below): request() reads such a jar through a copy.
 ---@param opts slop.http.Request
 ---@return string[] args, string? stdin
 function M.build_args(opts)
@@ -180,12 +184,20 @@ function M.build_args(opts)
       vim.list_extend(args, { "--max-redirs", tostring(opts.max_redirs) })
     end
   end
-  vim.list_extend(args, { "--max-time", seconds(opts.timeout or DEFAULT_TIMEOUT) })
+  local timeout = opts.timeout or DEFAULT_TIMEOUT
+  if timeout > 0 then -- (0 = no limit)
+    vim.list_extend(args, { "--max-time", seconds(timeout) })
+  end
   if opts.connect_timeout then
     vim.list_extend(args, { "--connect-timeout", seconds(opts.connect_timeout) })
   end
   if opts.cookie_jar then
-    vim.list_extend(args, { "-b", opts.cookie_jar, "-c", opts.cookie_jar })
+    -- curl takes a -b argument with "=" in it as cookie DATA ("name=value"), not as a file: the jar's path
+    -- would go out as a Cookie header, and its cookies never. (-c is always a file name.)
+    if not opts.cookie_jar:find("=", 1, true) then
+      vim.list_extend(args, { "-b", opts.cookie_jar })
+    end
+    vim.list_extend(args, { "-c", opts.cookie_jar })
   end
   if opts.insecure then
     args[#args + 1] = "-k"
@@ -212,7 +224,7 @@ function M.build_args(opts)
       url = url .. (url:find("?", 1, true) and "&" or "?") .. q
     end
   end
-  args[#args + 1] = url
+  vim.list_extend(args, { "--url", url })
   return args, body
 end
 
@@ -372,12 +384,26 @@ for o in LONG_VALUE_NAMES:gmatch("%S+") do
   LONG_VALUE["--" .. o] = true
 end
 
---- Split curl args into the argv without the `-H` values and URLs, those values (`-H @file` references stay) and
---- the URLs (`--url` values and positional arguments). With several operations (`--next`) the URLs stay in place.
+-- options whose value is (or may hold) a credential: a proxy is `scheme://user:password@host`. Their values go
+-- through the private config file, like the URLs.
+local LONG_PRIVATE = {} ---@type table<string, string>  "--proxy" -> config file name "proxy"
+for o in
+  ([[
+  proxy preproxy socks4 socks4a socks5 socks5-hostname user proxy-user oauth2-bearer pass proxy-pass
+  tlspassword proxy-tlspassword
+]]):gmatch("%S+")
+do
+  LONG_PRIVATE["--" .. o] = o
+end
+local SHORT_PRIVATE = { x = "proxy", u = "user", U = "proxy-user" }
+
+--- Split curl args into the argv without the private values, the `-H` values (`-H @file` references stay) and the
+--- config file entries: URLs (`--url` values, positional arguments) and the values of the credential options
+--- (LONG_PRIVATE). With several operations (`--next`) those entries stay in place: each belongs to one of them.
 ---@param args string[]
----@return string[] argv, string[] headers, string[] urls
+---@return string[] argv, string[] headers, {[1]: string, [2]: string}[] entries
 local function take_private(args)
-  local argv, headers, urls, i = {}, {}, {}, 1
+  local argv, headers, entries, i = {}, {}, {}, 1
   local multi = vim.tbl_contains(args, "--next") or vim.tbl_contains(args, "-:")
   local function header(flag, v)
     if v == nil or v:sub(1, 1) == "@" then
@@ -387,19 +413,41 @@ local function take_private(args)
       headers[#headers + 1] = v
     end
   end
+  --- (an empty value is nothing to hide, and a config file cannot say `url = ""`)
+  local function private(name, flag, v)
+    if v == nil or v == "" or multi then
+      argv[#argv + 1] = flag
+      argv[#argv + 1] = v
+    else
+      entries[#entries + 1] = { name, v }
+    end
+  end
   while i <= #args do
     local a = args[i]
+    -- curl also reads "--name=value": without this, "--url=..." and "--header=..." would stay on argv
+    local value ---@type string?
+    local name, attached_value = a:match("^(%-%-[^=]+)=(.*)$")
+    if name and LONG_VALUE[name] then
+      a, value = name, attached_value
+    end
+    --- The value of the long option `a` (the next argument unless it came attached).
+    local function take()
+      if value == nil then
+        i = i + 1
+        value = args[i]
+      end
+      return value
+    end
     if a == "-H" or a == "--header" then
-      header(a, args[i + 1])
-      i = i + 1
-    elseif a == "--url" and not multi and args[i + 1] then
-      urls[#urls + 1] = args[i + 1]
-      i = i + 1
+      header(a, take())
+    elseif a == "--url" then
+      private("url", a, take())
+    elseif LONG_PRIVATE[a] then
+      private(LONG_PRIVATE[a], a, take())
     elseif LONG_VALUE[a] then
-      vim.list_extend(argv, { a, args[i + 1] })
-      i = i + 1
+      vim.list_extend(argv, { a, take() })
     elseif a:sub(1, 1) ~= "-" and not multi then
-      urls[#urls + 1] = a -- curl takes every argument that is no option (nor an option's value) as a URL
+      entries[#entries + 1] = { "url", a } -- curl takes every argument that is no option (nor a value) as a URL
     elseif a:match("^%-[^-]") then
       -- short cluster ("-sS", "-sSX" + value, "-XPOST", "-HX: 1"): the first letter taking a value consumes the
       -- rest of the cluster, or the next argument when it is the last letter
@@ -410,15 +458,19 @@ local function take_private(args)
       local letter, attached = a:sub(p, p), a:sub(p + 1)
       if p > #a then
         argv[#argv + 1] = a
-      elseif letter == "H" then
+      elseif letter == "H" or SHORT_PRIVATE[letter] then
         if p > 2 then
           argv[#argv + 1] = a:sub(1, p - 1)
         end
-        if attached ~= "" then
-          header("-H", attached)
-        else
-          header("-H", args[i + 1])
+        local v = attached
+        if v == "" then
           i = i + 1
+          v = args[i]
+        end
+        if letter == "H" then
+          header("-H", v)
+        else
+          private(SHORT_PRIVATE[letter], "-" .. letter, v)
         end
       else
         argv[#argv + 1] = a
@@ -432,7 +484,7 @@ local function take_private(args)
     end
     i = i + 1
   end
-  return argv, headers, urls
+  return argv, headers, entries
 end
 
 --- Write lines to a new 0600 file in Neovim's private temp dir.
@@ -453,35 +505,63 @@ local function private_file(lines)
   return path
 end
 
---- Header lines for `-H @file`: one header per line (LF only: curl keeps a CR in the value).
+--- A 0600 copy of `path` in Neovim's private temp dir; nil when there is nothing to copy.
+---@param path string
+---@return string?
+local function private_copy(path)
+  local f = io.open(path, "rb")
+  if not f then
+    return nil
+  end
+  local data = f:read("*a") or ""
+  f:close()
+  local copy = vim.fn.tempname()
+  local fd = uv.fs_open(copy, "w", 384) -- 0600
+  if not fd then
+    return nil
+  end
+  local ok = uv.fs_write(fd, data)
+  uv.fs_close(fd)
+  if not ok then
+    os.remove(copy)
+    return nil
+  end
+  return copy
+end
+
+--- Header lines for `-H @file`: one header per line (LF only: curl keeps a CR in the value; a NUL would end the
+--- line early and glue the next header to it). White space at the end is no part of a field value, and an HTTP/2
+--- server drops a field that ends in it (RFC 9113): a value read from a command (`...\n`) must not lose its header.
 ---@param headers string[]
 ---@return string? path, string? err
 local function header_file(headers)
   local lines = {}
   for i, h in ipairs(headers) do
-    lines[i] = (h:gsub("[\r\n]+", " "))
+    lines[i] = (h:gsub("[%z\r\n]+", " "):gsub("%s+$", ""))
   end
   return private_file(lines)
 end
 
 local CONFIG_ESCAPES = { ["\\"] = "\\\\", ['"'] = '\\"', ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
 
---- `url = "..."` lines of a curl config file (`-K file`; backslash escapes inside double quotes).
----@param urls string[]
+--- `name = "value"` lines of a curl config file (`-K file`; backslash escapes inside double quotes): `url` and the
+--- credential options.
+---@param entries {[1]: string, [2]: string}[]
 ---@return string? path, string? err
-local function url_file(urls)
+local function config_file(entries)
   local lines = {}
-  for i, u in ipairs(urls) do
-    lines[i] = ('url = "%s"'):format((u:gsub('[\\"\n\r\t]', CONFIG_ESCAPES)))
+  for i, e in ipairs(entries) do
+    lines[i] = ('%s = "%s"'):format(e[1], (e[2]:gsub('[\\"\n\r\t]', CONFIG_ESCAPES)))
   end
   return private_file(lines)
 end
 
 --- Low-level: run curl with raw args (used by request() and by rest's runner). Call from the main loop.
 --- `-q` is prepended (~/.curlrc is ignored), every `-H <value>` is passed through a private 0600 header file
---- (`-H @file`) and the URLs (`--url` values, positional arguments) through a private 0600 config file (`-K file`),
---- both removed when the run ends: header values (API keys) and URLs (`?key=...`, `user:password@`) never show up on
---- curl's argv.
+--- (`-H @file`), and the URLs (`--url` values, positional arguments) and the values of the options that carry
+--- credentials (`--proxy`/`-x`, `--user`/`-u`, `--proxy-user`/`-U`, `--oauth2-bearer`, ...) through a private 0600
+--- config file (`-K file`), both removed when the run ends: header values (API keys), URLs (`?key=...`,
+--- `user:password@`) and proxy credentials never show up on curl's argv. `--name=value` is read like `--name value`.
 ---@param args string[]                          curl arguments (without "curl")
 ---@param opts slop.http.CurlOpts
 ---@return slop.http.Handle
@@ -491,13 +571,13 @@ function M.curl(args, opts)
   local active = true
   local proc ---@type vim.SystemObj?
   local out, err = {}, {}
-  local argv, headers, urls = take_private(args)
+  local argv, headers, entries = take_private(args)
   local hfile, ufile, herr ---@type string?, string?, string?
   if #headers > 0 then
     hfile, herr = header_file(headers)
   end
-  if not herr and #urls > 0 then
-    ufile, herr = url_file(urls)
+  if not herr and #entries > 0 then
+    ufile, herr = config_file(entries)
   end
   local function cleanup()
     if hfile then
@@ -637,13 +717,19 @@ end
 function M.request(opts)
   assert(type(opts) == "table" and type(opts.on_done) == "function", "slop: http.request needs opts.on_done")
   local args, stdin = M.build_args(opts)
-  local url = table.remove(args)
+  -- for log lines only: never with what a URL may carry (`user:password@`, `?key=`)
+  local label = opts.name or (args[#args]:gsub("//[^/@]*@", "//"):gsub("[?#].*$", ""))
   local hdr_file = vim.fn.tempname()
+  -- a jar whose path has "=" in it (build_args gave it no -b): curl reads its cookies from a copy under a name
+  -- it takes for a file, and writes them back to the jar itself (-c). No copy when the jar does not exist yet.
+  local jar_copy = opts.cookie_jar and opts.cookie_jar:find("=", 1, true) and private_copy(opts.cookie_jar) or nil
+  if jar_copy then
+    vim.list_extend(args, { "-b", jar_copy })
+  end
   vim.list_extend(args, { "-D", hdr_file, "-w", "%{stderr}\n" .. META_MARK .. "%{json}" })
   if opts.stream then
     args[#args + 1] = "-N"
   end
-  args[#args + 1] = url
   local timeout = opts.timeout or DEFAULT_TIMEOUT
   local t0 = uv.hrtime()
   local done = false
@@ -655,9 +741,12 @@ function M.request(opts)
     end
     done = true
     os.remove(hdr_file)
+    if jar_copy then
+      os.remove(jar_copy)
+    end
     local ok, cb_err = pcall(opts.on_done, res, e)
     if not ok then
-      log().error("%s: on_done failed: %s", opts.name or url, cb_err)
+      log().error("%s: on_done failed: %s", label, cb_err)
     end
   end
 
@@ -667,14 +756,16 @@ function M.request(opts)
   -- not handle:is_active(): curl's handle is already inactive when on_exit flushes the decoder (the final event
   -- of a stream without a trailing blank line / newline must still be delivered)
   local cancelled = false
+  local chunks = 0 -- what the decoder produced (with or without an on_chunk to take it)
   if opts.stream then
     local function emit(chunk)
+      chunks = chunks + 1
       if done or cancelled or not opts.on_chunk then
         return
       end
       local ok, cb_err = pcall(opts.on_chunk, chunk, handle)
       if not ok then
-        log().error("%s: on_chunk failed: %s", opts.name or url, cb_err)
+        log().error("%s: on_chunk failed: %s", label, cb_err)
       end
     end
     if opts.stream == "sse" then
@@ -693,8 +784,8 @@ function M.request(opts)
   handle = M.curl(args, {
     stdin = stdin,
     env = opts.env,
-    -- backstop in case curl itself hangs past --max-time
-    timeout = timeout + 2000,
+    -- backstop in case curl itself hangs past --max-time (none without a limit)
+    timeout = timeout > 0 and timeout + 2000 or nil,
     on_stdout = decode and function(data)
       if raw_size < 1024 * 1024 then
         raw_body[#raw_body + 1] = data
@@ -726,7 +817,9 @@ function M.request(opts)
       local header_list, headers, hdr_status = M.parse_headers(read_file(hdr_file))
       local status = tonumber(meta.response_code or meta.http_code) or hdr_status or 0
       local body = decode and "" or stdout
-      if decode and status >= 400 then
+      -- an error body is no stream; neither is an answer the decoder found nothing in (a JSON object, a page):
+      -- the caller gets the text to see what came instead
+      if decode and (status >= 400 or chunks == 0) then
         body = table.concat(raw_body)
       end
       local res = make_response(status, header_list, headers, body, meta, t0)

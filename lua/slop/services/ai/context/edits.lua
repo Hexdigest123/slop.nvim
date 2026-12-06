@@ -5,11 +5,15 @@
 --- Defaults follow copilot's recentEditsProvider (MIT, (c) Microsoft): max 8 edits, 2000 chars per edit.
 ---
 --- Ring: chunks of recently yanked / visited / saved text (llama.vim-style "ring buffer" idea), deduplicated by
---- Jaccard similarity, used as extra volatile context.
+--- Jaccard similarity, used as extra volatile context. A chunk is always whole buffer lines: the rules that find a
+--- secret need the text in front of it (`key: value`, a token's prefix), so a yank that starts inside a line is
+--- recorded as the lines it covers.
 ---
---- Only buffers that are not blocked by core.secrets are tracked; edit diffs are stored RAW and redacted when rendered
---- (hunk-aware), ring chunks are redacted when captured (with look-back, the buffer is at hand then) and again when
---- rendered.
+--- Only buffers that are not blocked by core.secrets are tracked, and no git message buffer (COMMIT_EDITMSG: with
+--- `commit -v` it holds the diff of other files, blocked ones too, under a name no rule matches). Edit diffs are
+--- redacted when recorded (hunk-aware, BEFORE they are cut to size: a token cut short is no longer recognised) and
+--- again when rendered; ring chunks are redacted when captured (with look-back, the buffer is at hand then) and
+--- again when rendered.
 ---@class slop.ai.context.edits
 local M = {}
 
@@ -42,6 +46,9 @@ local function trackable(buf)
   if bytes > M.opts.max_buffer_bytes then
     return false
   end
+  if require("slop.services.ai.context").git_message(buf) then
+    return false
+  end
   return not require("slop.core.secrets").is_blocked(buf)
 end
 
@@ -53,6 +60,25 @@ function M.snapshot(buf, force)
     return
   end
   snapshots[buf] = { tick = api.nvim_buf_get_changedtick(buf), lines = api.nvim_buf_get_lines(buf, 0, -1, false) }
+end
+
+--- The first whole lines of `text` within `limit` bytes (at least two: a hunk header and one line of it).
+---@param text string
+---@param limit integer
+---@return string
+local function head_lines(text, limit)
+  if #text <= limit then
+    return text
+  end
+  local pos, kept, n = 1, 0, 0
+  while pos <= #text do
+    local nl = text:find("\n", pos, true) or (#text + 1)
+    if n >= 2 and nl - 1 > limit then
+      break
+    end
+    kept, n, pos = nl - 1, n + 1, nl + 1
+  end
+  return text:sub(1, kept)
 end
 
 local function truncate_hunks(diff, max)
@@ -112,8 +138,18 @@ function M.flush(buf)
   if not ok or type(diff) ~= "string" or diff == "" then
     return
   end
-  diff = truncate_hunks(diff, M.opts.max_event_chars)
-  events[#events + 1] = { buf = buf, path = api.nvim_buf_get_name(buf), diff = diff, time = vim.uv.now() }
+  -- redact first, then cut to size: a token that the cut shortens is no longer recognised by the rule that hides
+  -- it, and its first characters would be sent. Only the head of a huge diff is looked at; that cut is on a line
+  -- break, so every rule still sees whole lines. redact_diff is hunk-aware (it sees the lines without their
+  -- "+"/"-"/" " prefix: the PEM rule and the path's providers apply); the diff has no file header, `path` names
+  -- its file (a header made up from the name would be split wrongly at a " b/" in it).
+  local path = api.nvim_buf_get_name(buf)
+  local head = head_lines(diff, 16 * M.opts.max_event_chars)
+  diff = truncate_hunks((require("slop.core.secrets").redact_diff(head, { path = path })), M.opts.max_event_chars)
+  if diff == "" then
+    return
+  end
+  events[#events + 1] = { buf = buf, path = path, diff = diff, time = vim.uv.now() }
   while #events > M.opts.max_events do
     table.remove(events, 1)
   end
@@ -178,6 +214,33 @@ function M.ring_add(buf, srow, lines)
   while #ring > M.opts.ring_size do
     table.remove(ring, 1)
   end
+end
+
+--- Add the lines a yank covered to the ring. The register text itself is not used: a character-wise or block-wise
+--- yank starts inside a line, behind what a rule needs to see (the key of `key: value`, the first characters of a
+--- token), and would be stored unredacted.
+---@param buf integer
+---@param reg string[]      v:event.regcontents
+---@param regtype? string   v:event.regtype
+function M.ring_yank(buf, reg, regtype)
+  if #reg < M.opts.ring_min_lines or not api.nvim_buf_is_valid(buf) then
+    return
+  end
+  -- (the marks are the only position a yank reports)
+  local s = api.nvim_buf_get_mark(buf, "[")[1] - 1
+  local e = api.nvim_buf_get_mark(buf, "]")[1] - 1
+  if s < 0 or e < s then
+    return
+  end
+  local lines = api.nvim_buf_get_lines(buf, s, math.min(e + 1, s + M.opts.ring_chunk_lines), false)
+  -- under :lockmarks the marks are those of an earlier change. The 2nd line of a yank is a whole line of the
+  -- buffer (a slice of it for a block): when it is not, these are other rows.
+  local l2, r2 = lines[2], reg[2]
+  local block = (regtype or ""):sub(1, 1) == "\22"
+  if not l2 or not (l2 == r2 or (block and l2:find(vim.trim(r2), 1, true))) then
+    return
+  end
+  M.ring_add(buf, s, lines)
 end
 
 --- Chunk around the cursor of the current window.
@@ -246,10 +309,10 @@ function M.attach()
     group = group,
     desc = "slop: ai context ring (yank)",
     callback = function(ev)
-      local reg = vim.v.event.regcontents
-      if type(reg) == "table" and #reg > 0 then
-        local row = api.nvim_buf_get_mark(ev.buf, "[")[1] - 1
-        M.ring_add(ev.buf, math.max(0, row), vim.list_slice(reg, 1, M.opts.ring_chunk_lines))
+      local e = vim.v.event
+      -- yanks only ("recently yanked"): text that was deleted or changed is not offered back as context
+      if e.operator == "y" and type(e.regcontents) == "table" then
+        M.ring_yank(ev.buf, e.regcontents, e.regtype)
       end
     end,
   })
@@ -271,16 +334,23 @@ function M.attach()
   M.snapshot(api.nvim_get_current_buf())
 end
 
---- Forget everything (tests).
+--- Stop tracking and forget everything: autocmds, timers, baselines, events and ring (context.untrack(), tests).
 function M.reset()
   snapshots, events, ring = {}, {}, {}
   for _, t in pairs(timers) do
-    t:stop()
-    t:close()
+    if not t:is_closing() then
+      t:stop()
+      t:close()
+    end
   end
   timers = {}
   attached = false
   pcall(api.nvim_del_augroup_by_name, "slop.ai.context")
+end
+
+---@return boolean
+function M.is_attached()
+  return attached
 end
 
 return M

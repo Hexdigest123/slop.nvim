@@ -32,11 +32,20 @@ function M.endpoint(p, stream)
         .. (#params > 0 and ("?" .. table.concat(params, "&")) or "")
     end
   end
-  url = url:gsub("/+$", "")
-  if stream then
-    return ("%s/%s:streamGenerateContent?alt=sse"):format(url, p.model)
+  -- the models base: its own query (`?key=...`) stays the query of the method url
+  local base, query = url:match("^([^?#]*)%??([^#]*)")
+  local params = stream and { "alt=sse" } or {}
+  for kv in query:gmatch("[^&]+") do
+    if not kv:match("^alt=") then
+      params[#params + 1] = kv
+    end
   end
-  return ("%s/%s:generateContent"):format(url, p.model)
+  return ("%s/%s:%s%s"):format(
+    (base:gsub("/+$", "")),
+    p.model,
+    stream and "streamGenerateContent" or "generateContent",
+    #params > 0 and ("?" .. table.concat(params, "&")) or ""
+  )
 end
 
 function M.chat(p, req, key)
@@ -84,11 +93,13 @@ end
 
 function M.delta(ev)
   local ok, obj = pcall(vim.json.decode, ev.data, { luanil = { object = true, array = true } })
-  if not ok or type(obj) ~= "table" then
-    return nil
+  obj = ok and obj or nil
+  local emsg = P.stream_error(ev, obj)
+  if emsg then
+    return nil, true, emsg
   end
-  if obj.error then
-    return nil, true, P.error_message(obj)
+  if type(obj) ~= "table" then
+    return nil
   end
   local text, c = text_of(obj)
   local done = type(c) == "table" and c.finishReason ~= nil and c.finishReason ~= vim.NIL or nil

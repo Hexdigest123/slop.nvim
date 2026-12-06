@@ -513,5 +513,387 @@ describe("services.ai.context", function()
         end, w)
       )
     end)
+
+    it("files() filters and sorts a large list in steps: a bounded first call, no long stall later", function()
+      local dir = h.tmpdir("biglist")
+      -- git's answer: 120000 paths, far from sorted, two blocked ones among them
+      local names, n = {}, 120000
+      for i = 1, n do
+        names[i] = ("pkg%03d/file_%06d.lua"):format((i * 7919) % 211, (i * 104729) % n)
+      end
+      local listed = vim.list_extend({ "pkg000/.env", "keys/id_rsa" }, names)
+      h.write(dir .. "/list", table.concat(listed, "\0") .. "\0")
+      local bin = h.tmpdir("bin")
+      h.write(bin .. "/git", "#!/bin/sh\ncat '" .. dir .. "/list'\n")
+      vim.uv.fs_chmod(bin .. "/git", tonumber("755", 8))
+      local path = vim.env.PATH
+      vim.env.PATH = bin .. ":" .. path
+      ctx.files_wait = 60
+      local t0 = vim.uv.hrtime()
+      local ok, first = pcall(ctx.files, dir)
+      local first_ms = (vim.uv.hrtime() - t0) / 1e6
+      local all = {}
+      local complete = ok and vim.wait(20000, function()
+        all = ctx.files(dir)
+        return #all == n
+      end, 10)
+      -- a refresh of the complete list: the stale one is returned at once, the new one must not arrive in one go
+      local worst, last = 0, vim.uv.hrtime()
+      local timer = assert(vim.uv.new_timer())
+      timer:start(0, 5, function()
+        local now = vim.uv.hrtime()
+        worst, last = math.max(worst, (now - last) / 1e6), now
+      end)
+      ctx.files_ttl = 0
+      local stale = complete and ctx.files(dir) or {}
+      ctx.files_ttl = 30000
+      vim.wait(1500, function()
+        return false
+      end, 5)
+      timer:stop()
+      timer:close()
+      vim.env.PATH = path
+      assert(ok, first)
+      assert.is_true(complete, "the whole list never arrived")
+      assert.truthy(first_ms < 60 + 300, ("the first call took %d ms"):format(first_ms))
+      table.sort(names)
+      -- (is_true, not same: a failure would print megabytes)
+      assert.is_true(vim.deep_equal(names, all), "the list is not the sorted, filtered list of git")
+      assert.is_true(#stale == n)
+      local sorted = vim.list_slice(first)
+      table.sort(sorted)
+      assert.is_true(vim.deep_equal(sorted, first), "the part returned first is sorted")
+      assert.falsy(vim.tbl_contains(first, "pkg000/.env"))
+      assert.truthy(worst < 200, ("the main loop stood still for %d ms during the refresh"):format(worst))
+    end)
+
+    it("file() / rules(): `$NAME` and a leading `~` belong to a file name; another encoding is read as text", function()
+      local dir = h.tmpdir("names")
+      vim.uv.os_setenv("SLOP_TEST_ID", "expanded")
+      h.write(dir .. "/routes/$SLOP_TEST_ID.tsx", "export const id = 1\n")
+      h.write(dir .. "/~notes.md", "tilde\n")
+      h.write(dir .. "/$SLOP_TEST_ID/AGENTS.md", "rules")
+      assert.equal("export const id = 1\n", assert(ctx.file("routes/$SLOP_TEST_ID.tsx", { root = dir })).text)
+      assert.equal("tilde\n", assert(ctx.file("~notes.md", { root = dir })).text)
+      assert.equal("~notes.md", ctx.file("~notes.md", { root = dir }).rel)
+      local rules = ctx.rules(dir .. "/$SLOP_TEST_ID", { "AGENTS.md" })
+      assert.equal("rules", rules[1] and rules[1].text)
+      -- a live buffer of such a file is found too
+      vim.cmd.edit(vim.fn.fnameescape(dir .. "/routes/$SLOP_TEST_ID.tsx"))
+      api.nvim_buf_set_lines(0, 0, -1, false, { "unsaved" })
+      assert.equal("unsaved", ctx.file("routes/$SLOP_TEST_ID.tsx", { root = dir }).text)
+      -- latin1 bytes from disk would make the request invalid UTF-8
+      h.write(dir .. "/latin1.txt", "caf\xe9 cr\xe8me\n")
+      assert.equal("café crème\n", ctx.file("latin1.txt", { root = dir }).text)
+      h.write(dir .. "/utf8.txt", "café ✓ 中文 🙂\n")
+      assert.equal("café ✓ 中文 🙂\n", ctx.file("utf8.txt", { root = dir }).text)
+    end)
+  end)
+
+  describe("what is never sent", function()
+    local GIT = {
+      "# Please enter the commit message for your changes. Lines starting",
+      "# with '#' will be ignored, and an empty message aborts the commit.",
+      "#",
+      "# Changes to be committed:",
+      "#\tmodified:   .env",
+      "#\tmodified:   config.lua",
+      "#",
+    }
+    local DIFF = {
+      "diff --git a/.env b/.env",
+      "index 1111111..2222222 100644",
+      "--- a/.env",
+      "+++ b/.env",
+      "@@ -1 +1 @@",
+      "-DB_PASSWORD=hunter2",
+      "+DB_PASSWORD=hunter3-new",
+      "diff --git a/config.lua b/config.lua",
+      "--- a/config.lua",
+      "+++ b/config.lua",
+      "@@ -1 +1 @@",
+      "-return { port = 80 }",
+      "+return { port = tonumber(os.getenv('PORT')) }",
+    }
+
+    --- A `git commit -v` buffer: message, git's comments, scissors line, diff.
+    local function commit_buf(message, cc, name, ft)
+      local lines = vim.list_slice(message)
+      for _, l in ipairs(GIT) do
+        lines[#lines + 1] = cc .. l:sub(2)
+      end
+      lines[#lines + 1] = cc .. " ------------------------ >8 ------------------------"
+      lines[#lines + 1] = cc .. " Do not modify or remove the line above."
+      lines[#lines + 1] = cc .. " Everything below it will be ignored."
+      vim.list_extend(lines, DIFF)
+      local dir = h.tmpdir("commit")
+      return file_buf(dir .. "/.git/" .. (name or "COMMIT_EDITMSG"), lines, ft), lines
+    end
+
+    local function sent(c)
+      return c.prompt .. "\n" .. c.suffix
+    end
+
+    it("git commit -v: only the message is context, nothing from the scissors line on, no comment line", function()
+      local message = { "fix: read the port from the ", "", "The old default was wrong." }
+      -- by filetype, and by name alone (filetype detection off)
+      for _, ft in ipairs({ "gitcommit", false }) do
+        local b = commit_buf(message, "#", nil, ft or nil)
+        local c = ctx.fim(b, 0, #message[1], {})
+        assert.is_nil(c.blocked)
+        local all = sent(c)
+        local never = { "hunter", "DB_PASSWORD", ">8", "Changes to be committed", "modified:", "diff --git", "PORT" }
+        for _, leak in ipairs(never) do
+          assert.falsy(all:find(leak, 1, true), ("%q is sent:\n%s"):format(leak, all))
+        end
+        assert.matches("fix: read the port from the $", c.prompt)
+        assert.equal("\n\nThe old default was wrong.", c.suffix)
+        assert.equal(2, c.meta.suffix_row)
+        assert.is_true(c.meta.suffix_complete)
+        -- in a comment line, on the scissors line, in the diff: nothing to complete, nothing sent
+        for _, row in ipairs({ 3, 10, 13, 19 }) do
+          local d = ctx.fim(b, row, 2, {})
+          assert.is_true(d.blocked, "row " .. row)
+          assert.equal("", d.prompt .. d.suffix)
+        end
+      end
+    end)
+
+    it("git messages: another comment character, no scissors line, a scissors line that was edited away", function()
+      -- core.commentChar = ";": the scissors line says so, and a "#" line is text of the message
+      local b = commit_buf({ "# 1.2.0", "", "release notes: " }, ";")
+      local c = ctx.fim(b, 2, 15, {})
+      assert.matches("# 1%.2%.0\n\nrelease notes: $", c.prompt)
+      assert.equal("", c.suffix)
+      assert.falsy(sent(c):find("hunter", 1, true) or sent(c):find("modified:", 1, true))
+      -- plain `git commit`: no scissors line, the comment block ends the buffer
+      local plain = vim.list_extend({ "feat: add ", "", "body" }, GIT)
+      b = file_buf(h.tmpdir("plain") .. "/.git/COMMIT_EDITMSG", plain, "gitcommit")
+      c = ctx.fim(b, 0, 10, {})
+      assert.equal("\n\nbody", c.suffix)
+      assert.falsy(sent(c):find("modified:", 1, true))
+      -- the scissors line deleted by hand: git would take the diff as message text; it is still not sent
+      local cut = vim.list_extend({ "wip ", "" }, DIFF)
+      b = file_buf(h.tmpdir("noscissors") .. "/.git/COMMIT_EDITMSG", cut, "gitcommit")
+      c = ctx.fim(b, 0, 4, {})
+      assert.equal("\n", c.suffix)
+      assert.falsy(sent(c):find("hunter", 1, true))
+      -- other messages of git (a merge, a tag) follow the same rules
+      b = commit_buf({ "Merge branch 'x'", "" }, "#", "MERGE_MSG", "gitcommit")
+      assert.falsy(sent(ctx.fim(b, 1, 0, {})):find("hunter", 1, true))
+    end)
+
+    it("a git message buffer is not tracked (edits, ring) and is no neighbour: no rule knows its diff", function()
+      local edits = require("slop.services.ai.context.edits")
+      ctx.track()
+      local b, lines = commit_buf({ "fix: x", "" }, "#", nil, "gitcommit")
+      edits.snapshot(b, true)
+      api.nvim_buf_set_lines(b, 0, 1, false, { "fix: the port" })
+      edits.flush(b)
+      edits.ring_add(b, 8, vim.list_slice(lines, 9, 24))
+      api.nvim_win_set_cursor(0, { 16, 0 })
+      vim.cmd("silent normal! V6jy")
+      vim.cmd("silent write")
+      -- leaving it (BufLeave takes the lines around the cursor of a tracked buffer)
+      local other = commit_buf({ "fix: y", "" }, "#", "MERGE_MSG", "gitcommit")
+      assert.equal(0, #edits.events())
+      assert.equal(0, #edits.ring())
+      local ref = table.concat(api.nvim_buf_get_lines(other, 0, -1, false), "\n")
+      assert.are.same({}, require("slop.services.ai.context.neighbors").snippets(other, ref))
+      local code = file_buf(h.tmpdir("code") .. "/main.lua", { "local x = 1", "" }, "lua")
+      assert.falsy(sent(ctx.fim(code, 1, 0, {})):find("hunter", 1, true))
+    end)
+
+    it("a yank that starts inside a line is recorded as the whole lines it covers; a delete is not recorded", function()
+      local edits = require("slop.services.ai.context.edits")
+      ctx.track()
+      local lines = {
+        "local cfg = {}",
+        'cfg.token = "SECRETabc123xyz"',
+        'cfg.host = "example.test"',
+        "cfg.port = 8080",
+        "return cfg",
+      }
+      local b = file_buf(h.tmpdir("yank") .. "/cfg.lua", lines, "lua")
+      local col = lines[2]:find("abc123", 1, true) - 1
+      local whole = { 'cfg.token = "<redacted>"', lines[3], lines[4] }
+      -- character-wise and block-wise, both from the middle of the secret: the rule needs its first characters
+      for _, keys in ipairs({ "v2j$y", "\22" .. "2j$y" }) do
+        edits.reset()
+        ctx.track()
+        api.nvim_win_set_cursor(0, { 2, col })
+        vim.cmd("silent normal! " .. keys)
+        assert.equal(1, #edits.ring(), keys)
+        assert.are.same(whole, edits.ring()[1].lines, keys)
+      end
+      local other = file_buf(h.tmpdir("yank2") .. "/main.lua", { "local x = 1", "" }, "lua")
+      assert.falsy(ctx.fim(other, 1, 0, { neighbors = false, recent_edits = false }).prompt:find("abc123", 1, true))
+      -- deleted (or changed) text is not offered back
+      vim.cmd("silent buffer " .. b)
+      edits.reset()
+      ctx.track()
+      vim.cmd("silent normal! 2G3dd")
+      vim.cmd("silent normal! u")
+      api.nvim_win_set_cursor(0, { 2, col })
+      vim.cmd("silent normal! v2j$d")
+      vim.cmd("silent normal! u")
+      assert.equal(0, #edits.ring())
+      -- marks that are not those of the yank (:lockmarks): other rows are not taken for it
+      vim.cmd("silent normal! 3G3yy")
+      edits.reset()
+      ctx.track()
+      vim.cmd("silent lockmarks normal! 1G3yy")
+      assert.equal(0, #edits.ring())
+    end)
+
+    it("a recent-edit diff is redacted before it is cut to size: no head of a token is left", function()
+      local edits = require("slop.services.ai.context.edits")
+      local token = "sk-" .. string.rep("Ab1", 14)
+      for pad = 1900, 1990, 6 do -- (the cut at 2000 characters falls inside the token for most of these)
+        edits.reset()
+        local o = file_buf(h.tmpdir("cut") .. "/notes.md", { "# notes" }, "markdown")
+        edits.snapshot(o, true)
+        api.nvim_buf_set_lines(o, 1, 1, false, { string.rep("x", pad) .. " " .. token .. " tail" })
+        edits.flush(o)
+        local diff = edits.events()[1].diff
+        assert.truthy(#diff <= edits.opts.max_event_chars)
+        assert.falsy(diff:find("sk-Ab", 1, true), "pad " .. pad)
+        local b = file_buf(h.tmpdir("cut2") .. "/main.lua", { "x", "" }, "lua")
+        assert.falsy(ctx.fim(b, 1, 0, { neighbors = false, ring = false }).prompt:find("sk-Ab", 1, true), "pad " .. pad)
+      end
+    end)
+
+    it("a recent edit of a file with ' b/' in its path is redacted with that file's rules, on both sides", function()
+      -- a rule by file name: a header made up from the path ("diff --git a/<path> b/<path>") is split at the first
+      -- " b/", and the removed lines were then judged by the rules of ".../my"
+      local asked = {}
+      secrets.register({
+        name = "conf",
+        match_path = function(path)
+          asked[path] = true
+          return path:match("%.conf$") ~= nil
+        end,
+        spans = function(_, lines, first_row)
+          local out = {}
+          for i, l in ipairs(lines) do
+            local s, e = l:match("^token = ()%S+()")
+            if s then
+              out[#out + 1] = { row = first_row + i - 1, col = s - 1, end_col = e - 1 }
+            end
+          end
+          return out
+        end,
+      })
+      local edits = require("slop.services.ai.context.edits")
+      local path = h.tmpdir("split") .. "/my b/app.conf"
+      local o = file_buf(path, { "name = app", "token = old-value-1", "port = 80" }, "conf")
+      edits.snapshot(o, true)
+      asked = {}
+      api.nvim_buf_set_lines(o, 1, 2, false, { "token = new-value-2" })
+      edits.flush(o)
+      local diff = edits.events()[1].diff
+      assert.falsy(diff:find("old-value-1", 1, true) or diff:find("new-value-2", 1, true), diff)
+      local b = file_buf(h.tmpdir("split2") .. "/main.lua", { "x", "" }, "lua")
+      local c = ctx.fim(b, 1, 0, { neighbors = false, ring = false })
+      assert.truthy(c.parts.edits:find("my b/app.conf", 1, true), c.parts.edits)
+      assert.truthy(c.parts.edits:find("-token = <redacted>", 1, true), c.parts.edits)
+      assert.truthy(c.parts.edits:find("+token = <redacted>", 1, true), c.parts.edits)
+      assert.falsy(c.prompt:find("-value-", 1, true), c.prompt)
+      -- the rules were asked about the file itself, never about a piece of its path
+      assert.is_true(asked[path])
+      for p in pairs(asked) do
+        assert.truthy(p == path or not p:find("my", 1, true), "a rule was asked about " .. p)
+      end
+    end)
+
+    it("diagnostics of rows that hold a secret are left out; a secret another message quotes is replaced", function()
+      -- a rule by position (`password = "..."`): the value itself has no shape a rule could find in a message
+      secrets.register({
+        name = "kv",
+        spans = function(_, lines, first_row)
+          local out = {}
+          for i, l in ipairs(lines) do
+            local s, e = l:match('password = "()[^"]*()"')
+            if s then
+              out[#out + 1] = { row = first_row + i - 1, col = s - 1, end_col = e - 1 }
+            end
+          end
+          return out
+        end,
+      })
+      local b = file_buf(
+        h.tmpdir("dgs") .. "/settings.lua",
+        { "local debug = true", 'local password = "correct-horse"', "local again = password", "local hosts = {}", "" },
+        "lua"
+      )
+      local W = vim.diagnostic.severity.WARN
+      vim.diagnostic.set(api.nvim_create_namespace("test.diag.secret"), b, {
+        { lnum = 1, col = 17, message = "Possible hardcoded password: 'correct-horse'", severity = W },
+        { lnum = 0, end_lnum = 1, col = 0, message = "block starts here (ends at 'correct-horse')", severity = W },
+        { lnum = 2, col = 6, message = "same value as line 2 ('correct-horse')", severity = W },
+        { lnum = 3, col = 6, message = "unused local `hosts`", severity = W },
+      })
+      local c = ctx.fim(b, 4, 0, { neighbors = false, recent_edits = false, ring = false })
+      assert.falsy(c.prompt:find("correct-horse", 1, true), c.prompt)
+      assert.falsy(c.prompt:find("hardcoded", 1, true), "the diagnostic of the secret's row is left out")
+      assert.falsy(c.prompt:find("block starts", 1, true), "also one that only ends in that row")
+      assert.matches("%-%- 3:7 %- same value as line 2 %('<redacted>'%)", c.prompt)
+      assert.matches("%-%- 4:7 %- unused local `hosts`", c.prompt)
+    end)
+
+    it("a ring chunk that a neighbour snippet shows already is not sent a second time", function()
+      local edits = require("slop.services.ai.context.edits")
+      local dir = h.tmpdir("dup")
+      local o = file_buf(
+        dir .. "/other.lua",
+        { "local function compute_total(items, tax_rate)", "  return items * tax_rate", "end" },
+        "lua"
+      )
+      edits.ring_add(o, 0, api.nvim_buf_get_lines(o, 0, 3, false))
+      local b = file_buf(dir .. "/main.lua", { "local total = compute_total(items, tax_rate)", "" }, "lua")
+      local c = ctx.fim(b, 1, 0, { recent_edits = false })
+      assert.matches("compute_total", c.parts.neighbors)
+      assert.equal("", c.parts.ring)
+      c = ctx.fim(b, 1, 0, { recent_edits = false, neighbors = false })
+      assert.matches("compute_total", c.parts.ring)
+    end)
+
+    it("tracking lasts as long as an owner is left: a module that is disabled is none any more", function()
+      local edits = require("slop.services.ai.context.edits")
+      local function autocmds()
+        local ok, list = pcall(api.nvim_get_autocmds, { group = "slop.ai.context" })
+        return ok and #list or 0
+      end
+      local b = file_buf(
+        h.tmpdir("own") .. "/a.lua",
+        { "local alpha = 1", "local beta = 2", "local gamma = alpha + beta", "return gamma" },
+        "lua"
+      )
+      ctx.track("complete")
+      ctx.track("mine")
+      assert.truthy(autocmds() > 0)
+      edits.snapshot(b, true)
+      api.nvim_buf_set_lines(b, 0, 1, false, { "local alpha = 10" })
+      api.nvim_exec_autocmds("TextChanged", { buffer = b }) -- (starts the buffer's flush timer)
+      edits.flush(b)
+      edits.ring_add(b, 0, api.nvim_buf_get_lines(b, 0, 4, false))
+      assert.are.same({ 1, 1 }, { #edits.events(), #edits.ring() })
+      ctx.untrack("mine")
+      assert.truthy(autocmds() > 0, "another owner is left")
+      assert.is_true(edits.is_attached())
+      -- what :Slop modules disable complete (or setup({ complete = false })) fires
+      require("slop.core.events").emit(nil, "ModuleDisabled", { name = "complete" })
+      assert.equal(0, autocmds())
+      assert.is_false(edits.is_attached())
+      assert.are.same({ 0, 0 }, { #edits.events(), #edits.ring() })
+      api.nvim_buf_set_lines(b, 1, 2, false, { "local beta = 20" })
+      api.nvim_exec_autocmds("TextChanged", { buffer = b })
+      vim.cmd("silent normal! ggV2jy")
+      vim.wait(edits.opts.debounce + 150)
+      assert.are.same({ 0, 0 }, { #edits.events(), #edits.ring() })
+      -- enabled again: tracking again
+      ctx.track("complete")
+      assert.truthy(autocmds() > 0)
+    end)
   end)
 end)

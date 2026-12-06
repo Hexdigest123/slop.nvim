@@ -120,17 +120,33 @@ local function strip_think(s)
   return s
 end
 
+--- `s` without the white space at its end. (Not gsub("%s+$", ""): that pattern is tried at every position of a
+--- white space run, quadratic in its length; a reply with thousands of blank lines froze the editor.)
+---@param s string
+---@return string
+local function rtrim(s)
+  return s:match("^(.*%S)") or ""
+end
+
 --- Split a chat reply into candidates.
 ---@param text string
 ---@return string[]
 function M.parse(text)
   local out = {}
   text = strip_think(((text or ""):gsub("\r\n", "\n")))
-  for part in (text .. "\n" .. M.separator):gmatch("(.-)\n?%s*" .. vim.pesc(M.separator)) do
-    part = M.strip_fence(part):gsub("^\n", ""):gsub("%s+$", "")
-    if part:match("%S") then
+  local init = 1
+  while init <= #text + 1 do
+    local s, e = text:find(M.separator, init, true)
+    -- (the white space in front of a separator, its line break included, is no part of the candidate)
+    local part = rtrim(text:sub(init, (s or #text + 1) - 1))
+    part = rtrim((M.strip_fence(part):gsub("^\n", "")))
+    if part ~= "" then
       out[#out + 1] = part
     end
+    if not s then
+      break
+    end
+    init = e + 1
   end
   return out
 end
@@ -139,14 +155,18 @@ end
 ---@param text string
 ---@return string
 function M.first_partial(text)
-  text = strip_think(text)
+  -- like parse(): a reply with CRLF line ends must not show its "\r" (alone at the end: its "\n" comes next)
+  text = strip_think((text:gsub("\r\n", "\n"):gsub("\r$", "")))
   local at = text:find(M.separator, 1, true)
   local first = at and text:sub(1, at - 1) or text
   -- hide a partially streamed separator ("<EN") and the line break before a separator
   local cut
   first, cut = first:gsub("<[%u]*$", "")
   if at or cut > 0 then
-    first = first:gsub("\n%s*$", "")
+    -- from the first line break of the white space at the end (linear, see rtrim)
+    local body = rtrim(first)
+    local nl = first:find("\n", #body + 1, true)
+    first = nl and first:sub(1, nl - 1) or first
   end
   first = first:gsub("^%s*```[%w_+%-]*\n", "")
   -- an opening fence still streaming ("``", "```lu") would become the shown prefix and freeze the preview;

@@ -148,6 +148,8 @@ function M.snippets(buf, ref_text, opts)
       and name ~= ""
       and M.family(vim.bo[b].filetype) == ft
       and not secrets.is_blocked(b)
+      -- (a commit message buffer may hold the diff of other files, blocked ones too)
+      and not require("slop.services.ai.context").git_message(b)
     then
       local excluded = false
       for _, e in ipairs(EXCLUDED) do
@@ -193,6 +195,11 @@ end
 ---@param buf integer
 function M.forget(buf)
   cache[buf] = nil
+end
+
+--- Drop every cached token set (context.untrack()).
+function M.reset()
+  cache = {}
 end
 
 return M

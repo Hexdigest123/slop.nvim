@@ -45,7 +45,12 @@ end
 
 function M.delta(ev)
   local ok, obj = pcall(vim.json.decode, ev.data, { luanil = { object = true, array = true } })
-  if not ok or type(obj) ~= "table" then
+  obj = ok and obj or nil
+  local emsg = P.stream_error(ev, obj)
+  if emsg then
+    return nil, true, emsg
+  end
+  if type(obj) ~= "table" then
     return nil
   end
   local t = obj.type or ev.event
