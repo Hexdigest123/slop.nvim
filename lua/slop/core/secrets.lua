@@ -95,6 +95,7 @@ local function ensure()
     desc = "slop: re-check secret providers after setup()",
     callback = function()
       ensured = false
+      generation = generation + 1 -- core block/detector changes count even when cloak is disabled
     end,
   })
 end
@@ -126,8 +127,7 @@ function M.unregister(name)
   generation = generation + 1
 end
 
---- Changes whenever a provider is registered or unregistered: what was computed with the providers of another
---- generation (cloak's per-buffer display state) is stale.
+--- Changes when configuration or providers change. Context cached under another policy is stale.
 ---@return integer
 function M.generation()
   return generation
@@ -967,6 +967,66 @@ function M.diff_paths(l)
   return l:match("^diff %-%-git a/(.-) b/(.+)$")
 end
 
+--- Rows protected in a full snapshot, before a recent-edit diff cuts both key markers off.
+local function key_rows(lines)
+  if lines then
+    local rows = {}
+    pem_spans(lines, function(i)
+      rows[i] = true
+    end)
+    return rows
+  end
+end
+
+--- A patch starts part way through a file. Was a key open there? Git reports marker positions in the blob,
+--- not from the file on disk (which may have changed). nil means no blob was available.
+local function open_key(markers, first)
+  if not markers then
+    return nil
+  end
+  local lo, hi = 1, #markers
+  while lo <= hi do
+    local mid = math.floor((lo + hi) / 2)
+    if markers[mid].row < first then
+      lo = mid + 1
+    else
+      hi = mid - 1
+    end
+  end
+  return hi > 0 and markers[hi].open
+end
+
+--- Mask the leading run only: a marker mentioned in source code does not turn the rest of the file into a
+--- key. For standalone patches without blob context require evidence of a base64 body, not just short words.
+local function redact_fragment(lines, red, first, markers, ph)
+  if first <= 1 then
+    return
+  end
+  local open = open_key(markers, first)
+  if open == false then
+    return
+  end
+  local last = 0
+  for i, l in ipairs(lines) do
+    if find_marker(l, PEM_BEGIN) or find_marker(l, PEM_END) then
+      break
+    end
+    local kind = key_kind(l, true)
+    if not kind then
+      break
+    end
+    open = open or kind == "body" or (#l >= 48 and kind == "weak")
+    last = i
+  end
+  if open then
+    for i = 1, last do
+      if lines[i]:find("%S") then
+        red[i] = ph
+      end
+    end
+  end
+end
+
 --- Redact a unified git diff: sections of blocked files are omitted entirely (for renames/copies when EITHER side
 --- is blocked: the "-" lines hold the old file's content), other content lines are redacted with that file's
 --- providers. Each hunk is redacted as a whole (old side = context + "-" lines with the old path's rules, new side =
@@ -979,14 +1039,14 @@ end
 --- buffer). It is used for every section instead of what the headers say (a path with " b/" in it cannot be told
 --- from a "diff --git a/… b/…" line), and for hunks that come without any header.
 ---@param diff string
----@param opts? {root?: string, path?: string}
+---@param opts? {root?: string, path?: string, old_lines?: string[], new_lines?: string[], markers?: table}
 ---@return string diff, integer n
 function M.redact_diff(diff, opts)
   ensure()
   -- (a table only: callers pass on multiple results, e.g. redact_diff(sanitize_diff(d)) gives a count here)
-  local root = type(opts) == "table" and type(opts.root) == "string" and opts.root ~= "" and vim.fs.normalize(opts.root)
-    or nil
-  local fixed = type(opts) == "table" and type(opts.path) == "string" and opts.path ~= "" and opts.path or nil
+  opts = type(opts) == "table" and opts or {}
+  local root = type(opts.root) == "string" and opts.root ~= "" and vim.fs.normalize(opts.root) or nil
+  local fixed = type(opts.path) == "string" and opts.path ~= "" and opts.path or nil
   --- The path rules see: absolute below `root` (the diff header keeps the relative one).
   ---@param p string?  nil: a hunk before any file header
   ---@return string?
@@ -1009,6 +1069,8 @@ function M.redact_diff(diff, opts)
   local out, n = {}, 0
   local path, old_path, skipping, in_hunk = fixed, fixed, false, false
   local hunk = {} ---@type {sign: string, body: string}[]
+  local starts, blobs = {}, {}
+  local protected = { ["-"] = key_rows(opts.old_lines), ["+"] = key_rows(opts.new_lines) }
   local ph = M.placeholder()
   local function count(str, needle)
     if needle == "" then
@@ -1031,10 +1093,15 @@ function M.redact_diff(diff, opts)
         idx[#idx + 1], bodies[#bodies + 1] = i, e.body
       end
     end
-    local red = M.redact_lines(full(keep == "-" and old_path or path), bodies, 0)
+    local first = starts[keep] or 1
+    local red = M.redact_lines(full(keep == "-" and old_path or path), bodies, math.max(0, first - 1))
+    local rows = protected[keep]
+    if not rows then
+      redact_fragment(bodies, red, first, opts.markers and opts.markers[blobs[keep]], ph)
+    end
     local res = {}
     for j, i in ipairs(idx) do
-      res[i] = red[j]
+      res[i] = rows and rows[first + j - 1] and ph or red[j]
     end
     return res
   end
@@ -1065,6 +1132,7 @@ function M.redact_diff(diff, opts)
     local a, b = M.diff_paths(l)
     if b then
       flush()
+      blobs, starts = {}, {}
       if fixed then
         a, b = fixed, fixed
       end
@@ -1079,10 +1147,15 @@ function M.redact_diff(diff, opts)
     elseif not skipping then
       if l:match("^@@") then
         flush()
+        local from, to = l:match("^@@ %-(%d+),?%d* %+(%d+)")
+        starts["-"], starts["+"] = tonumber(from), tonumber(to)
         in_hunk = true
         -- "@@ -8,5 +8,5 @@ Authorization: Bearer …": only the ranges are kept
         out[#out + 1] = l:match("^@@+ [%-+,%d ]+ @@+") or l:match("^@+")
       elseif not in_hunk then
+        if vim.startswith(l, "index ") then
+          blobs["-"], blobs["+"] = l:match("^index (%x+)%.%.(%x+)")
+        end
         -- the old side of a rename/copy holds the OLD file's content: honour its block globs and rules too
         -- (git ends the ---/+++ names with a TAB when they contain a space; a name with a TAB in it is quoted)
         local pa = not fixed

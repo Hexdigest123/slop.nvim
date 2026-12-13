@@ -89,7 +89,8 @@ keeps (an integer >= 1). `secrets.block` globs without a "/" match the file
 name, the others match below any directory; a leading `~/` is your home
 directory. Letter case is ignored (`.ENV`, `Secrets.yaml` and `server.PEM`
 are blocked like their lower-case names), and a glob that is not valid is
-reported as an invalid option instead of silently matching nothing.
+reported as an invalid option. If the replacement list is invalid, slop
+keeps the default block list plus the valid globs from your list.
 `secrets.agent_reads`: "deny"
 (default): ACP agents cannot read blocked files; "allow": slop's own
 `fs/read_text_file` serves them to an agent redacted: a file with cloak

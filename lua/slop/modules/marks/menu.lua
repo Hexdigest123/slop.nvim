@@ -106,17 +106,30 @@ local function save(s)
   end
   local list = s.list
   store.sync(list)
-  local old = {}
+  local old, initial = {}, {}
+  for _, p in ipairs(s.initial) do
+    initial[p] = true
+  end
   for _, item in ipairs(list.items) do
     old[item.path] = item
   end
-  local items = {}
-  for i, p in ipairs(paths) do
-    local o = old[p]
-    items[i] = { path = p, row = o and o.row or 1, col = o and o.col or 0 }
+  -- Merge membership against the opening snapshot. Deletions on either side win; entries the menu never
+  -- showed are appended in disk order, unless the user gave one a specific place in the edited menu.
+  local items, kept = {}, {}
+  for _, p in ipairs(paths) do
+    if old[p] or not initial[p] then
+      items[#items + 1] = old[p] or { path = p, row = 1, col = 0 }
+      kept[p] = true
+    end
+  end
+  for _, item in ipairs(list.items) do
+    if not initial[item.path] and not kept[item.path] then
+      items[#items + 1] = item
+      kept[item.path] = true
+    end
   end
   for p in pairs(list.touched) do
-    if not old[p] then
+    if not kept[p] then
       list.touched[p] = nil
     end
   end

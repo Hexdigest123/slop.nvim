@@ -349,6 +349,19 @@ describe("rest ai gen/fix", function()
     assert.equal(d.buf, vim.api.nvim_get_current_buf())
   end)
 
+  it("redacts extra instructions for code and OpenAPI like descriptions", function()
+    local path = root .. "/openapi.json"
+    h.write(path, '{"openapi":"3.1.0"}')
+    vim.cmd.edit(path)
+    local ai = require("slop.modules.rest.ai")
+    local token = "ghp_" .. ("x"):rep(36)
+    for _, mode in ipairs({ "desc", "openapi", "code" }) do
+      local msg = ai.gen_message({ mode = mode, text = "Replace " .. token }, 0, 0, root)
+      assert.matches("Replace <redacted>", msg)
+      assert.falsy(msg:find(token, 1, true))
+    end
+  end)
+
   it("a failed gen leaves no empty requests.http buffer behind (an existing one stays)", function()
     local registry = require("slop.core.registry")
     registry.service = function()
@@ -496,6 +509,50 @@ describe("rest ai gen/fix", function()
     wait_diff()
     assert.are.same({ 4, 9 }, diff_calls[1].range)
     assert.equal("### Create", vim.api.nvim_buf_get_lines(buf, 4, 5, false)[1])
+  end)
+
+  it("fix masks prompt and process values echoed by a failed request, including in the real review", function()
+    local f = root .. "/prompt.http"
+    local old = "Authorization: Bearer example-literal"
+    h.write(f, "### Test\n# @prompt who\nGET http://x/{{who}}\n" .. old .. "\nX-User: {{USER_TEST}}\n")
+    vim.cmd.edit(f)
+    vim.env.USER_TEST = "process-value"
+    local input = vim.ui.input
+    vim.ui.input = function(_, cb)
+      cb("prompt-value")
+    end
+    local runner = require("slop.modules.rest.runner")
+    runner.execute = function(r, cb)
+      vim.schedule(function()
+        cb({ status = 400, headers = { { "X-Echo", r.headers[2][2] } }, body = "invalid: " .. r.url })
+      end)
+      return { is_active = function() return false end }
+    end
+    local api = require("slop.modules.rest.api")
+    api.run(api.request_at_cursor(), { show = false })
+    local finished = vim.wait(2000, function()
+      return api.results() ~= nil
+    end)
+    vim.ui.input, vim.env.USER_TEST = input, nil
+    assert.is_true(finished)
+    package.loaded["slop.core.ui.diff"] = nil
+    local diff = require("slop.core.ui.diff")
+    answer = "### Test\n# @prompt who\nGET http://x/{{who}}\nX-User: {{USER_TEST}}"
+    require("slop").rest.fix()
+    assert.is_true(vim.wait(2000, function()
+      return #diff.list(0) == 1
+    end))
+    local msg = chat_reqs[1].messages[1].content
+    assert.matches("invalid:", msg)
+    for _, value in ipairs({ "example-literal", "prompt-value", "process-value" }) do
+      assert.falsy(msg:find(value, 1, true))
+    end
+    local ns = require("slop.core.util").ns("diff")
+    local decor = vim.inspect(vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, { details = true }))
+    assert.matches("Bearer <redacted>", decor)
+    assert.falsy(decor:find("example-literal", 1, true))
+    assert.is_true(diff.list(0)[1]:reject_all())
+    assert.equal(old, vim.fn.getline(4))
   end)
 
   it("fix shows the answer raw when the block was deleted while the AI answered", function()
@@ -769,6 +826,16 @@ describe("rest ai gen/fix", function()
     vim.api.nvim_exec_autocmds("ModeChanged", { pattern = "i:n" })
     wait_diff()
     assert.equal(root .. "/requests.http", vim.api.nvim_buf_get_name(0))
+    vim.api.nvim_exec_autocmds("ModeChanged", { pattern = "n:t" })
+    vim.api.nvim_exec_autocmds("ModeChanged", { pattern = "t:nt" })
+    local flushed = false
+    vim.schedule(function()
+      flushed = true
+    end)
+    assert.is_true(vim.wait(1000, function()
+      return flushed
+    end))
+    assert.equal(1, #diff_calls)
   end)
 
   it("fix without any failure warns", function()

@@ -179,7 +179,8 @@ They are kept even when you set your own `patterns`:
   `_password=` values.
 - `.netrc`: `password` values (blocked for AI).
 - `.aws/credentials`: access key, secret and session token (blocked).
-- `.nvim/state/**`: whole lines, e.g. the rest cookie jar (blocked).
+- `.nvim/state/**` and the configured `{project.dir}/state/**`: whole lines,
+  e.g. the rest cookie jar (blocked).
 - `*.http`, `*.rest`: values of everything whose name contains `auth`,
   `token`, `key`, `secret`, `passw`, `pwd`, `cookie` or `session` (any
   case): header values (`Authorization:` and `Proxy-Authorization:` keep

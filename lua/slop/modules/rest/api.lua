@@ -20,11 +20,12 @@ end
 ---@class slop.rest.State
 local S = {
   responses = {}, ---@type table<string, table<string, slop.rest.Response>>  root -> rkey(request) -> response
-  prompts = {}, ---@type table<string, table<string, string>>                root -> var -> last answer
+  prompts = {}, ---@type table<string, table<string, string>>                root + env -> var -> last answer
   results = {}, ---@type table<string, table>                                root -> last entry {req, resolved, res, err}
   failed = {}, ---@type table<string, table>                                 root -> last failed entry
   last = {}, ---@type table<string, {req: slop.rest.Request, fp: slop.rest.Fingerprint}>  root -> last run (session)
   handle = nil, ---@type slop.rest.RunHandle?
+  running = false, -- includes time waiting for @prompt answers, between curl processes
   seq = 0,
 }
 M._state = S
@@ -50,20 +51,18 @@ local function responses(root)
   return S.responses[root]
 end
 
---- Key of a named request in the response store: its file and its name. Two files may each have a `login`
---- (prod.http, staging.http): by name alone, one's token would be sent to the other's server.
+--- A login belongs to one environment and one source, including for two unnamed buffers in the same project.
 ---@param req slop.rest.Request
+---@param env string|false
 ---@return string
-local function rkey(req)
-  return (req.file or "[buffer]") .. "\n" .. req.name
+local function rkey(req, env)
+  return table.concat({ env or "", req.file or ("#" .. tostring(req._buf)), req.name }, "\0")
 end
 
---- Stored response of a request (the last one that completed; nil for unnamed requests).
----@param req slop.rest.Request
----@param root? string
----@return slop.rest.Response?
-function M.response(req, root)
-  return req.name and responses(root or M.root())[rkey(req)] or nil
+local function file_default(file, root)
+  local env = require("slop.modules.rest.env")
+  local _, files = env.load(file, root, nil)
+  return vim.tbl_contains(env.names(files), "dev") and "dev" or nil
 end
 
 --- Effective env name for a root: the persisted selection, else "dev" when it exists.
@@ -84,7 +83,7 @@ function M.current_env(root, opts)
   local env = require("slop.modules.rest.env")
   local names
   if opts and opts.file then
-    names = env.names(select(2, env.load(opts.file, root, nil)))
+    return file_default(opts.file, root)
   elseif opts and opts.cached then
     local d = discover().cached(root)
     if d then
@@ -133,18 +132,51 @@ local function env_file(req)
   return req.file or (vim.fn.getcwd() .. "/[buffer].http")
 end
 
+--- Freeze the selection for a run. With no explicit selection the default is local to each dependency's file.
+local function run_env(root)
+  local selected = history().env(root)
+  local by_file = {}
+  return function(req)
+    if selected == false or type(selected) == "string" then
+      return selected
+    end
+    local file = env_file(req)
+    if by_file[file] == nil then
+      by_file[file] = file_default(file, root) or false
+    end
+    return by_file[file]
+  end
+end
+
+---@param req slop.rest.Request
+---@param root? string
+---@param env? string|false  nil: current selection; false: no environment
+---@return slop.rest.Response?
+function M.response(req, root, env)
+  root = root or M.root()
+  if not req.name or not S.responses[root] then
+    return nil
+  end
+  if env == nil then
+    env = M.current_env(root, { file = env_file(req) }) or false
+  end
+  return S.responses[root][rkey(req, env)]
+end
+
 --- Variable context for `req`.
 ---@param req slop.rest.Request
 ---@param root string
 ---@param prompt table<string, string>
 ---@param find? fun(name: string, from: slop.rest.Request): slop.rest.Request?  request `name` as `from` means it
 ---  (default: lookup(): the same file first, then the root)
+---@param env_of? fun(req: slop.rest.Request): string|false
 ---@return slop.rest.VarCtx
-function M.ctx(req, root, prompt, find)
+function M.ctx(req, root, prompt, find, env_of)
   local c = cfg()
   local env = require("slop.modules.rest.env")
   local file = env_file(req)
-  local envvars, _, private = env.load(file, root, M.current_env(root, { file = file }))
+  env_of = env_of or run_env(root)
+  local envvars, _, private = env.load(file, root, env_of(req))
   local dot = env.dotenv(file, root, c.env_file)
   local found = {} ---@type table<string, slop.rest.Request|false>
   return {
@@ -169,7 +201,8 @@ function M.ctx(req, root, prompt, find)
         end
         found[name] = r or false
       end
-      return found[name] and M.response(found[name], root) or nil
+      local r = found[name]
+      return r and M.response(r, root, env_of(r)) or nil
     end,
   }
 end
@@ -234,14 +267,18 @@ end
 -- Prompts -----------------------------------------------------------------------------------------
 
 ---@param req slop.rest.Request
----@param root string
+---@param scope string
+---@param seq integer
 ---@param cb fun(answers: table<string, string>?)
-local function ask_prompts(req, root, cb)
+local function ask_prompts(req, scope, seq, cb)
   local list = req.meta and req.meta.prompt or {}
   local answers = {}
-  S.prompts[root] = S.prompts[root] or {}
+  S.prompts[scope] = S.prompts[scope] or {}
   local i = 0
   local function next_prompt()
+    if seq ~= S.seq then
+      return
+    end
     i = i + 1
     local p = list[i]
     if not p then
@@ -249,13 +286,16 @@ local function ask_prompts(req, root, cb)
     end
     vim.ui.input({
       prompt = (p.desc or p.name) .. ": ",
-      default = S.prompts[root][p.name],
+      default = S.prompts[scope][p.name],
     }, function(value)
+      if seq ~= S.seq then
+        return
+      end
       if value == nil then
         return cb(nil)
       end
       answers[p.name] = value
-      S.prompts[root][p.name] = value
+      S.prompts[scope][p.name] = value
       vim.schedule(next_prompt)
     end)
   end
@@ -275,15 +315,19 @@ end
 
 --- Cancel the request in flight.
 function M.cancel()
-  if S.handle and S.handle:is_active() then
-    S.handle:cancel()
-    S.handle = nil
-    S.seq = S.seq + 1
-    show_stopped("request cancelled")
-    log().notify("request cancelled", vim.log.levels.INFO)
-    return true
+  if not S.running then
+    return false
   end
-  return false
+  S.running = false
+  S.seq = S.seq + 1
+  local handle = S.handle
+  S.handle = nil
+  if handle and handle:is_active() then
+    handle:cancel()
+  end
+  show_stopped("request cancelled")
+  log().notify("request cancelled", vim.log.levels.INFO)
+  return true
 end
 
 ---@param root string
@@ -342,7 +386,7 @@ end
 ---@return boolean
 local function same_request(a, b)
   local ra, rb = a.req, b.req
-  if ra.file ~= rb.file then
+  if ra.file ~= rb.file or ra._buf ~= rb._buf or a.env ~= b.env then
     return false
   end
   if ra.name or rb.name then
@@ -368,7 +412,8 @@ function M.run(req, opts)
   M.cancel()
   S.seq = S.seq + 1
   local seq = S.seq
-  local env = M.current_env(root, { file = env_file(req) })
+  S.running = true
+  local env_of = run_env(root)
 
   -- one resolution per name and file for the whole run (the plan and every {{name.response...}})
   local names = {} ---@type table<string, {[1]: slop.rest.Request?, [2]: string?}>
@@ -384,8 +429,8 @@ function M.run(req, opts)
     lookup = find,
     has_response = function(r)
       -- a failed response (>= 400) does not satisfy a dependency: it runs again
-      local res = M.response(r, root)
-      return res ~= nil and (res.status or 0) < 400
+      local res = M.response(r, root, env_of(r))
+      return res ~= nil and res.status > 0 and res.status < 400
     end,
     file_vars = function(r)
       return require("slop.modules.rest.parser").file_vars(parsed_of(r), r)
@@ -406,8 +451,11 @@ function M.run(req, opts)
     if seq ~= S.seq then
       return
     end
-    S.handle = nil
-    entry.env, entry.root, entry.fp = env, root, fingerprint(entry.req)
+    S.handle, S.running = nil, false
+    entry.env, entry.root, entry.fp = env_of(entry.req) or nil, root, fingerprint(entry.req)
+    if entry.err and not entry.res and entry.req.name then
+      responses(root)[rkey(entry.req, entry.env or false)] = nil
+    end
     S.results[root] = entry
     if entry.err or (entry.res and entry.res.status >= 400) then
       S.failed[root] = entry
@@ -440,17 +488,19 @@ function M.run(req, opts)
       return
     end
     local is_target = i == #plan
-    ask_prompts(r, root, function(answers)
+    local env = env_of(r)
+    ask_prompts(r, root .. "\0" .. (env or ""), seq, function(answers)
       if seq ~= S.seq then
         return
       end
       if not answers then
         S.seq = S.seq + 1
+        S.running = false
         show_stopped("request cancelled (prompt)")
         log().notify("request cancelled (prompt)", vim.log.levels.INFO)
         return
       end
-      local ctx = M.ctx(r, root, answers, find)
+      local ctx = M.ctx(r, root, answers, find, env_of)
       local resolved, err = require("slop.modules.rest.runner").resolve(r, resolve_opts(root, ctx))
       local b = buf_of(r.file)
       if not resolved then
@@ -469,23 +519,30 @@ function M.run(req, opts)
       local hide = hidden(ctx.secrets)
       local id = history().id(r, root)
       events.emit("rest", "Request", { id = id, name = r.name, method = resolved.method })
+      if seq ~= S.seq then
+        return
+      end
       if show then
         view.running({
           req = r,
           resolved = resolved,
           hide = hide,
-          env = env,
+          env = env or nil,
           root = root,
           running = is_target and true or ("dependency " .. label(r)),
         })
+      end
+      if seq ~= S.seq then
+        return -- a handler fired while opening the view cancelled or replaced this run
       end
       S.handle = require("slop.modules.rest.runner").execute(resolved, function(res, rerr)
         if seq ~= S.seq then
           return
         end
-        -- (not what arrived of a transfer that failed: half a body is no response to chain from)
-        if res and not rerr and r.name then
-          responses(root)[rkey(r)] = res
+        S.handle = nil
+        -- A failed transfer invalidates even a previous success, before a response handler can start a new run.
+        if r.name then
+          responses(root)[rkey(r, env)] = not rerr and res or nil
         end
         events.emit("rest", "Response", {
           id = id,
@@ -802,6 +859,7 @@ end
 
 --- Forget stored responses (all roots).
 function M.reset()
+  M.cancel()
   S.responses, S.prompts, S.results, S.failed, S.last = {}, {}, {}, {}, {}
 end
 

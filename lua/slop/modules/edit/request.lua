@@ -131,7 +131,7 @@ end
 ---@return string
 function Request:label()
   local p = self.preset and ("#" .. self.preset.name .. " ") or ""
-  return short(p .. self.instruction, 60)
+  return short(p .. require("slop.core.secrets").redact_text(self.instruction, self.buf), 60)
 end
 
 function Request:_progress_start()
@@ -701,7 +701,7 @@ function Request:refine(text)
   self.started = vim.uv.now()
   M.active[self.id] = self
   self:_progress_start()
-  local blocks = require("slop.modules.edit.prompt").refine(text, self.sink)
+  local blocks = require("slop.modules.edit.prompt").refine(text, self.sink, buf)
   self:_send(blocks)
   return true
 end

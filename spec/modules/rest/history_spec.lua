@@ -42,6 +42,18 @@ describe("rest history: finding a request again", function()
     assert.equal("GET http://x/items?page=2", relocate(2, "# moved too\n" .. edited))
   end)
 
+  it("position alone cannot change the method or replace a named request with another name and URL", function()
+    assert.is_nil(relocate(2, (FILE:gsub("GET http://x/items", "DELETE http://x/items/2"))))
+    assert.is_nil(relocate(3, (FILE:gsub("POST http://x/items", "POST http://x/orders"))))
+    local before = requests("### List\nGET http://x/items")
+    local fp = history.fingerprint(before[1], before)
+    assert.is_nil(history.locate(requests("### Other\nGET http://x/other"), fp))
+    fp.method = nil -- older history cannot establish a method match for a position-only fallback
+    fp.route = nil
+    assert.is_nil(history.locate(requests("### List\nDELETE http://x/items"), fp))
+    assert.is_nil(history.locate(requests("###\nDELETE http://x/items/2"), fp))
+  end)
+
   it("edited and no longer where it was among the others: nil (rather no request than another one)", function()
     local edited = FILE:gsub("GET http://x/items", "GET http://x/v2/items")
     assert.is_nil(relocate(2, edited .. "\n###\nGET http://x/more")) -- a request was added

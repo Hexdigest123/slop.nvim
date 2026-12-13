@@ -193,6 +193,26 @@ describe("secrets", function()
     assert.is_false(secrets.valid_glob(3))
   end)
 
+  it("an invalid replacement block list keeps the defaults and any valid custom globs", function()
+    local config = require("slop.config")
+    for _, bad in ipairs({ { env = ".env*" }, { "*.vault", 5 }, { "*.vault", "*.{broken" }, "wrong" }) do
+      config.setup({ secrets = { block = bad } })
+      assert.truthy(#config.errors("secrets") > 0)
+      assert.is_true(secrets.is_blocked("/p/credentials.json"))
+      assert.is_true(secrets.is_blocked("/p/.env.local"))
+      if type(bad) == "table" and bad[1] then
+        assert.is_true(secrets.is_blocked("/p/account.vault"))
+      end
+    end
+  end)
+
+  it("masks a markerless key fragment of a standalone patch without masking adjacent code", function()
+    local chunk = ("MIIEkeyBODY12345"):rep(4)
+    local out = secrets.redact_diff("@@ -12,2 +12,2 @@\n-" .. chunk .. "\n+" .. chunk .. "Q\n local visible = 1")
+    assert.falsy(out:find("keyBODY", 1, true))
+    assert.matches("local visible = 1", out)
+  end)
+
   it("filter_paths normalizes each path once (bulk filtering of a project's file list)", function()
     local paths = {}
     for i = 1, 500 do

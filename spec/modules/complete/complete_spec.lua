@@ -1012,6 +1012,41 @@ describe("complete module", function()
     assert.equal(3, #srv.requests)
   end)
 
+  it("keeps a fetched alternative after the streamed candidate stopped at max_lines", function()
+    responses = { { "one\nnext\nmore", delay = 20 }, { "two" } }
+    setup({ complete = { max_lines = 1 } })
+    open({ "local x = " })
+    insert(function()
+      engine.sync(buf)
+      wait_ghost("one", true)
+      assert.is_true(engine.next())
+      wait_ghost("two", true)
+      assert.same({ "one", "two" }, engine.items(buf))
+    end)
+    assert.equal(2, #srv.requests)
+  end)
+
+  it("changing the provider model with setup invalidates the cache for the same cursor", function()
+    responses = { { "old_model()" }, { "new_model()" } }
+    setup()
+    open({ "local x = " })
+    insert(function()
+      engine.sync(buf)
+      wait_ghost("old_model()", true)
+    end)
+    require("slop").setup({
+      ai = {
+        providers = { mock = { kind = "fim", service = "mistral", url = srv.url, model = "new", api_key = false } },
+      },
+      complete = { provider = "mock", debounce = 10 },
+    })
+    insert(function()
+      engine.sync(buf)
+      wait_ghost("new_model()", true)
+    end)
+    assert.equal("new", vim.json.decode(srv.requests[2].body).model)
+  end)
+
   it("setup() run again: an invalid complete config is not applied; `enabled = false` stops every request", function()
     responses = { { "first()" }, { "second()" } }
     setup()

@@ -381,6 +381,9 @@ describe("doc target (other)", function()
         type = function()
           return t
         end,
+        named = function()
+          return true
+        end,
         range = function()
           return unpack(range)
         end,
@@ -408,6 +411,26 @@ describe("doc target (other)", function()
     t = assert(target.build(buf, def, def, "func", "python", langs.langs.python))
     assert.are.same({ 3, 3 }, t.range)
     assert.equal("    ", t.indent)
+
+    -- Python's grammar uses `string` even for f-strings and bytes. Those are code, not an old doc.
+    local body = def:field("body")[1]
+    local statement = node("expression_statement", { 3, 4, 3, 18 })
+    statement.named_child = function()
+      return node("string", { 3, 4, 3, 18 })
+    end
+    body.iter_children = function()
+      local next_child = statement
+      return function()
+        local child = next_child
+        next_child = nil
+        return child
+      end
+    end
+    for _, prefix in ipairs({ "f", "b", "rb", "FR", "r", "u", "" }) do
+      vim.api.nvim_buf_set_lines(buf, 3, 4, false, { '    ' .. prefix .. '"""Example."""' })
+      t = assert(target.build(buf, def, def, "func", "python", langs.langs.python))
+      assert.same({ 3, prefix:find("[bBfF]") and 3 or 4 }, t.range)
+    end
   end)
 
   it("code embedded in another language: a markdown code block, the function around an injected string", function()

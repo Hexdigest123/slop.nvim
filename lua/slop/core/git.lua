@@ -571,6 +571,54 @@ function M.uses_textconv(paths, opts, cb)
   end)
 end
 
+--- A hunk can lie entirely inside a key. Ask Git for marker positions in both versions, by the blob ids the
+--- diff actually used (also for --amend, index locks and verbose commits). No working-tree path lookup.
+--- Missing objects (e.g. unstaged blobs) use redact_diff's conservative fragment handling.
+---@param diff string
+---@param cwd string
+---@param cb fun(markers: table<string, {row: integer, open: boolean}[]>)
+function M.key_markers(diff, cwd, cb)
+  -- -o: only the marker, never the material next to it on a line.
+  local marker = "-{4,5} ?(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-{4,5}"
+  local args = { "grep", "--no-color", "--no-column", "--no-textconv", "-a", "-n", "-z", "-o", "-E", "-e", marker }
+  local ids = {}
+  local old, new
+  local function add(id, row)
+    if id and not ids[id] and tonumber(row) > 1 and not id:match("^0+$") then
+      ids[id] = {}
+      args[#args + 1] = id
+    end
+  end
+  for l in vim.gsplit(diff, "\n", { plain = true }) do
+    if vim.startswith(l, "diff --git ") then
+      old, new = nil, nil
+    elseif vim.startswith(l, "index ") then
+      old, new = l:match("^index (%x+)%.%.(%x+)")
+    elseif vim.startswith(l, "@@ ") then
+      local a, b = l:match("^@@ %-(%d+),?%d* %+(%d+)")
+      if a then
+        add(old, a)
+        add(new, b)
+      end
+    end
+  end
+  if not next(ids) then
+    return cb({})
+  end
+  args[#args + 1] = "--"
+  M.run(args, { cwd = cwd }, function(res)
+    if res.code ~= 0 and res.code ~= 1 then
+      return cb({})
+    end
+    for id, row, text in res.stdout:gmatch("(%x+)%z(%d+)%z([^\n]*)") do
+      if ids[id] then
+        table.insert(ids[id], { row = tonumber(row), open = text:find("BEGIN", 1, true) ~= nil })
+      end
+    end
+    cb(ids)
+  end)
+end
+
 -- Parsing (pure) ---------------------------------------------------------------------------------
 
 ---@class slop.git.CommitBuffer

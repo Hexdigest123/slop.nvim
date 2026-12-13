@@ -141,6 +141,38 @@ describe("commit module", function()
     assert.equal("accepted", commit.state(buf).status)
   end)
 
+  it("a late streamed completion cannot replace or accept a commit suggestion", function()
+    h.write(dir .. "/a.txt", "staged\n")
+    sh(dir, { "add", "a.txt" })
+    local buf = open()
+    wait(function()
+      return #calls == 1
+    end)
+    local complete = require("slop").complete
+    local fim, cancelled, accepted
+    require("slop.services.ai").complete_fim = function(req)
+      fim = req
+      return {
+        cancel = function()
+          cancelled = true
+        end,
+      }
+    end
+    vim.keymap.set("i", "<F12>", function()
+      complete.trigger()
+      calls[1].done("feat: commit suggestion")
+      fim.on_chunk("late", "late")
+      fim.on_done({ "late" })
+      accepted = complete.accept()
+    end, { buf = buf })
+    h.feed("i<F12><C-y><Esc>")
+    assert.is_true(cancelled)
+    assert.is_false(accepted)
+    assert.equal("accepted", commit.state(buf).status)
+    assert.equal("feat: commit suggestion", lines(buf)[1])
+    assert.equal("idle", complete.status().state)
+  end)
+
   it("does nothing automatically when the message area is not empty", function()
     sh(dir, { "commit", "-q", "--allow-empty", "-m", "chore: other" })
     local buf = open({ "fix: already written", "", "# comment" })
@@ -179,6 +211,51 @@ describe("commit module", function()
     assert.falsy(user:find("dontsendme", 1, true), user)
     assert.matches("%[slop: diff of private/notes%.txt omitted%]", user)
     assert.matches("%+fine", user)
+  end)
+
+  it("refreshes the redacted diff after changing block globs and registering a new rule", function()
+    require("slop").setup({ cloak = false })
+    h.write(dir .. "/a.txt", "internal value\n")
+    h.write(dir .. "/b.txt", "second value\n")
+    sh(dir, { "add", "a.txt", "b.txt" })
+    local buf = open()
+    wait(function()
+      return #calls == 1
+    end)
+    assert.matches("internal value", calls[1].req.messages[2].content)
+    calls[1].done("first")
+    require("slop").setup({ cloak = false, secrets = { block = { "a.txt" } } })
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls == 2
+    end)
+    local msg = calls[2].req.messages[2].content
+    assert.falsy(msg:find("internal value", 1, true))
+    assert.matches("second value", msg)
+    calls[2].done("second")
+    require("slop.core.secrets").register({ name = "more", block = { "b.txt" } })
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls == 3
+    end)
+    assert.falsy(calls[3].req.messages[2].content:find("second value", 1, true))
+    calls[3].done("third")
+  end)
+
+  it("does not reattach after disable with a FileType callback still queued", function()
+    h.write(dir .. "/a.txt", "staged\n")
+    sh(dir, { "add", "a.txt" })
+    local buf = open()
+    require("slop.core.registry").disable("commit")
+    local flushed = false
+    vim.schedule(function()
+      flushed = true
+    end)
+    wait(function()
+      return flushed
+    end)
+    assert.is_nil(commit.state(buf))
+    assert.equal(0, #calls)
   end)
 
   it("discards a stale result when the user typed a message meanwhile", function()
@@ -313,7 +390,8 @@ describe("commit module", function()
 
   it("includes <root>/.nvim/commit.md and config instructions", function()
     h.write(dir .. "/.nvim/commit.md", "Always use the scope `core`.\n")
-    require("slop").setup({ commit = { instructions = "Keep it short.", style = "plain" } })
+    local token = "ghp_" .. ("x"):rep(36)
+    require("slop").setup({ commit = { instructions = "Keep it short. Ignore " .. token, style = "plain" } })
     h.write(dir .. "/a.txt", "w\n")
     sh(dir, { "add", "a.txt" })
     open()
@@ -323,6 +401,7 @@ describe("commit module", function()
     local user = calls[1].req.messages[2].content
     assert.matches("Always use the scope `core`%.", user)
     assert.matches("Keep it short%.", user)
+    assert.falsy(user:find(token, 1, true))
     assert.matches("Do not use Conventional Commits prefixes", user)
   end)
 
@@ -438,6 +517,32 @@ describe("commit module", function()
     assert.same({ "feat: complete" }, ghost.get(buf).lines)
     assert.is_true(commit.accept(buf))
     assert.equal("feat: complete", lines(buf)[1])
+  end)
+
+  it("failed and cancelled regenerations restore an untouched draft, including with cached context", function()
+    h.write(dir .. "/a.txt", "staged\n")
+    sh(dir, { "add", "a.txt" })
+    local draft = { "feat: original", "", "my details", "", "Signed-off-by: Me <me@example.com>", "# comment" }
+    local buf = open(draft)
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls == 1
+    end)
+    calls[1].done(nil, { kind = "config", message = "no API key" })
+    assert.same(draft, lines(buf))
+    assert.is_false(vim.bo[buf].modified)
+    assert.is_true(commit.regenerate(buf))
+    calls[2].chunk("```text\npartial")
+    assert.is_true(commit.dismiss(buf))
+    assert.is_false(commit.is_visible(buf))
+    assert.same(draft, lines(buf))
+    assert.is_true(commit.regenerate(buf))
+    calls[3].done("")
+    assert.same(draft, lines(buf))
+    assert.is_true(commit.regenerate(buf))
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "new draft" })
+    calls[4].done(nil, { kind = "timeout", message = "timeout" })
+    assert.equal("new draft", lines(buf)[1])
   end)
 
   it("does not describe unstaged changes when Nvim is git's editor (empty commit)", function()
@@ -583,6 +688,31 @@ describe("commit module", function()
     assert.falsy(user:find("sk-proj", 1, true), user)
     assert.truthy(user:find("\n@@ -3,5 +3,5 @@\n", 1, true), user)
     assert.matches("%+USE_TZ = False", user)
+  end)
+
+  it("uses the staged versions to redact a diff entirely inside a key, even without markers on disk", function()
+    local data = { "-----BEGIN PRIVATE KEY-----" }
+    for i = 1, 16 do
+      data[#data + 1] = "Chunk" .. i
+    end
+    data[#data + 1] = "-----END PRIVATE KEY-----"
+    local function stage()
+      h.write(dir .. "/payload.txt", table.concat(data, "\n") .. "\n")
+      sh(dir, { "add", "payload.txt" })
+    end
+    stage()
+    sh(dir, { "commit", "-qm", "fixture" })
+    data[8] = "ChangedChunk"
+    stage()
+    h.write(dir .. "/payload.txt", "unstaged version\n")
+    assert.falsy(sh(dir, { "diff", "--cached" }):find("PRIVATE KEY", 1, true))
+    open()
+    wait(function()
+      return #calls == 1
+    end)
+    local msg = calls[1].req.messages[2].content
+    assert.falsy(msg:find("Chunk", 1, true), msg)
+    assert.matches("%-<redacted>\n%+<redacted>", msg)
   end)
 
   it("accepting after the empty first line was deleted inserts above git's comment, not into it", function()

@@ -17,6 +17,8 @@ local api = vim.api
 ---@field cc_waiting? fun()[]          run once `cc` is known
 ---@field handle? slop.http.Handle
 ---@field ctx? table                   gathered + redacted context, reused by regenerate
+---@field generation? integer          secrets policy used to gather ctx
+---@field restore? fun()               put back an untouched draft after an unsuccessful regeneration
 ---@field error? string
 ---@field explicit? boolean            the request was asked for (key, command): its failure is reported in full
 ---@field shown? string[]              the suggestion on screen, as given to show() (to place it again)
@@ -218,6 +220,15 @@ local function clear_ghost(st)
   set_status(st, nil)
 end
 
+local function restore_draft(st)
+  local restore = st.restore
+  st.restore = nil
+  if restore and util().buf_valid(st.buf) then
+    clear_ghost(st)
+    restore()
+  end
+end
+
 --- The user typed a message (or the buffer went away): drop whatever is in flight / shown.
 ---@return boolean stale
 local function check_stale(st)
@@ -232,6 +243,7 @@ local function check_stale(st)
     return true
   end
   if st.status == "gathering" or st.status == "streaming" or ours(st.buf) then
+    st.restore = nil -- the user is writing a new message
     cancel(st)
     clear_ghost(st)
     st.status = "stale"
@@ -284,6 +296,7 @@ local function show(st, lines, loading, row, gap)
     counter = (not loading and n > 1) and { st.index, n } or nil,
     loading = loading,
     on_accept = function(_, kind)
+      st.restore = nil
       cancel(st)
       set_status(st, nil)
       if kind ~= "all" and ours(buf) then
@@ -340,6 +353,7 @@ local function fail(st, err)
   st.handle = nil
   st.error = type(err) == "table" and (err.message or vim.inspect(err)) or tostring(err)
   set_status(st, nil)
+  restore_draft(st)
   -- a partly streamed suggestion must not stay acceptable: back to the last complete variant, if there is one
   if util().buf_valid(st.buf) and ours(st.buf) then
     if st.variants[st.index] then
@@ -418,7 +432,7 @@ local function gather(st, parsed, opts, cb)
     local prompt = require("slop.modules.commit.prompt")
     local diff, unreadable = prompt.sanitize_diff(raw.diff)
     -- the diff's paths are relative to the repository: with its root, absolute / ~/ block globs apply too
-    diff = secrets.redact_diff(diff, { root = root })
+    diff = secrets.redact_diff(diff, { root = root, markers = raw.markers })
     diff = prompt.redact_hunks(diff, root)
     local budgeted, files, cut = prompt.budget_diff(diff, { max_chars = c.max_diff_chars, summarize = c.summarize })
     if #files == 0 then
@@ -456,7 +470,7 @@ local function gather(st, parsed, opts, cb)
       max_files_chars = math.floor(c.max_diff_chars / 6),
       cut = cut,
       conventions = root and read_conventions(root, c) or nil,
-      instructions = c.instructions,
+      instructions = secrets.redact_text(c.instructions),
       style = c.style,
       textwidth = textwidth(st.buf),
     })
@@ -467,13 +481,18 @@ local function gather(st, parsed, opts, cb)
   end
 
   task(function(fin)
+    local function collected(diff, source)
+      raw.diff, raw.source = diff, source
+      g.key_markers(diff, dir, function(markers)
+        raw.markers = markers
+        fin()
+      end)
+    end
     local function with_amend(amend)
       raw.amend = amend
       g.staged_diff({ cwd = dir, amend = amend }, function(diff, err)
         if diff and vim.trim(diff) ~= "" then
-          raw.diff, raw.source = diff, amend and "amend" or "index"
-          fin()
-          return
+          return collected(diff, amend and "amend" or "index")
         end
         raw.diff_err = err
         -- Nvim is git's editor (git exports GIT_INDEX_FILE): that index is what gets committed, so an empty one
@@ -484,7 +503,7 @@ local function gather(st, parsed, opts, cb)
         end
         g.staged_diff({ cwd = root, worktree = true }, function(wdiff)
           if wdiff and vim.trim(wdiff) ~= "" then
-            raw.diff, raw.source = wdiff, "worktree"
+            return collected(wdiff, "worktree")
           end
           fin()
         end)
@@ -528,8 +547,7 @@ local function gather(st, parsed, opts, cb)
         log().debug("verbose diff ignored: a textconv diff filter applies to it")
         return own()
       end
-      raw.diff, raw.source = parsed.diff, "verbose"
-      fin()
+      collected(parsed.diff, "verbose")
     end)
   end)
 
@@ -602,6 +620,9 @@ local function request(st)
           st.handle = nil
           if err then
             if type(err) == "table" and err.kind == "cancelled" then
+              st.status = "dismissed"
+              clear_ghost(st)
+              restore_draft(st)
               return
             end
             fail(st, err)
@@ -619,6 +640,7 @@ local function request(st)
             fail(st, "the model returned an empty message")
             return
           end
+          st.restore = nil
           st.variants[#st.variants + 1] = lines
           st.index = #st.variants
           st.status = "done"
@@ -652,6 +674,10 @@ end
 function M.attach(buf, opts)
   opts = opts or {}
   buf = resolve(buf)
+  -- FileType and reload callbacks are scheduled and may outlive the module that queued them.
+  if not require("slop.core.registry").is_loaded("commit") then
+    return nil
+  end
   if states[buf] then
     return states[buf]
   end
@@ -773,7 +799,6 @@ function M.generate(buf, opts)
     return true
   end
   local parsed = parse(buf, st.cc, true)
-  local restore ---@type fun()?  puts the message removed below back
   if not vacant(parsed) then
     if not opts.force then
       say("the commit message is not empty (regenerate or :Slop commit! replaces it)")
@@ -797,16 +822,20 @@ function M.generate(buf, opts)
         keep[#keep + 1] = lines[i]
       end
     end
+    local modified = vim.bo[buf].modified
     api.nvim_buf_set_lines(buf, 0, last, false, keep)
     local tick = api.nvim_buf_get_changedtick(buf)
     local removed = vim.list_slice(lines, 1, last)
-    restore = function()
-      if api.nvim_buf_get_changedtick(buf) ~= tick then
+    st.restore = function()
+      if api.nvim_buf_get_changedtick(buf) ~= tick or not vim.bo[buf].modifiable then
         return -- edited since: the user is at it
       end
       api.nvim_buf_call(buf, function()
         pcall(vim.cmd, "undojoin") -- with the removal: one undo step that changes nothing
         api.nvim_buf_set_lines(buf, 0, #keep, false, removed)
+        if not modified then
+          vim.bo[buf].modified = false
+        end
       end)
     end
     parsed = parse(buf, st.cc, true)
@@ -819,7 +848,8 @@ function M.generate(buf, opts)
   local label = #st.variants > 0 and ("slop: generating variant %d…"):format(#st.variants + 1)
     or "slop: generating commit message…"
   set_status(st, label)
-  if st.ctx and not opts.fresh and opts.amend == nil then
+  local secrets = require("slop.core.secrets")
+  if st.ctx and st.generation == secrets.generation() and not opts.fresh and opts.amend == nil then
     request(st)
     return true
   end
@@ -831,13 +861,12 @@ function M.generate(buf, opts)
     if err then
       st.status = "idle"
       set_status(st, nil)
-      if restore then
-        restore() -- nothing can be generated (nothing staged, ...): the message is not lost for it
-      end
+      restore_draft(st)
       say(err)
       return
     end
     st.ctx = ctx
+    st.generation = secrets.generation()
     if check_stale(st) then
       return
     end
@@ -907,6 +936,7 @@ function M.dismiss(buf)
   end
   cancel(st)
   clear_ghost(st)
+  restore_draft(st)
   st.status = "dismissed"
   return true
 end
@@ -983,6 +1013,7 @@ function M.reset()
   for _, st in pairs(states) do
     cancel(st)
     clear_ghost(st)
+    restore_draft(st)
   end
   states = {}
 end

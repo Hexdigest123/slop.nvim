@@ -38,7 +38,7 @@ local function compile()
   local p = patterns()
   local all = p.normalize(cfg.patterns, "patterns")
   if cfg.builtin_patterns ~= false then
-    vim.list_extend(all, p.normalize(p.builtin, "builtin"))
+    vim.list_extend(all, p.builtins(require("slop.config").get("project").dir))
   end
   for _, name in ipairs(state.extra_order) do
     vim.list_extend(all, p.normalize(state.extra[name], name))

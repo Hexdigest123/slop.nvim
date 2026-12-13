@@ -424,6 +424,25 @@ local function is_marker(v)
   return type(v) == "string" or type(v) == "function" or is_list_of(v, is_string)
 end
 
+local function valid_glob(g)
+  return type(g) == "string" and g ~= "" and pcall(vim.glob.to_lpeg, g:lower())
+end
+
+local function valid_block(globs)
+  if not is_list_of(globs, is_string) then
+    return false
+  end
+  -- The default list is known to compile; keep vim.glob off the startup path.
+  if not vim.deep_equal(globs, M.core_defaults.secrets.block) then
+    for i, g in ipairs(globs) do
+      if not valid_glob(g) then
+        return false, ("item %d is not a valid glob"):format(i)
+      end
+    end
+  end
+  return true
+end
+
 local core_schema = {
   ui = function(c, check)
     check("border", c.border, { "string", "table" })
@@ -447,22 +466,7 @@ local core_schema = {
     end, false, "non-empty string")
   end,
   secrets = function(c, check)
-    -- (a map would silently block nothing: the defaults are replaced and only list items are globs)
-    check("block", c.block, function(v)
-      if not is_list_of(v, is_string) then
-        return false
-      end
-      -- A glob that does not compile matches nothing: say so, instead of silently not blocking its files. (The
-      -- default list is known to compile, so vim.glob is not loaded for it at startup.)
-      if not vim.deep_equal(v, M.core_defaults.secrets.block) then
-        for i, g in ipairs(v) do
-          if g == "" or not pcall(vim.glob.to_lpeg, g:lower()) then
-            return false, ("item %d is not a valid glob"):format(i)
-          end
-        end
-      end
-      return true
-    end, false, "list of file globs")
+    check("block", c.block, valid_block, false, "list of file globs")
     check("placeholder", c.placeholder, "string")
     check("agent_reads", c.agent_reads, function(v)
       return v == "deny" or v == "allow"
@@ -559,6 +563,16 @@ function M.get(ns)
     table.insert(errors[ns], 1, type_err)
   end
   if #errors[ns] > 0 then
+    -- Keep the validation error, but never let a malformed replacement turn off the whole block list.
+    if ns == "secrets" and not valid_block(cfg.block) then
+      local safe = vim.list_slice(M.core_defaults.secrets.block)
+      for _, g in pairs(type(cfg.block) == "table" and cfg.block or {}) do
+        if valid_glob(g) and not vim.tbl_contains(safe, g) then
+          safe[#safe + 1] = g
+        end
+      end
+      cfg.block = safe
+    end
     report(ns, "slop: invalid config:\n  " .. table.concat(errors[ns], "\n  "))
   end
   local unknown = M.unknown(ns)

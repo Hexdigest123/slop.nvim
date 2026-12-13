@@ -58,7 +58,8 @@ answer as an inline diff you accept or reject hunk by hunk.
    agent starts is part of the request.
 4. The answer is applied as an inline diff: changed lines are real text
    highlighted with `SlopDiffAdd`, the removed lines are shown above them as
-   virtual lines (`SlopDiffDelete`). Review with:
+   virtual lines (`SlopDiffDelete`). Virtual lines are redacted; rejecting
+   a change restores the exact original text. Review with:
      `ga` accept the hunk under the cursor     `gr` reject it
      `gA` accept all hunks                     `gR` reject all
      `]h` / `[h` next / previous hunk          `<C-r>` refine
@@ -204,7 +205,8 @@ region's diagnostics), `input` (boolean: open the prompt prefilled with
 
 Each request contains: the file path and filetype, the region (exactly once),
 `edit.surrounding` lines (default 50) before and after it, the project rules
-files and the files you mention.
+files and the files you mention. The instruction, preset text and follow-up
+instructions all pass through |slop-secrets| before reaching the agent.
 
 Rules files: every existing file of `edit.rules_files` under the project root
 (default `.nvim/rules.md`, `AGENTS.md`, `CLAUDE.md`) is included.

@@ -145,7 +145,13 @@ function M.flush(buf)
   -- its file (a header made up from the name would be split wrongly at a " b/" in it).
   local path = api.nvim_buf_get_name(buf)
   local head = head_lines(diff, 16 * M.opts.max_event_chars)
-  diff = truncate_hunks((require("slop.core.secrets").redact_diff(head, { path = path })), M.opts.max_event_chars)
+  local redacted = require("slop.core.secrets").redact_diff(head, {
+    path = path,
+    -- Skip two full line-by-line scans in the ordinary case with no markers anywhere.
+    old_lines = a:find("PRIVATE KEY", 1, true) and snap.lines or {},
+    new_lines = b:find("PRIVATE KEY", 1, true) and cur or {},
+  })
+  diff = truncate_hunks(redacted, M.opts.max_event_chars)
   if diff == "" then
     return
   end

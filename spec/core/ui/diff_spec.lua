@@ -68,6 +68,27 @@ describe("core.ui.diff", function()
   end)
 
   describe("show", function()
+    it("keeps a pending review rejectable when applying an overlapping preview fails", function()
+      local buf = new_buf({ "original" })
+      local done
+      local first = diff.show(buf, { 0, 1 }, { "first" }, {
+        on_done = function(result)
+          done = result
+        end,
+      })
+      vim.bo[buf].modifiable = false
+      assert.has_error(function()
+        diff.show(buf, { 0, 1 }, { "second" })
+      end, "modifiable")
+      assert.is_nil(done)
+      assert.is_true(first:is_active())
+      assert.same({ "original" }, virt_texts(buf))
+      vim.bo[buf].modifiable = true
+      assert.is_true(first:reject_all())
+      assert.same({ "original" }, lines(buf))
+      assert.equal("rejected", done)
+    end)
+
     it("applies the new text, draws removed lines as virt_lines and accepts in one undo block", function()
       local buf = new_buf({ "one", "two", "three", "four", "five" })
       api.nvim_set_current_buf(buf)

@@ -69,7 +69,8 @@ treesitter parser for the buffer.
    including the plain comments under its license line
    (`// Licensed under ...`); a comment in doc style under it (`/** */`,
    `///`, `---`) is the item's doc.
-   In Python the existing doc is the leading docstring of the body; a body
+   In Python the existing doc is the leading constant string of the body.
+   Bytes and f-strings are code, never docstrings. A body
    on the header's line (also after a multi-line signature: `): return a`)
    is not supported.
 3. Request. These are sent to the provider, all redacted (|slop-doc-privacy|):

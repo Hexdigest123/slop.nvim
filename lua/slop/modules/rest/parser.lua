@@ -46,6 +46,7 @@ M.METHODS = {
 ---@field warnings {lnum: integer, msg: string}[]
 ---@field _vars? {name: string, value: string, line: integer}[]  unnamed buffers: the buffer's file variables
 ---@field _requests? slop.rest.Request[]  unnamed buffers: every request of the buffer (dependency lookup)
+---@field _buf? integer                  unnamed buffer number (reruns and response cache)
 
 ---@class slop.rest.File
 ---@field file? string

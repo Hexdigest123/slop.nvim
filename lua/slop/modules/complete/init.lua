@@ -149,7 +149,6 @@ function api.set_provider(name)
   local c = vim.deepcopy(require("slop.config").get("complete"))
   c.provider = name
   e.configure(c)
-  e.clear_cache()
   log().notify("provider: " .. name, vim.log.levels.INFO)
 end
 

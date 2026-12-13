@@ -77,7 +77,7 @@ M.builtin = {
   {
     file_pattern = { "http-client.env.json", "http-client.private.env.json", "*.private.env.json" },
     -- a value with an escaped quote ("a\"b") is matched up to its real end by the longer first pattern
-    cloak_pattern = { '(":%s*")[^"]*\\".*[^\\]"', '(":%s*")[^"]+' },
+    cloak_pattern = { '("%s*:%s*")[^"]*\\".*[^\\]"', '("%s*:%s*")[^"]+' },
     replace = "%1",
   },
   {
@@ -146,6 +146,20 @@ function M.normalize(rules, source)
     }
   end
   return out
+end
+
+--- Keep the shipped state rule and protect the configured directory too. It is a literal path, not a glob.
+function M.builtins(dir)
+  local rules = M.normalize(M.builtin, "builtin")
+  if type(dir) == "string" and dir ~= "" and dir ~= ".nvim" then
+    local path = vim.fs.normalize(vim.fs.joinpath(dir, "state"), { expand_env = false })
+    for _, rule in ipairs(rules) do
+      if rule.file_patterns[1] == ".nvim/state/**" then
+        rule.file_patterns[2] = path:gsub("[%*%?%[%]{}\\]", "\\%0") .. "/**"
+      end
+    end
+  end
+  return rules
 end
 
 --- Index after the set that starts at `i` (pat:sub(i, i) == "["), nil when it is not closed (Lua's classEnd).

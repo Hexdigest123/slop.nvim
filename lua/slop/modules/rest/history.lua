@@ -1,6 +1,6 @@
 --- Persisted per-project rest state: <root>/.nvim/state/rest/history.json
 ---   { recent = { "<relpath>#<name|Lline>", ... } (MRU first), env = "<name>"|false,
----     last = { file, name?, line, sig, text, index, count, others } (see fingerprint()) | { buffer = true } }
+---     last = { file, name?, method?, line, sig, route, text, index, count, others } | { buffer = true } }
 --- Reading never creates anything; the state directory is created on the first write. Every Neovim instance of
 --- the project shares the file: it is re-read whenever it changed on disk, so that one instance does not write its
 --- old copy (an env selection made hours ago) over what another one stored meanwhile.
@@ -162,8 +162,10 @@ end
 ---@class slop.rest.Fingerprint  what identifies a request once its file has been edited. Hashes only: the
 ---  history file must not hold URLs (query strings carry API keys).
 ---@field name? string
+---@field method? string   absent in older history files
 ---@field line integer
 ---@field sig? string      hash of "METHOD url" as written (not expanded)
+---@field route? string    same hash without query or fragment (an in-place query edit)
 ---@field text? string     hash of the whole request: method, url, version, headers, body
 ---@field index? integer   position among the requests of its file
 ---@field count? integer   number of requests in that file
@@ -173,6 +175,10 @@ end
 ---@return string
 local function sig(req)
   return vim.fn.sha256(req.method .. " " .. req.url)
+end
+
+local function route(req)
+  return vim.fn.sha256(req.method .. " " .. req.url:match("^[^?#]*"))
 end
 
 ---@param req slop.rest.Request
@@ -206,7 +212,14 @@ end
 ---@param requests? slop.rest.Request[]
 ---@return slop.rest.Fingerprint
 function M.fingerprint(req, requests)
-  local fp = { name = req.name, line = req.line, sig = sig(req), text = text(req) }
+  local fp = {
+    name = req.name,
+    method = req.method,
+    line = req.line,
+    sig = sig(req),
+    route = route(req),
+    text = text(req),
+  }
   for i, r in ipairs(requests or {}) do
     if r == req or (r.line == req.line and r.method == req.method and r.url == req.url) then
       fp.index, fp.count, fp.others = i, #requests, others(requests, i)
@@ -219,9 +232,8 @@ end
 --- The request `fp` describes among `requests` (a fresh parse of its file), nil when it cannot be told: rather no
 --- request than another one. In this order: the only request of that name; a request with the same text (among
 --- several: the one closest to the old line, they send the same); the only one with the same method and URL
---- (its headers or body were edited); the request at the same position when every other request of the file is
---- unchanged (its URL was edited in place). A line number alone never identifies a request: after an edit above
---- it, another one (a DELETE) sits there.
+--- (its headers or body were edited); an in-place query edit only with the same route and name and every other
+--- request unchanged. Never rerun a different method, even if it inherited the name or position.
 ---@param requests slop.rest.Request[]
 ---@param fp slop.rest.Fingerprint
 ---@return slop.rest.Request?
@@ -232,7 +244,12 @@ function M.locate(requests, fp)
       return r.name == fp.name
     end, requests)
     if #named == 1 then
-      return named[1]
+      local r = named[1]
+      -- A previous version stored the METHOD+URL hash but not the method on its own.
+      if fp.method then
+        return r.method == fp.method and r or nil
+      end
+      return (not fp.sig or sig(r) == fp.sig) and r or nil
     elseif #named > 1 then
       pool = named
     end
@@ -257,7 +274,7 @@ function M.locate(requests, fp)
     end
   end
   local at = fp.index and fp.count == #requests and requests[fp.index] or nil
-  if at and others(requests, fp.index) == fp.others and (pool == requests or vim.tbl_contains(pool, at)) then
+  if at and at.name == fp.name and route(at) == fp.route and others(requests, fp.index) == fp.others then
     return at
   end
   return nil

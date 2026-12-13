@@ -28,6 +28,7 @@ local util = require("slop.core.util")
 ---@field old_start integer                0-based row in the original range
 ---@field old_count integer
 ---@field old_lines string[]
+---@field display_lines? string[]          masked old lines for virtual text only
 ---@field new_start integer                0-based row in the new lines
 ---@field new_count integer
 ---@field new_lines string[]
@@ -1706,7 +1707,7 @@ function Handle:_render()
             }
           end
         end
-        for _, l in ipairs(h.old_lines) do
+        for _, l in ipairs(h.display_lines or h.old_lines) do
           local text = expand_tabs(l, ts)
           local pad = math.max(0, width - api.nvim_strwidth(text))
           vl[#vl + 1] = { { text .. (" "):rep(pad), "SlopDiffDelete" } }
@@ -2121,23 +2122,29 @@ local function overlaps(hs, he, s, e)
   return hs < e and s < he
 end
 
---- Rows [s, e) (equal: an insertion point) are about to be reviewed anew (show()): this review's pending hunks there
---- leave it as accepted. Their text stays (the new review starts from it); rejecting them later would revert the new
---- review's text, accepted or not.
+--- Identify overlapping hunks while their marks still describe the original rows. Commit the takeover only
+--- after the new edit succeeds; on failure the user can still reject the old proposal.
 ---@param s integer
 ---@param e integer
-function Handle:_supersede(s, e)
-  local changed_state = false
+---@return fun()?
+function Handle:_plan_supersede(s, e)
+  local pending = {}
   for _, h in ipairs(self._hunks) do
     if h.state == "pending" then
       local hs, he = self:_rows(h)
       if hs and overlaps(hs, he, s, e) then
-        h.state, changed_state = "accepted", true
-        self:_clear_decor(h)
+        pending[#pending + 1] = h
       end
     end
   end
-  if changed_state then
+  if #pending == 0 then
+    return nil
+  end
+  return function()
+    for _, h in ipairs(pending) do
+      h.state = "accepted"
+      self:_clear_decor(h)
+    end
     self:_maybe_finish()
   end
 end
@@ -2469,10 +2476,19 @@ function M.show(buf, range, new_lines, opts)
     return self
   end
 
-  -- another review's pending hunks in these rows are taken over (before applying: their marks are in today's rows)
+  -- Cloak draws on buffer rows, not virtual lines. Redact before applying, while the original surrounding
+  -- rows are available for multi-line secrets. `old_lines` must remain exact for rejection and undo.
+  local display, masked = require("slop.core.secrets").redact_lines(buf, old, s)
+  if masked > 0 then
+    for _, h in ipairs(self._hunks) do
+      h.display_lines = vim.list_slice(display, h.old_start + 1, h.old_start + h.old_count)
+    end
+  end
+
   settle(buf)
+  local takeovers = {}
   for _, other in ipairs(M.list(buf)) do
-    other:_supersede(s, e)
+    takeovers[#takeovers + 1] = other:_plan_supersede(s, e)
   end
 
   -- apply bottom-to-top (one tick -> one undo block)
@@ -2483,6 +2499,9 @@ function M.show(buf, range, new_lines, opts)
     end
   end)
   self._seq_base = self._seq
+  for _, commit in ipairs(takeovers) do
+    commit()
+  end
 
   -- tracking marks at the hunks' rows in the new text
   self:_track()

@@ -78,7 +78,7 @@ a vsplit. See |slop-rest-picker| for the builtin picker keys.
 :Slop rest env [name|none]        Select the env; no argument opens a picker.
 :Slop rest cookies [clear]        Open or clear the project cookie jar.
 :Slop rest refresh                Re-scan the project for `.http` files.
-:Slop rest cancel                 Cancel the request in flight.
+:Slop rest cancel                 Cancel the run, including pending prompts.
 :Slop rest open                   Show the last result (of the project) again.
 :[range]Slop rest gen [desc | code | openapi [path]] [text]
                                   AI-generate requests |slop-rest-ai|.
@@ -153,7 +153,8 @@ body has to be written out, see above).
 
 `{{name}}` is resolved at run time, highest precedence first:
 
-  1. `@prompt` answers (the last answer is offered as the default)
+  1. `@prompt` answers (the last answer in this project's environment is
+     offered as the default)
   2. file variables: the last declaration above the request, else the first
      one below; values may reference other variables. A variable has one
      value per request: with `@id = {{$uuid}}`, every `{{id}}` of the request
@@ -214,9 +215,11 @@ up in the same file (or unnamed buffer) first, then anywhere under the root
 (`:Slop rest run {name}`: the current `.http` buffer first; other buffers
 have no requests of their own). A stored response belongs to the request of
 its file: `prod.http` and `staging.http` may each have a `login`, and each
-file's requests use (and wait for) their own.
-Responses are kept in memory only (per Neovim session). What arrived of a
-transfer that failed is not kept: half a body is nothing to chain from.
+file's requests use (and wait for) their own. Each unnamed buffer also has
+its own responses. The selected environment is fixed for the duration of a
+run; switching environments uses a separate response cache.
+Responses are kept in memory only (per Neovim session). A failed transfer
+invalidates the previous response, so a dependent request retries it.
 
 Cookies: curl's own jar at `<root>/.nvim/state/rest/cookies.txt` (`-b`/`-c`),
 unless `cookies = false` or `# @no-cookie-jar`. When a request sets `Cookie:`
@@ -282,9 +285,10 @@ source window unless `result.focus = true`.
 `r` reruns the shown request, `<leader>rl` / `:Slop rest last` the last one.
 Both read the file (or unnamed buffer) again, so edits apply, and find the
 request again by what it is, never by its line number alone: the only request
-of that name; else the request with the same text; else the only one with the
-same method and URL; else the request at the same position when every other
-request of the file is unchanged (its URL was edited in place). When it cannot
+of that name with the original method; else the request with the same text;
+else the only one with the same method and URL. An in-place query edit is
+also allowed when the name, method, URL before the query, position and every
+other request in the file are unchanged. When the request cannot
 be told from the others any more, nothing is sent ("last request not found")
 rather than the request that happens to be on that line now. After a run from
 an unnamed buffer, `last` reruns that request (while the buffer exists), not
@@ -353,7 +357,8 @@ auth, pass, pwd, pw, pin, otp, key, cvv or cvc (`X-Auth`, `db_pass`,
 `userPin`; not `author` or `keyboard`). `{{variable}}`-only values are kept
 (a header value also with one scheme word in front: `Bearer {{token}}`): they
 reveal nothing. Env files contribute variable NAMES only; `.env` values are
-never sent. `fix` also replaces every value of the
+never sent. `fix` also masks values from prompts and process variables used
+in the original run, and replaces every value of the
 `http-client.private.env.json` files and of the nearest `.env` that the
 request's file sees by `<redacted>`, wherever it appears (a response may echo
 it: an echo endpoint, a validation error quoting the body, a debug page; the
@@ -408,7 +413,7 @@ rest.pick()             open the request picker
 rest.last()             rerun the last request
 rest.env({name})        select an env ("none" clears), no name: picker
 rest.current_env()      selected env name or nil
-rest.cancel()           cancel the request in flight
+rest.cancel()           cancel the run, including pending prompts
 rest.gen({opts})        `{ mode?, text?, path?, range? }`
 rest.fix()              AI-fix the last failed request
 rest.requests({root})   every parsed request under the root

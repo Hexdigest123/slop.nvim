@@ -1,5 +1,5 @@
 --- Prompt assembly for edit requests (replacement-text protocol). Pure apart from content-block helpers.
---- Every text passed in must already be redacted.
+--- File context is redacted by the caller. Free-form instructions are redacted here on every turn.
 ---@class slop.edit.prompt
 local M = {}
 
@@ -148,7 +148,7 @@ function M.build(p)
     out[#out + 1] = "Files referenced by the user are attached."
   end
   out[#out + 1] = ""
-  out[#out + 1] = "Instruction: " .. p.instruction
+  out[#out + 1] = "Instruction: " .. require("slop.core.secrets").redact_text(p.instruction, p.path)
   local text = table.concat(out, "\n")
   local blocks = { acp.text(text) }
   if p.embedded then
@@ -162,9 +162,11 @@ end
 --- Follow-up prompt in the same session (refine).
 ---@param instruction string
 ---@param sink? string
+---@param buf? integer
 ---@return table[] blocks, string text
-function M.refine(instruction, sink)
+function M.refine(instruction, sink, buf)
   local acp = require("slop.services.ai.acp")
+  instruction = require("slop.core.secrets").redact_text(instruction, buf)
   local text
   if sink == "float" then
     text = "Follow-up question about the same region: " .. instruction

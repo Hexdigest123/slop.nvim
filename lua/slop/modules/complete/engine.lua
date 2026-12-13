@@ -24,7 +24,7 @@ local api = vim.api
 ---@field loading boolean
 ---@field fetching boolean
 ---@field exhausted boolean
----@field stopped? boolean
+---@field generation integer              secrets providers used for this prompt
 ---@field multiline boolean
 ---@field pctx slop.complete.PPContext
 ---@field keys {prefix: string, suffix: string}
@@ -109,13 +109,17 @@ end
 --- Apply a new config (called on setup and User SlopConfigChanged).
 ---@param c table
 function M.configure(c)
-  M.cfg = c
+  -- The provider/model and the context policy can change even when the complete options are identical.
+  -- An old request must not repopulate the cache after it has been cleared.
   for buf, st in pairs(states) do
+    M.reset(buf)
     st.debounce:close()
     st.debounce = util().debounce(function()
       M.auto_trigger(buf)
     end, c.debounce)
   end
+  M.clear_cache()
+  M.cfg = c
 end
 
 --- Is the visible ghost in `buf` ours?
@@ -277,8 +281,9 @@ function M.reset(buf)
   local st = states[buf]
   if st then
     st.debounce:cancel()
-    cancel_req(st.req)
+    local req = st.req
     st.req = nil
+    cancel_req(req)
   end
   if M.visible(buf) then
     ghost().clear(buf)
@@ -301,7 +306,16 @@ end
 ---@return boolean
 local function current(buf, req)
   local st = states[buf]
-  return st ~= nil and st.req == req
+  if not st or st.req ~= req then
+    return false
+  end
+  -- The commit module can acquire the shared ghost while FIM is in flight. Yield on later chunks,
+  -- menu callbacks and redraws, just as we do when a suggestion was already visible at trigger time.
+  if foreign_ghost(buf) or req.generation ~= require("slop.core.secrets").generation() then
+    M.reset(buf)
+    return false
+  end
+  return true
 end
 
 --- Text typed (or accepted) since the request anchor; nil when the buffer diverged from the request.
@@ -390,6 +404,7 @@ function M.request(buf, req, first, on_more)
   local t0 = vim.uv.hrtime()
   req.t0 = t0
   local handle
+  local stopped = false -- belongs to this stream, not the alternatives fetched for the same anchor
   handle = ai.complete_fim({
     provider = c.provider,
     prompt = req.ctx.prompt,
@@ -402,7 +417,7 @@ function M.request(buf, req, first, on_more)
     filetype = req.ctx.meta.filetype,
     indent = req.ctx.meta.indent,
     on_chunk = stream and function(_, text)
-      if not current(buf, req) or req.stopped then
+      if not current(buf, req) or stopped then
         return
       end
       local raw, done = pp().partial(text, req.pctx)
@@ -411,7 +426,7 @@ function M.request(buf, req, first, on_more)
       -- suggestion drops (the rest of the line again, a chat model's repeat of the typed word, ...)
       req.text = pp().preview(raw, req.pctx)
       if done then
-        req.stopped = true
+        stopped = true
         handle:cancel()
       end
       M.render(buf)
@@ -420,7 +435,7 @@ function M.request(buf, req, first, on_more)
       if not current(buf, req) then
         return
       end
-      if req.stopped then
+      if stopped then
         items, err = { req.raw }, nil
       end
       if err and err.kind == "cancelled" then
@@ -455,6 +470,9 @@ function M.request(buf, req, first, on_more)
         error = err and err.message or nil,
         ms = math.floor(ms),
       })
+      if not current(buf, req) then
+        return -- a handler changed the provider or dismissed the suggestion
+      end
       if c.cache and #req.items > 0 then
         get_cache():put(req.keys.prefix, req.keys.suffix, req.items)
       end
@@ -492,6 +510,9 @@ function M.fetch_more(buf, on_more)
   if not req or req.fetching or req.exhausted or not req.ctx or #req.items >= cfg().max_candidates then
     return false
   end
+  if not current(buf, req) then
+    return false
+  end
   req.fetching = true
   M.request(buf, req, false, on_more)
   return true
@@ -504,7 +525,11 @@ local function cache_keys(buf, row, col)
   local after = api.nvim_buf_get_text(buf, row, col, last, #line_of(buf, last), {})
   -- the same text around the cursor in another file (two new empty files) is not the same completion
   local name = api.nvim_buf_get_name(buf)
-  local doc = ("%s\0%s\0"):format(name ~= "" and name or ("#" .. buf), vim.bo[buf].filetype)
+  local doc = ("%s\0%s\0%d\0"):format(
+    name ~= "" and name or ("#" .. buf),
+    vim.bo[buf].filetype,
+    require("slop.core.secrets").generation()
+  )
   return { prefix = doc .. table.concat(before, "\n"), suffix = table.concat(after, "\n") }
 end
 
@@ -558,6 +583,7 @@ function M.trigger(buf, opts)
   local req = {
     id = seq,
     ghost_id = "slop.complete:" .. seq,
+    generation = require("slop.core.secrets").generation(),
     buf = buf,
     anchor = { row, col },
     anchor_prefix = before,
@@ -657,7 +683,7 @@ end
 function M.render(buf)
   local st = states[buf]
   local req = st and st.req
-  if not req then
+  if not req or not current(buf, req) then
     return
   end
   local c = cfg()
@@ -889,7 +915,7 @@ end
 function M.items(buf)
   buf = (buf == nil or buf == 0) and api.nvim_get_current_buf() or buf
   local st = states[buf]
-  if not st or not st.req then
+  if not st or not st.req or not current(buf, st.req) then
     return {}
   end
   local req = st.req

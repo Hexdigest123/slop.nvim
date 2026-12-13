@@ -822,11 +822,13 @@ local function when_calm(fn)
   if mode == "n" or mode == "nt" or mode == "t" then
     return fn()
   end
-  api.nvim_create_autocmd("ModeChanged", {
+  -- `once` is per pattern. Remove all three registrations before scheduling the one preview.
+  local id
+  id = api.nvim_create_autocmd("ModeChanged", {
     pattern = { "*:n", "*:nt", "*:t" },
-    once = true,
     desc = "slop: rest AI answer waiting for normal mode",
     callback = function()
+      api.nvim_del_autocmd(id)
       vim.schedule(function()
         when_calm(fn)
       end)
@@ -910,6 +912,7 @@ function M.gen_message(opts, src_buf, target, root)
   local secrets = require("slop.core.secrets")
   local project = require("slop.core.project")
   local parts = { "Project: " .. vim.fs.basename(root) }
+  local instruction = M.redact(opts.text or "", nil)
   local summary = M.target_summary(target, root)
   if summary ~= "" then
     parts[#parts + 1] = summary
@@ -950,7 +953,6 @@ function M.gen_message(opts, src_buf, target, root)
     end
     parts[#parts + 1] = "```" .. vim.bo[src_buf].filetype .. "\n" .. code .. "\n```"
     parts[#parts + 1] = "Generate requests for every endpoint/method this code handles."
-      .. (opts.text and opts.text ~= "" and ("\nExtra instructions: " .. opts.text) or "")
   elseif opts.mode == "openapi" then
     local path = opts.path or api.nvim_buf_get_name(src_buf)
     if secrets.is_blocked(path) then
@@ -974,9 +976,11 @@ function M.gen_message(opts, src_buf, target, root)
     parts[#parts + 1] = ("OpenAPI specification (%s):"):format(project.relpath(path, root))
     parts[#parts + 1] = "```\n" .. M.redact(text, path, { shallow = true }) .. "\n```"
     parts[#parts + 1] = "Generate one request per operation."
-      .. (opts.text and opts.text ~= "" and ("\nExtra instructions: " .. opts.text) or "")
   else
-    parts[#parts + 1] = "Generate requests for: " .. M.redact(opts.text or "", nil)
+    parts[#parts + 1] = "Generate requests for: " .. instruction
+  end
+  if (opts.mode == "code" or opts.mode == "openapi") and instruction ~= "" then
+    parts[#parts + 1] = "Extra instructions: " .. instruction
   end
   return table.concat(parts, "\n\n")
 end
@@ -1091,6 +1095,8 @@ end
 ---  what its placeholders stand for, for M.restore())
 function M.fix_message(entry, block, values)
   local req = entry.req
+  -- Keep the values from the actual run too: prompts, process variables and env files since changed on disk.
+  values = vim.list_extend(vim.list_slice(values or {}), entry.hide or {})
   local opts = { values = values }
   local parts = {}
   local res = entry.res

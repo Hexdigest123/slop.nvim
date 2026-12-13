@@ -228,6 +228,8 @@ describe("cloak patterns", function()
 
     it("http-client env json string values", function()
       assert.are.same({ "abc123" }, apply("/p/http-client.private.env.json", '    "token": "abc123",'))
+      local spaced = '{"token" : "abc123","other"\t:\t"xyz"}'
+      assert.are.same({ "abc123", "xyz" }, apply("/p/http-client.private.env.json", spaced))
       assert.are.same({ "localhost" }, apply("/p/http-client.env.json", '"host": "localhost"'))
       assert.are.same({}, apply("/p/http-client.env.json", '  "dev": {'))
       -- an escaped quote does not end the masked value

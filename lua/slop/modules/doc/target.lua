@@ -302,9 +302,13 @@ local function docstring(node, buf)
   if first and first:type() == "expression_statement" then
     local s = first:named_child(0)
     if s and s:type() == "string" then
-      local srow = first:range()
-      local erow = last_row(first)
-      return { srow, erow + 1 }, indent, api.nvim_buf_get_lines(buf, srow, erow + 1, false)
+      -- Treesitter calls bytes and f-strings `string` too. Leave those statements in the body.
+      local row, col = s:range()
+      if line(buf, row):sub(col + 1):match("^[rRuU]?[\"']") then
+        local srow = first:range()
+        local erow = last_row(first)
+        return { srow, erow + 1 }, indent, api.nvim_buf_get_lines(buf, srow, erow + 1, false)
+      end
     end
   end
   return { brow, brow }, indent, {}

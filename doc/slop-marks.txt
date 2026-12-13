@@ -200,7 +200,9 @@ Several instances: the file is the source of truth for which files are
 marked and in which order. Before every change the file is re-read when it
 changed on disk. Cursor positions are kept in memory and written with the
 next change and when Neovim exits (for marks that still exist then). A
-change that cannot be written (read-only folder, full disk) is reported and
+menu edit keeps the new order, drops marks deleted by either instance and
+appends marks added by another instance in their stored order. A change
+that cannot be written (read-only folder, full disk) is reported and
 dropped: the list stays as it is on disk.
 
 The marks file may come with a cloned repository, so nothing in it is

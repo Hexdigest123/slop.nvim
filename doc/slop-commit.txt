@@ -154,8 +154,9 @@ shown the keys always belong to it.
 
 Replacing a message drops only the message lines: git's comment block, the
 scissors section and the sign-off trailers that close the message
-(`git commit -s`) stay. If nothing can be generated then (nothing staged),
-the message is put back. Regenerating raises the temperature on each attempt,
+(`git commit -s`) stay. If generation fails or you cancel before it finishes,
+the original message is put back unless you edited the buffer meanwhile.
+Regenerating raises the temperature on each attempt,
 as VS Code does:
 `min(temperature * (1 + attempt), max_temperature)`. Variants are kept for
 the buffer and the ghost text shows `(i/n)`.
@@ -254,7 +255,9 @@ Everything sent to the provider goes through |slop-secrets| first:
 - diff sections of blocked files (`.env*`, `*.pem`, `*.key`, …, and the cloak
   rules) are replaced by `[slop: diff of <path> omitted]`;
 - secret spans in other files are replaced by `<redacted>`, including PEM
-  private-key blocks inside a hunk;
+  private-key blocks. For hunks starting partway through a file, slop checks
+  marker positions in the Git blobs on both sides. If those are unavailable,
+  it masks likely key fragments at the start of the hunk;
 - the text git appends to a hunk header after the closing `@@` (the nearest
   line above the hunk that starts with a letter) is removed: it is a line of
   the file that no rule looked at;
@@ -270,7 +273,8 @@ Everything sent to the provider goes through |slop-secrets| first:
 - the branch, the recent subjects and `commit.md` are redacted too; the
   signature lines of signed commits (`log.showSignature`) are never part of
   the recent subjects (`git log --no-show-signature`).
-Nothing else is read: only the diff is sent, never whole files.
+Only the diff is sent for changed files, never whole files. Regeneration
+gathers fresh context after a configuration or redaction rule change.
 
 ==============================================================================
 8. LUA API                                                   *slop-commit-api*

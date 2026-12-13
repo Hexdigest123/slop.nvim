@@ -272,6 +272,23 @@ describe("edit module (mock ACP agent)", function()
     assert.equal("accepted", done[1].result)
   end)
 
+  it("redacts user instructions on both ACP turns and in the review label", function()
+    setup({ turns = { { { replace_region = "upper" } }, { { replace_region = "lower" } } } })
+    local buf = open("example.lua", "MiXeD\n")
+    local token = "ghp_" .. ("x"):rep(36)
+    local id = edit.start({ lines = { 0, 0 }, instruction = "Remove " .. token })
+    assert.truthy(wait_review(buf))
+    local req = reqmod.active[id]
+    assert.matches("Remove <redacted>", prompt_text())
+    assert.falsy(req:label():find(token, 1, true))
+    assert.is_true(req:refine("Replace " .. token))
+    assert.truthy(wait_review(buf))
+    assert.matches("Replace <redacted>", prompt_text(2))
+    assert.falsy(prompt_text(2):find(token, 1, true))
+    diff.list(buf)[1]:reject_all()
+    assert.same({ "MiXeD" }, lines(buf))
+  end)
+
   it("refines the same region after the agent deleted the last lines of the buffer", function()
     setup({
       turns = { { { chunk = "<slop:replacement>\n</slop:replacement>" } }, { { replace_region = "upper" } } },

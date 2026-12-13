@@ -629,6 +629,19 @@ describe("marks module", function()
       assert.equal(root .. "/b.lua", api.nvim_buf_get_name(0))
     end)
 
+    it("merges a menu reorder with another instance's additions, deletions and cursor positions", function()
+      slop.marks.toggle_menu()
+      api.nvim_buf_set_lines(0, 0, -1, false, { "c.lua", "b.lua", "a.lua", "local.lua" })
+      require("slop.core.project").write_json(state_file(), {
+        version = 1,
+        marks = { "a.lua", "c.lua", { path = "sub/d.lua", row = 4, col = 2 } },
+      })
+      h.feed("q")
+      assert.same({ "c.lua", "a.lua", "local.lua", "sub/d.lua" }, stored())
+      assert.is_true(slop.marks.select(4))
+      assert.same({ 4, 2 }, api.nvim_win_get_cursor(0))
+    end)
+
     it("`u` cannot undo away the list the menu opened with", function()
       slop.marks.toggle_menu()
       local buf = api.nvim_get_current_buf()

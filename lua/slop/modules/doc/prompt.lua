@@ -95,12 +95,13 @@ end
 ---@param instructions? string
 ---@return string
 function M.system(target, style, instructions)
+  local secrets = require("slop.core.secrets")
   local parts = {
     "You write documentation comments for source code.",
     "Output ONLY the doc comment"
       .. (target.docstring and " (the docstring)" or "")
       .. ": no code, no signature, no explanations. A single fenced block is fine; nothing outside it.",
-    "Style: " .. style,
+    "Style: " .. secrets.redact_text(style),
     "Rules:",
     "- Describe what the item does, its parameters, return values, errors and side effects where relevant.",
     "- Be concise and accurate; never invent behaviour the code does not show.",
@@ -109,7 +110,7 @@ function M.system(target, style, instructions)
     "- `<redacted>` marks a hidden secret; never guess it.",
   }
   if instructions and vim.trim(instructions) ~= "" then
-    parts[#parts + 1] = "Extra instructions: " .. vim.trim(instructions)
+    parts[#parts + 1] = "Extra instructions: " .. secrets.redact_text(vim.trim(instructions))
   end
   return table.concat(parts, "\n")
 end
@@ -375,12 +376,12 @@ end
 
 local DELIMS = { '"""', "'''" }
 
---- The quotes a line opens a Python docstring with (after an r/u/b/f prefix) and what follows them on the line.
+--- Python docstrings are constant text, never bytes or formatted expressions.
 ---@param l string?
 ---@return string? delim, string? rest
 local function docstring_open(l)
   local t = vim.trim(l or "")
-  local body = t:sub(#(t:match("^[rRuUbBfF]*") or "") + 1)
+  local body = t:gsub("^[rRuU]", "")
   for _, d in ipairs(DELIMS) do
     if starts(body, d) then
       return d, body:sub(#d + 1)

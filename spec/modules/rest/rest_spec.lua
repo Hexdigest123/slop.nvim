@@ -283,6 +283,35 @@ describe("rest module", function()
     assert.matches("%[dev%]", vim.wo[win].winbar)
   end)
 
+  it("cancels a chain during an asynchronous prompt, ignoring late input and further questions", function()
+    vim.cmd.edit(http_file("prompt.http", "# @prompt a\n# @prompt b\nGET " .. srv.url .. "/me"))
+    local prompts = {}
+    vim.ui.input = function(o, cb)
+      prompts[#prompts + 1] = { default = o.default, submit = cb }
+    end
+    rest.run_cursor()
+    assert.is_true(rest.cancel())
+    prompts[1].submit("old value")
+    rest.run_cursor()
+    assert.is_nil(prompts[2].default)
+    prompts[2].submit("new value")
+    wait_for(function()
+      return #prompts >= 3
+    end)
+    assert.is_true(rest.cancel())
+    prompts[3].submit("late")
+    local flushed = false
+    vim.schedule(function()
+      flushed = true
+    end)
+    wait_for(function()
+      return flushed
+    end)
+    assert.equal(3, #prompts)
+    assert.is_false(rest.cancel())
+    assert.equal(0, #srv.requests)
+  end)
+
   it("<leader>rl re-reads the file and reruns the last request", function()
     local f = http_file("last.http", ('### L\n# @name l\nPOST %s/login\n\n{"user": "v1"}'):format(srv.url))
     vim.cmd.edit(f)
@@ -811,6 +840,90 @@ describe("rest module", function()
       return r.method .. " " .. r.path .. (r.query ~= "" and ("?" .. r.query) or "")
     end, srv.requests)
   end
+
+  local function run_named(name)
+    local api = require("slop.modules.rest.api")
+    local entry
+    api.run(assert(api.find(name)), {
+      show = false,
+      on_done = function(e)
+        entry = e
+      end,
+    })
+    wait_for(function()
+      return entry ~= nil
+    end)
+    return entry
+  end
+
+  local function login_chain(base)
+    return {
+      "### login",
+      "GET " .. base .. "/login",
+      "### me",
+      "GET " .. base .. "/me",
+      "Authorization: Bearer {{login.response.body.$.token}}",
+    }
+  end
+
+  it("isolates chain results by environment and keeps a running chain on one selection", function()
+    h.write(root .. "/http-client.env.json", vim.json.encode({
+      dev = { base = srv.url .. "/dev" },
+      prod = { base = srv.url .. "/prod" },
+    }))
+    vim.cmd.edit(http_file("api.http", table.concat(login_chain("{{base}}"), "\n")))
+    rest.env("dev")
+    local events = require("slop.core.events")
+    local sub = events.on("rest", "Response", function(d)
+      if d.name == "login" then
+        rest.env("prod")
+      end
+    end)
+    local dev = run_named("me")
+    events.off(sub)
+    assert.equal("dev", dev.env)
+    assert.equal("Bearer dev-token", vim.json.decode(dev.res.body).auth)
+    assert.equal("Bearer prod-token", vim.json.decode(run_named("me").res.body).auth)
+    rest.env("dev")
+    assert.equal("Bearer dev-token", vim.json.decode(run_named("me").res.body).auth)
+    assert.same({ "GET /dev/login", "GET /dev/me", "GET /prod/login", "GET /prod/me", "GET /dev/me" }, sent())
+  end)
+
+  it("separates like-named dependencies of unnamed buffers", function()
+    for _, scope in ipairs({ "one", "two" }) do
+      vim.cmd.enew()
+      vim.bo.filetype = "http"
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, login_chain(srv.url .. "/" .. scope))
+      assert.equal("Bearer " .. scope .. "-token", vim.json.decode(run_named("me").res.body).auth)
+    end
+    assert.equal(4, #srv.requests)
+  end)
+
+  it("a failed refresh invalidates the previously successful login", function()
+    vim.cmd.edit(http_file("api.http", table.concat(login_chain(srv.url .. "/dev"), "\n")))
+    assert.equal(200, run_named("login").res.status)
+    vim.api.nvim_buf_set_lines(0, 1, 2, false, { "GET " .. srv.url .. "/moved" })
+    assert.truthy(run_named("login").err)
+    assert.matches("dependency 'login' failed", run_named("me").err)
+    assert.same({ "GET /dev/login", "GET /moved", "GET /moved" }, sent())
+  end)
+
+  it("last and result rerun refuse a different method even at the same position or with the same name", function()
+    vim.cmd.edit(http_file("items.http", "### list\nGET " .. srv.url .. "/echo/items"))
+    run_and_wait(rest.run_cursor)
+    local api = require("slop.modules.rest.api")
+    local runner = require("slop.modules.rest.runner")
+    runner.execute = function()
+      error("unexpected rerun")
+    end
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { "### remove", "DELETE " .. srv.url .. "/echo/items/1" })
+    rest.last()
+    api.rerun_view()
+    vim.api.nvim_buf_set_lines(0, 0, 1, false, { "### list" })
+    api.reset()
+    rest.last()
+    assert.same({ "GET /echo/items" }, sent())
+  end)
 
   it("<leader>rl finds an untitled request again after the file was edited above it", function()
     local f =
