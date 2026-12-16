@@ -3,7 +3,11 @@
 My fun plugin where I just add slop features instead of relying on unmaintained third-party plugins.
 
 > [!WARNING]
-> **The default FIM settings stop working after December 31, 2026.** Mistral deprecated `codestral-latest`, the model behind the shipped `fim` provider that `complete` uses. Before then, either self-host a Qwen model or choose another FIM provider (DeepSeek, a llama.cpp server, ...; recipes in `:h slop-complete-providers`). Example with Qwen2.5-Coder on a local Ollama (`ollama pull qwen2.5-coder:7b`):
+> **Mistral retires `codestral-latest` on December 31, 2026.** Both bundled providers use it: `ai.providers.fim` powers `complete`, and `ai.providers.chat` powers commit-message suggestions, doc comments, and REST AI chat. See [Mistral's retirement table](https://docs.mistral.ai/models#deprecated--retired-models). The `edit` module uses a separate ACP agent.
+>
+> Before the cutoff, override each provider that still points to Codestral. FIM needs a completion endpoint that supports a suffix; chat needs a chat-completions endpoint. For more FIM options, see `:h slop-complete-providers`.
+>
+> Example for both with local Ollama (`ollama pull qwen2.5-coder:7b`):
 >
 > ```lua
 > opts = {
@@ -15,10 +19,18 @@ My fun plugin where I just add slop features instead of relying on unmaintained 
 >         model = "qwen2.5-coder:7b",
 >         api_key = false,
 >       },
+>       chat = {
+>         service = "ollama",
+>         url = "http://localhost:11434/v1/chat/completions",
+>         model = "qwen2.5-coder:7b",
+>         api_key = false,
+>       },
 >     },
 >   },
 > }
 > ```
+>
+> After switching, run `:checkhealth slop` to check the configuration. Then try a middle-of-line completion that preserves the text after the cursor, and generate a commit-message suggestion without committing.
 
 ## Modules
 
