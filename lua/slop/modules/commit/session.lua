@@ -599,8 +599,9 @@ local function request(st)
   end
   local acc = ""
   local ok, handle = pcall(function()
-    return require("slop.core.registry").service("ai").chat({
-      provider = c.provider,
+    return require("slop.services.ai.backend").request("commit", c, {
+      cwd = ctx.root or ctx.git_dir,
+      buf = st.buf,
       messages = prompt.build(ctx),
       max_tokens = c.max_tokens,
       temperature = math.min(c.temperature * (1 + attempt), c.max_temperature),

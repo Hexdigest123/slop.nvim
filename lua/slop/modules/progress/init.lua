@@ -216,7 +216,7 @@ return {
       end
     end
     for _, kind in ipairs({ "chat", "fim" }) do
-      if s.ai[kind] then
+      if s.ai[kind] and require("slop.config").ai_enabled() then
         on[#on + 1] = "ai." .. kind
       end
     end

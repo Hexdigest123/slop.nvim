@@ -9,11 +9,13 @@
 ---@field lhs string|false       Default lhs (false: only the <Plug> mapping). MUST equal `spec.defaults.keymaps[<action>]` (contract-tested).
 ---@field desc string            Description, shown by which-key / :map.
 ---@field expr? boolean          The `<Plug>` mapping is an expr mapping (rhs returns keys).
+---@field ai? boolean            AI-only action of a mixed module.
 
 ---@class slop.ManifestEntry
 ---@field events? string[]       Autocmd events that load the module: "Event" or "Event pattern" (e.g. "User Foo").
 ---@field ft? string[]           Filetypes that load the module (FileType autocmd; already-open buffers too).
 ---@field cmd? boolean           Module has `:Slop <name> <sub>` subcommands.
+---@field ai? boolean            All actions require AI.
 ---@field keys? table<string, slop.ManifestKey>  Global keymaps created at startup as `<Plug>(slop-<name>-<action>)`
 ---                                              plus the default lhs (unless the user maps it / sets it to false).
 ---@field provides? string[]     Capabilities (e.g. "secrets"); `registry.load_capability(cap)` loads providers.
@@ -49,7 +51,16 @@ return {
     },
   },
 
+  ask = {
+    ai = true,
+    cmd = true,
+    keys = {
+      ask = { mode = "n", lhs = "<leader>aq", desc = "slop: ask about the project" },
+    },
+  },
+
   complete = {
+    ai = true,
     events = { "InsertEnter" },
     cmd = true,
     keys = {
@@ -58,6 +69,7 @@ return {
   },
 
   commit = {
+    ai = true,
     ft = { "gitcommit" },
     cmd = true,
   },
@@ -70,12 +82,13 @@ return {
       pick = { mode = "n", lhs = "<leader>rp", desc = "slop: pick request" },
       last = { mode = "n", lhs = "<leader>rl", desc = "slop: rerun last request" },
       env = { mode = "n", lhs = "<leader>re", desc = "slop: select rest env" },
-      gen = { mode = "n", lhs = "<leader>ra", desc = "slop: AI generate request" },
-      fix = { mode = "n", lhs = "<leader>rx", desc = "slop: AI fix request" },
+      gen = { mode = "n", lhs = "<leader>ra", desc = "slop: AI generate request", ai = true },
+      fix = { mode = "n", lhs = "<leader>rx", desc = "slop: AI fix request", ai = true },
     },
   },
 
   edit = {
+    ai = true,
     cmd = true,
     keys = {
       edit = { mode = { "n", "x" }, lhs = "<leader>aa", desc = "slop: AI edit" },
@@ -111,6 +124,7 @@ return {
   },
 
   doc = {
+    ai = true,
     cmd = true,
     keys = {
       generate = { mode = "n", lhs = "<leader>nd", desc = "slop: AI doc comment" },

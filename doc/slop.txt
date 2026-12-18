@@ -6,6 +6,7 @@ CONTENTS                                                       *slop-contents*
   1. Introduction ............................................ |slop-intro|
   2. Install ................................................. |slop-install|
   3. Configuration ........................................... |slop-config|
+      AI: off switch, API and ACP examples ....................... |slop-ai|
   4. Commands ................................................ |slop-commands|
   5. Keymaps ................................................. |slop-keymaps|
   6. Highlights .............................................. |slop-highlights|
@@ -17,6 +18,7 @@ CONTENTS                                                       *slop-contents*
  12. Modules
       term ................................................... |slop-term|
       cloak .................................................. |slop-cloak|
+      ask ...................................................... |slop-ask|
       complete ............................................... |slop-complete|
       commit ................................................. |slop-commit|
       rest ................................................... |slop-rest|
@@ -62,7 +64,8 @@ the options of the previous one). Options can also be given as `vim.g.slop`
 (a table or a function returning one, `modules` included).
 
 Precedence: defaults < `vim.g.slop` < `setup(opts)`; `:Slop modules
-enable|disable` wins over both for the rest of the session.
+enable|disable` overrides individual modules for the rest of the session.
+The global AI switch always wins (|slop-ai|).
 
 Core options: >lua
     {
@@ -111,10 +114,14 @@ disable`.
 User modules: `opts.modules = { mine = require("my.slop_module") }`, a table
 of name = spec (the spec is used as it is, see |slop-module|).
 
-AI providers (service `ai`) read their API key from `<SERVICE>_API_KEY`
+To disable all AI features, save `ai = false` in your configuration.
+To choose an API or an ACP command once for all modules, see |slop-ai|.
+
+API providers (service `ai`) read their API key from `<SERVICE>_API_KEY`
 (e.g. `MISTRAL_API_KEY`). Override per provider with `api_key`, either the
 NAME of another environment variable or a function returning the key: >lua
-    ai = { providers = { fim = { api_key = "SLOP_API_KEY" } } }
+    ai = { provider = "api", api = { service = "anthropic",
+           model = "claude-sonnet-4-6", api_key = "SLOP_API_KEY" } }
 <
 A string `api_key` is always a variable name: a key pasted there is
 rejected as an invalid option (and never echoed). The result of an
@@ -135,6 +142,7 @@ file is always read). See |slop-health|.
 
 :[range]Slop {module} [subcommand] [args]
         Run a module subcommand (the module loads on first use).
+:SlopAsk [question]                       Ask about the project (|slop-ask|).
 :Slop health                                         Run `:checkhealth slop`.
 :Slop log [clear]                        Open the log (`q` closes) or clear it.
 :Slop modules [enable|disable {name}]     List modules or toggle one.
@@ -310,6 +318,11 @@ CLOAK                                                             *slop-cloak*
 Mask secrets on screen; feeds |slop-secrets|. See |slop-cloak.txt|.
 
 ------------------------------------------------------------------------------
+ASK                                                                 *slop-ask*
+
+Ask a project question and jump to code with <CR>. See |slop-ask.txt|.
+
+------------------------------------------------------------------------------
 COMPLETE                                                       *slop-complete*
 
 AI fill-in-the-middle completion as ghost text. See |slop-complete.txt|.
@@ -327,7 +340,7 @@ HTTP client for `.http` files. See |slop-rest.txt|.
 ------------------------------------------------------------------------------
 EDIT                                                               *slop-edit*
 
-AI edits of a selection through an ACP agent. See |slop-edit.txt|.
+AI edits of a selection through an API or an ACP agent. See |slop-edit.txt|.
 
 ------------------------------------------------------------------------------
 MARKS                                                             *slop-marks*

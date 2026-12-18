@@ -1005,6 +1005,9 @@ function M.file(path, opts)
     end
   end
   if b > 0 then
+    if secrets.is_blocked(b) then
+      return nil, "blocked by secrets rules: " .. path
+    end
     text = table.concat(api.nvim_buf_get_lines(b, 0, -1, false), "\n")
   else
     local st = vim.uv.fs_stat(abs)
@@ -1039,6 +1042,13 @@ function M.file(path, opts)
   text = secrets.redact_text(text, abs)
   if real and real ~= abs then
     text = secrets.redact_text(text, real)
+  end
+  if b > 0 then
+    -- A preview buffer can have a separate path for cloak and the secrets policy.
+    local effective = secrets.effective_path(b)
+    if effective ~= abs and effective ~= real then
+      text = secrets.redact_text(text, effective)
+    end
   end
   return {
     path = abs,

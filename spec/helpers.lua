@@ -26,7 +26,9 @@ function M.reset()
       end
     end
   end
-  pcall(vim.api.nvim_del_user_command, "Slop")
+  for _, name in ipairs({ "Slop", "SlopAsk", "Sl", "Slo" }) do
+    pcall(vim.api.nvim_del_user_command, name)
+  end
   vim.g.loaded_slop = nil
   vim.g.slop = nil
 end

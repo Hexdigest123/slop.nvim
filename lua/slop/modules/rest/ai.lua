@@ -1,6 +1,5 @@
 --- AI for rest: `gen` (requests from a description, the route handler under the cursor or an OpenAPI file) and
---- `fix` (repair a failed request from its block, status, headers and body). Backend: services.ai.chat
---- (cfg.ai.provider, default chat) or an ACP agent (cfg.ai.backend = "acp"). Every text passes
+--- `fix` (repair a failed request from its block, status, headers and body). Every text passes
 --- core.secrets plus header/JSON masking; env and .env VALUES are never sent (names only).
 --- Output is previewed with core.ui.diff in the target .http buffer; `fix` first puts the values back that were
 --- masked in the block it sent (M.restore()).
@@ -14,6 +13,14 @@ local function log()
 end
 local function cfg()
   return require("slop.config").get("rest")
+end
+
+local function enabled()
+  if require("slop.config").ai_enabled() then
+    return true
+  end
+  log().notify("AI is disabled in your slop configuration", vim.log.levels.WARN)
+  return false
 end
 
 M.MAX_CONTEXT = 60000
@@ -708,7 +715,10 @@ end
 ---@param root string
 ---@param cb fun(text: string?, err: string?)
 function M.ask(system, user, root, cb)
-  local c = cfg().ai
+  if not enabled() then
+    return cb(nil, "AI is disabled")
+  end
+  local c = cfg()
   local progress
   pcall(function()
     progress = require("slop.core.ui.spinner").progress({ title = "slop rest", message = "asking AI…" })
@@ -719,17 +729,9 @@ function M.ask(system, user, root, cb)
     end
     cb(text, err)
   end
-  if c.backend == "acp" then
-    local ok, err = pcall(M.ask_acp, system .. "\n\n" .. user, root, c.agent, done)
-    if not ok then
-      done(nil, tostring(err))
-    end
-    return
-  end
   local ok, err = pcall(function()
-    local ai = require("slop.core.registry").service("ai")
-    ai.chat({
-      provider = c.provider,
+    require("slop.services.ai.backend").request("rest", c, {
+      cwd = root,
       system = system,
       messages = { { role = "user", content = user } },
       temperature = 0.2,
@@ -745,42 +747,6 @@ function M.ask(system, user, root, cb)
   if not ok then
     done(nil, tostring(err))
   end
-end
-
----@param prompt string
----@param root string
----@param agent string
----@param cb fun(text: string?, err: string?)
-function M.ask_acp(prompt, root, agent, cb)
-  local acp = require("slop.services.ai.acp")
-  local client = acp.client({ agent = agent, cwd = root })
-  local chunks = {}
-  local function fail(e)
-    cb(nil, type(e) == "table" and (e.message or vim.inspect(e)) or tostring(e))
-  end
-  -- new_session() starts the agent when needed; the default permission policy is read-only
-  client:new_session({ cwd = root }, function(session, nerr)
-    if not session then
-      return fail(nerr or "no session")
-    end
-    session:prompt({ acp.text(prompt) }, {
-      on_update = function(u)
-        local up = type(u) == "table" and (u.update or u) or {}
-        if up.sessionUpdate == "agent_message_chunk" then
-          local text = acp.block_text and acp.block_text(up.content)
-            or (type(up.content) == "table" and up.content.text)
-          chunks[#chunks + 1] = text or ""
-        end
-      end,
-      on_done = function(_, perr)
-        pcall(session.close, session)
-        if perr then
-          return fail(perr)
-        end
-        cb(table.concat(chunks))
-      end,
-    })
-  end)
 end
 
 -- Preview -------------------------------------------------------------------------------------------
@@ -989,6 +955,9 @@ end
 --- other code -> the route handler under the cursor.
 ---@param opts? slop.rest.GenOpts
 function M.gen(opts)
+  if not enabled() then
+    return
+  end
   opts = vim.deepcopy(opts or {})
   local src = api.nvim_get_current_buf()
   local root = require("slop.core.project").root(src)
@@ -1039,6 +1008,9 @@ function M.gen(opts)
     local parsed = require("slop.modules.rest.parser").parse(lines)
     -- (the windows and the target's text are looked at when the preview is made, not when the answer arrived)
     when_calm(function()
+      if not require("slop.config").ai_enabled() then
+        return discard()
+      end
       if #parsed.requests == 0 then
         discard()
         return raw_output(vim.split(text or "", "\n", { plain = true }), "gen")
@@ -1136,6 +1108,9 @@ end
 
 --- Fix the last failed request (or the request under the cursor using its last result).
 function M.fix()
+  if not enabled() then
+    return
+  end
   local rest = require("slop.modules.rest.api")
   local from = origin()
   local last, failed = rest.results()
@@ -1209,6 +1184,9 @@ function M.fix()
         if not gone then
           range = { pos[1], pos[3].end_row + 1 }
         end
+      end
+      if not require("slop.config").ai_enabled() then
+        return
       end
       if aerr then
         log().notify("AI request failed: " .. aerr, vim.log.levels.ERROR)

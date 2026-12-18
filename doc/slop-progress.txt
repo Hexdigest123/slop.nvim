@@ -68,8 +68,9 @@ Native progress messages ~
 
 AI requests ~
         `User SlopAiRequestStarted` / `SlopAiRequestFinished`, emitted by the
-        slop AI service around every HTTP request (group "slop", title = the
-        module that asked: `commit`, `rest`, ..., message = provider · model).
+        slop AI service for API and ACP chat/completion requests. Group:
+        "slop", title: the module that asked (`commit`, `rest`, ...),
+        message: provider and model when available.
         `chat` requests are shown, `fim` requests are not (they fire on almost
         every keystroke while |slop-complete| is on); see `sources.ai`.
 

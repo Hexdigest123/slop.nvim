@@ -49,10 +49,11 @@ end
 set_hl()
 api.nvim_create_autocmd("ColorScheme", { group = group, callback = set_hl, desc = "slop: re-apply highlight links" })
 
--- 2. The single :Slop command.
-api.nvim_create_user_command("Slop", function(cmd)
+-- 2. The :Slop command.
+local function slop(cmd)
   require("slop.core.commands").run(cmd)
-end, {
+end
+local slop_opts = {
   nargs = "*",
   range = true,
   bang = true,
@@ -60,7 +61,8 @@ end, {
   complete = function(arg_lead, cmdline, cursor_pos)
     return require("slop.core.commands").complete(arg_lead, cmdline, cursor_pos)
   end,
-})
+}
+api.nvim_create_user_command("Slop", slop, slop_opts)
 
 -- vim.g.slop: a table or a function returning one.
 local function vim_g()
@@ -111,7 +113,15 @@ local function entries()
   return all
 end
 
+local function ai_enabled(opts)
+  local ai = opts.ai
+  return ai == nil or (type(ai) == "table" and (ai.enabled == nil or ai.enabled == true))
+end
+
 local function is_enabled(name, entry, opts)
+  if entry.ai and not ai_enabled(opts) then
+    return false
+  end
   local o = opts[name]
   if o == false then
     return false
@@ -284,7 +294,37 @@ local function install_triggers(name, entry)
   open_checks[name]()
 end
 
+local function ask(cmd)
+  local mod = require("slop.core.registry").load("ask", { report = true })
+  if mod then
+    mod.ask(cmd.args)
+  end
+end
+
+local ask_commands = {}
 local function install()
+  local opts = user_opts()
+  if is_enabled("ask", manifest.ask, opts) then
+    if not ask_commands.SlopAsk and vim.fn.exists(":SlopAsk") ~= 2 then
+      -- SlopAsk makes the existing :Sl and :Slo abbreviations ambiguous. Preserve only ones we owned.
+      for _, alias in ipairs({ "Sl", "Slo" }) do
+        if vim.fn.exists(":" .. alias) == 1 then
+          api.nvim_create_user_command(alias, slop, slop_opts)
+          ask_commands[alias] = slop
+        end
+      end
+      api.nvim_create_user_command("SlopAsk", ask, { nargs = "*", desc = "slop: ask about the project" })
+      ask_commands.SlopAsk = ask
+    end
+  elseif ask_commands.SlopAsk then
+    local commands = api.nvim_get_commands({})
+    for name, callback in pairs(ask_commands) do
+      if commands[name] and commands[name].callback == callback then
+        api.nvim_del_user_command(name)
+      end
+    end
+    ask_commands = {}
+  end
   for name, entry in pairs(entries()) do
     local ok, err = pcall(function()
       if not installed[name] then
@@ -310,13 +350,13 @@ local applied = {} ---@type {mode: string, lhs: string, rhs: string}[]  lhs as m
 ---@param name string
 ---@param entry slop.ManifestEntry
 ---@param km table  the user's `keymaps` of the module
-local function apply_keys(name, entry, km)
+local function apply_keys(name, entry, km, ai)
   for action, key in pairs(entry.keys) do
     local lhs = km[action]
     if lhs == nil then
       lhs = key.lhs
     end
-    if type(lhs) == "string" and lhs ~= "" then
+    if (ai or not key.ai) and type(lhs) == "string" and lhs ~= "" then
       local rhs = plug(name, action)
       for _, mode in ipairs(modes(key.mode)) do
         if vim.fn.maparg(lhs, mode) == "" and vim.fn.hasmapto(rhs, mode) == 0 then
@@ -343,7 +383,7 @@ local function sync_keys()
   for name, entry in pairs(entries()) do
     if entry.keys and is_enabled(name, entry, opts) then
       local km = type(opts[name]) == "table" and type(opts[name].keymaps) == "table" and opts[name].keymaps or {}
-      local ok, err = pcall(apply_keys, name, entry, km)
+      local ok, err = pcall(apply_keys, name, entry, km, ai_enabled(opts))
       if not ok then
         report(name, err)
       end

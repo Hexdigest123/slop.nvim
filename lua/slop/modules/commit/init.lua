@@ -94,7 +94,9 @@ return {
   services = { "ai" },
   defaults = {
     enabled = true,
-    provider = "chat",
+    provider = "api",
+    api = {},
+    acp = {},
     style = "auto", -- "auto" (follow recent commits) | "conventional" | "plain"
     auto = true, -- generate when COMMIT_EDITMSG opens with an empty message
     stream = true,
@@ -129,7 +131,7 @@ return {
     },
   },
   schema = function(cfg, check)
-    check("provider", cfg.provider, "string")
+    require("slop.services.ai.backend").schema("commit", cfg, check)
     check("style", cfg.style, function(v)
       return STYLES[v] == true
     end, false, "'auto'|'conventional'|'plain'")
@@ -263,7 +265,7 @@ return {
       h.error("`git` not found in $PATH")
     end
     local c = require("slop.config").get("commit")
-    require("slop.services.ai").health_provider(c.provider, { module = "commit", kind = "chat" })
+    require("slop.services.ai.backend").health("commit", c)
     h.info(
       ("auto = %s, style = %s, keys: accept %s, regenerate %s"):format(
         tostring(c.auto),

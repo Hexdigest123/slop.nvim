@@ -72,6 +72,10 @@ local function cfg()
   return M.cfg
 end
 
+local function backend()
+  return require("slop.services.ai.backend").resolve("complete", cfg())
+end
+
 local function get_cache()
   if not cache then
     cache = require("slop.modules.complete.cache").new(64)
@@ -255,7 +259,7 @@ local function cancel_req(req)
     -- every RequestStarted gets its RequestFinished (statusline / progress counters), also when typing made it stale
     events().emit("complete", "RequestFinished", {
       buf = req.buf,
-      provider = cfg().provider,
+      provider = backend().label,
       id = req.id,
       items = #req.items,
       ok = false,
@@ -369,9 +373,8 @@ local function throttled_notify(key, msg, level)
 end
 
 local function report_error(err)
-  local c = cfg()
-  local msg = ("%s: %s"):format(c.provider, err.message or tostring(err))
-  if err.kind == "config" then
+  local msg = ("%s: %s"):format(backend().label, err.message or tostring(err))
+  if err.kind == "config" or err.kind == "acp" then
     throttled_notify("config:" .. msg, msg, vim.log.levels.WARN)
   elseif err.kind == "http" or err.kind == "curl" or err.kind == "spawn" or err.kind == "decode" then
     -- (decode: the answer is no completion at all, e.g. a login page with HTTP 200: a wrong url, said once)
@@ -388,7 +391,6 @@ end
 ---@param on_more? fun(added: integer)
 function M.request(buf, req, first, on_more)
   local c = cfg()
-  local ai = require("slop.core.registry").service("ai")
   local stop = vim.deepcopy(c.stop)
   if not req.multiline then
     stop[#stop + 1] = "\n"
@@ -400,13 +402,14 @@ function M.request(buf, req, first, on_more)
     temperature = math.min(1, 0.4 + 0.2 * math.max(0, #req.items - 1))
   end
   local stream = first and c.stream and not req.no_render
-  events().emit("complete", "RequestStarted", { buf = buf, provider = c.provider, id = req.id, n = #req.items + 1 })
+  local label = backend().label
+  events().emit("complete", "RequestStarted", { buf = buf, provider = label, id = req.id, n = #req.items + 1 })
   local t0 = vim.uv.hrtime()
   req.t0 = t0
   local handle
   local stopped = false -- belongs to this stream, not the alternatives fetched for the same anchor
-  handle = ai.complete_fim({
-    provider = c.provider,
+  handle = require("slop.services.ai.backend").request("complete", c, {
+    buf = buf,
     prompt = req.ctx.prompt,
     suffix = req.ctx.suffix,
     max_tokens = c.max_tokens,
@@ -463,7 +466,7 @@ function M.request(buf, req, first, on_more)
       end
       events().emit("complete", "RequestFinished", {
         buf = buf,
-        provider = c.provider,
+        provider = label,
         id = req.id,
         items = #req.items,
         ok = err == nil,
@@ -577,7 +580,8 @@ function M.trigger(buf, opts)
   if multiline == "auto" then
     multiline = not after:match("%S")
   end
-  local p = require("slop.core.registry").service("ai").provider(c.provider)
+  local route = backend()
+  local p = type(route.api) == "string" and require("slop.services.ai").provider(route.api) or route.api
   seq = seq + 1
   ---@type slop.complete.Request
   local req = {
@@ -609,7 +613,7 @@ function M.trigger(buf, opts)
       max_lines = c.max_lines,
       expandtab = vim.bo[buf].expandtab,
       tabstop = vim.bo[buf].tabstop,
-      chat = p ~= nil and p.kind == "chat",
+      chat = route.provider == "acp" or (p ~= nil and p.kind == "chat"),
     },
   }
   st.req = req
@@ -936,7 +940,7 @@ function M.status(buf)
   buf = (buf == nil or buf == 0) and api.nvim_get_current_buf() or buf
   local st = states[buf]
   local req = st and st.req
-  local provider = cfg().provider
+  local provider = backend().label
   if not req then
     return { state = "idle", provider = provider }
   end

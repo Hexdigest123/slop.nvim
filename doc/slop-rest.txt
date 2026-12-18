@@ -335,9 +335,10 @@ Otherwise it is previewed with the inline diff (|slop-edit| keys: `ga`/`gr`
 hunk, `gA`/`gR` all) in the current `.http` buffer, else in
 `<root>/requests.http` (option `ai.target`).
 
-Backend: `ai.backend = "chat"` (default) uses the chat provider
-`ai.provider` (default `chat`); `"acp"` uses the ACP agent `ai.agent`
-(read-only permissions).
+Both actions inherit |slop-ai|. To override them together, set
+`rest = { provider = "acp", acp = { "vibe-acp" } }` or use an `api` block
+(|slop-ai-overrides|). `ai = false` at the top level disables both actions
+and keeps the rest of the HTTP client available.
 
 Privacy: every text goes through |slop-secrets| (blocked files such as `.env*`
 are refused), and the values of sensitive names are replaced by `<redacted>`
@@ -379,8 +380,8 @@ Defaults: >lua
 
   rest = {
     enabled = true,
-    ai = { backend = "chat", provider = "chat", agent = "vibe",
-           target = "requests.http" },
+    -- provider, api and acp inherit the shared AI settings
+    ai = { target = "requests.http" },
     env_file = ".env",          -- nearest file feeds {{VAR}}; false disables
     process_env = true,         -- plain {{VAR}} falls back to the environment
     cookies = true,             -- per-project curl cookie jar

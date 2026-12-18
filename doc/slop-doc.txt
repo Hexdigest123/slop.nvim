@@ -16,8 +16,8 @@ CONTENTS                                                   *slop-doc-contents*
 ==============================================================================
 1. INTRODUCTION                                               *slop-doc-intro*
 
-The `doc` module writes doc comments with an AI chat provider (default
-`chat`). It replaces neogen: neogen fills in a template, while `doc`
+The `doc` module writes doc comments using the configured API or ACP agent
+(|slop-ai|). It replaces neogen: neogen fills in a template, while `doc`
 writes the text as well. Put the cursor anywhere in a function, class or
 type and press `<leader>nd`. The comment is shown as an inline diff with the
 cursor on it, and you keep it with `ga`/`gA` or drop it with `gr`/`gR`.
@@ -148,7 +148,7 @@ Defaults: >lua
     require("slop").setup({
       doc = {
         enabled = true,
-        provider = "chat",          -- a `chat` provider from ai.providers
+        -- provider, api and acp inherit the shared AI settings
         max_tokens = 1024,
         timeout = 30000,            -- ms
         temperature = 0.2,
@@ -165,16 +165,16 @@ Defaults: >lua
       },
     })
 <
-The API key comes from the provider (see |slop-config|), by default
-`$MISTRAL_API_KEY`. |:checkhealth| `slop` shows the provider and whether the
-key variable is set. It never shows the value.
+See |slop-ai-overrides| to set a provider for Doc. `:checkhealth slop`
+checks its API key variable or agent executable.
 
 With a reasoning model, raise `max_tokens` (and `timeout`): the reasoning
 counts against the limit.
 
 Example: >lua
     doc = {
-      provider = "openai_chat",     -- defined under ai.providers
+      provider = "api",
+      api = { service = "anthropic", model = "claude-sonnet-4-6" },
       styles = { lua = "Plain `--` prose, no annotations." },
       instructions = "Write in British English. Keep it under 6 lines.",
     }

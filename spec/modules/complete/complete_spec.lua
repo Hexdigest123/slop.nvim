@@ -448,7 +448,7 @@ describe("complete module", function()
     vim.cmd("Slop complete provider fim")
     assert.equal("fim", c.complete.status().provider)
     assert.are.same(
-      { "chat", "fim", "mock" },
+      { "acp", "api", "chat", "fim", "mock" },
       require("slop.core.commands").complete("", "Slop complete provider ", 23)
     )
     local spec = require("slop.modules.complete")

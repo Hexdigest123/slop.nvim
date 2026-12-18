@@ -137,12 +137,8 @@ local function health()
   if pcall(require, "kulala") then
     h.warn("kulala.nvim is also installed: its http keymaps may conflict")
   end
-  local cfg = require("slop.config").get("rest")
-  if cfg.ai.backend == "acp" then
-    h.info("AI backend: ACP agent " .. tostring(cfg.ai.agent))
-  else
-    h.info("AI backend: chat provider " .. tostring(cfg.ai.provider))
-    require("slop.services.ai").health_provider(cfg.ai.provider, { module = "rest", kind = "chat" })
+  if require("slop.config").ai_enabled() then
+    require("slop.services.ai.backend").health("rest", require("slop.config").get("rest"))
   end
 end
 
@@ -152,7 +148,10 @@ return {
   description = "HTTP client for .http files across the project",
   defaults = {
     enabled = true,
-    ai = { backend = "chat", provider = "chat", agent = "vibe", target = "requests.http" }, -- backend "chat" | "acp"
+    provider = "api",
+    api = {},
+    acp = {},
+    ai = { provider = "api", api = {}, acp = {}, target = "requests.http", backend = "chat", agent = "vibe" },
     env_file = ".env", -- nearest file of this name feeds {{VAR}} (false disables)
     process_env = true, -- plain {{VAR}} falls back to the process environment
     cookies = true,
@@ -179,13 +178,19 @@ return {
   },
   open_keys = { "headers", "dynamic" },
   schema = function(cfg, check)
-    check("ai", cfg.ai, "table")
-    check("ai.backend", cfg.ai.backend, function(v)
-      return v == "chat" or v == "acp"
-    end, false, "'chat'|'acp'")
-    check("ai.provider", cfg.ai.provider, "string")
-    check("ai.agent", cfg.ai.agent, "string")
-    check("ai.target", cfg.ai.target, "string")
+    if require("slop.config").ai_enabled() then
+      local backend = require("slop.services.ai.backend")
+      backend.schema("rest", cfg, check)
+      check("ai", cfg.ai, "table")
+      if type(cfg.ai) == "table" then
+        backend.schema("rest", cfg.ai, check, "ai.")
+        check("ai.backend", cfg.ai.backend, function(v)
+          return v == "chat" or v == "acp"
+        end, false, "'chat'|'acp'")
+        check("ai.agent", cfg.ai.agent, "string")
+        check("ai.target", cfg.ai.target, "string")
+      end
+    end
     check("env_file", cfg.env_file, function(v)
       return v == false or type(v) == "string"
     end, false, "string|false")

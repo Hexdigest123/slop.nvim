@@ -749,6 +749,10 @@ end
 ---@param name string
 ---@return table? api, string? err
 function M.enable(name)
+  if M.entry(name).ai and not config().ai_enabled() then
+    log().notify("slop: AI is disabled in your slop configuration", vim.log.levels.WARN)
+    return nil, "disabled"
+  end
   config().set_enabled(name, true)
   if state[name] and state[name].status == "failed" then
     state[name] = nil

@@ -3,30 +3,16 @@
 My fun plugin where I just add slop features instead of relying on unmaintained third-party plugins.
 
 > [!WARNING]
-> **The default FIM settings stop working after December 31, 2026.** Mistral deprecated `codestral-latest`, the model behind the shipped `fim` provider that `complete` uses. Before then, either self-host a Qwen model or choose another FIM provider (DeepSeek, a llama.cpp server, ...; recipes in `:h slop-complete-providers`). Example with Qwen2.5-Coder on a local Ollama (`ollama pull qwen2.5-coder:7b`):
->
-> ```lua
-> opts = {
->   ai = {
->     providers = {
->       fim = {
->         service = "ollama",
->         url = "http://localhost:11434/v1/completions",
->         model = "qwen2.5-coder:7b",
->         api_key = false,
->       },
->     },
->   },
-> }
-> ```
+> **The shipped Mistral `codestral-latest` defaults stop working after December 31, 2026.** Choose a [shared provider](#choose-an-ai-provider) or use [local completion](#mix-providers-by-module).
 
 ## Modules
 
 | Module     | What it does                                                     | Help                 |
 | ---------- | ---------------------------------------------------------------- | -------------------- |
+| `ask`      | Ask about the project and jump to code cited in the answer       | `:h slop-ask`        |
 | `complete` | AI ghost-text completion (or nvim-cmp source)                    | `:h slop-complete`   |
 | `commit`   | AI commit message as ghost text in `git commit` / `:Git commit`  | `:h slop-commit`     |
-| `edit`     | Select code, ask an ACP agent, review the inline diff            | `:h slop-edit`       |
+| `edit`     | Select code, describe a change, review the inline diff           | `:h slop-edit`       |
 | `rest`     | Run requests from any `.http` file in the project                | `:h slop-rest`       |
 | `cloak`    | Mask secrets on screen and keep them away from the AI            | `:h slop-cloak`      |
 | `term`     | Floating terminal                                                | `:h slop-term`       |
@@ -40,8 +26,8 @@ My fun plugin where I just add slop features instead of relying on unmaintained 
 
 - Neovim 0.12+
 - `curl` and `git`
-- For AI features: an API key (the default `fim` and `chat` providers use Mistral and read `MISTRAL_API_KEY`)
-- For `edit`: an ACP agent on `$PATH` (`vibe-acp`, `opencode`, or `claude-agent-acp`)
+- Optional: `rg` (ripgrep) for faster project searches in Ask
+- For AI features: an API endpoint or an ACP agent on `$PATH`. You can also [turn AI off](#use-slop-without-ai).
 
 ## Install (lazy.nvim / LazyVim)
 
@@ -49,29 +35,88 @@ My fun plugin where I just add slop features instead of relying on unmaintained 
 return { "hexdigest123/slop.nvim" }
 ```
 
-That's it — every module is on with default settings, and nothing loads until you use it.
+Modules load on demand. With no AI settings, Edit uses `vibe-acp` and the other AI features use Mistral (`MISTRAL_API_KEY`). To choose one provider for everything, put one of the `ai` blocks below in `opts`. With `vim.pack`, pass the same options to `require("slop").setup({...})`.
 
-With options:
+### Use slop without AI
+
+Save this in your plugin configuration:
+
+```lua
+return { "hexdigest123/slop.nvim", opts = { ai = false } }
+```
+
+`ai = { enabled = false }` does the same and lets you keep provider settings. Both disable Ask, Complete, Commit, Edit, Doc and REST's AI actions. The HTTP client, terminal, marks, TODOs, cloak, context and LSP progress still work. `:Slop modules enable` cannot override the switch.
+
+### Choose an AI provider
+
+**Anthropic API** — set `ANTHROPIC_API_KEY` in Neovim's environment.
 
 ```lua
 return {
   "hexdigest123/slop.nvim",
   opts = {
-    -- API keys default to <SERVICE>_API_KEY; point a provider at another variable:
     ai = {
-      providers = {
-        fim = { api_key = "SLOP_API_KEY" },
-        chat = { api_key = "SLOP_API_KEY" },
-      },
+      provider = "api",
+      api = { service = "anthropic", model = "claude-sonnet-4-6" },
     },
-    edit = { agent = "vibe" }, -- or "opencode" / "claude"
-    complete = { frontend = "virtualtext" }, -- or "cmp" / "both"
-    term = false, -- disable any module with `false`
   },
 }
 ```
 
-`api_key` can also be a function returning the key.
+**OpenRouter API** — replace the `ai` block above. Set `OPENROUTER_API_KEY` and use a model ID available to your account.
+
+```lua
+ai = {
+  provider = "api",
+  api = { service = "openrouter", model = "anthropic/claude-sonnet-4.6" },
+}
+```
+
+Slop fills in the endpoint and authentication headers for these services. `api_key = "WORK_API_KEY"` reads a different environment variable. You can also use a function that returns a key. Never paste the key itself into the config.
+
+**ACP (Agent Client Protocol)** — install and sign in to the agent first. Pick one command. Each argument is a separate string.
+
+```lua
+-- OpenCode 2 (use "opencode" if that's your executable)
+ai = { provider = "acp", acp = { "opencode2", "acp" } }
+
+-- Mistral Vibe
+ai = { provider = "acp", acp = { "vibe-acp" } }
+```
+
+The agent handles model selection and authentication. Use `acp = { cmd = { "vibe-acp" }, init_timeout = 90000 }` for additional options. Configure the agent's own file and command permissions too: slop can only reject actions the agent asks about.
+
+### Mix providers by module
+
+`ask`, `edit`, `complete`, `commit`, `doc` and `rest` all accept the same `provider`, `api` and `acp` options. A module can select the other shared block or supply its own. For example, use OpenCode for most tasks, Anthropic for Doc, and a local Ollama model for completion (`ollama pull qwen2.5-coder:7b`):
+
+```lua
+opts = {
+  ai = {
+    provider = "acp",
+    acp = { "opencode2", "acp" },
+    api = { service = "anthropic", model = "claude-sonnet-4-6" },
+  },
+  doc = { provider = "api" },
+  complete = {
+    provider = "api",
+    api = {
+      kind = "fim", service = "ollama", model = "qwen2.5-coder:7b",
+      url = "http://localhost:11434/v1/completions", api_key = false,
+    },
+  },
+}
+```
+
+Completion runs as you type. A chat API or ACP agent can fill in the middle, but may be slow or expensive. `complete = false` disables it. Commit normally runs on opening an empty commit message; use `commit = { auto = false }` for manual generation.
+
+Run `:checkhealth slop` to check the selected providers. See `:h slop-ai` for advanced options and existing named configurations.
+
+### Ask about code
+
+Press **`<leader>aq`**, type **Where is the implementation of the clock?** and press **Enter**. Or run `:SlopAsk Where is the implementation of the clock?`.
+
+Ask searches the project and includes nearby code, Tree-sitter scope, diagnostics and LSP symbols when available. It can request additional read-only lookups. A response might say “The clock starts in `src/clock.lua:42:5`.” Press **Enter** on that line to jump to line 42, column 5. Use `]r` / `[r` to move between references, `gq` to open them in quickfix, and `q` to close. `:Slop ask open` brings the answer back.
 
 ### nvim-cmp users
 
@@ -100,6 +145,7 @@ Everything is documented in Neovim's help:
 | Command              | Shows                                                                 |
 | -------------------- | --------------------------------------------------------------------- |
 | `:h slop`            | Setup, every config option, commands, keymaps, events, project folder |
+| `:h slop-ai`         | Global off switch, API and ACP examples, per-module overrides          |
 | `:h slop-<module>`   | One module: its keymaps, commands, options and examples               |
 | `:checkhealth slop`  | Per module: config errors, API keys (set or not), agents on `$PATH`   |
 | `:Slop modules`      | Which modules are enabled and loaded                                  |

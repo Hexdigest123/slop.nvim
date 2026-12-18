@@ -18,6 +18,7 @@ local api = vim.api
 
 ---@class slop.acp.ClientOpts
 ---@field agent string                    name in config ai.agents
+---@field config? slop.ai.AgentConfig     inline ai.acp or module override
 ---@field cwd? string                     default core.project.root()
 ---@field read_text_file? fun(params: {path: string, line?: integer, limit?: integer}): string?, (table|string)?
 ---@field read_outside_root? boolean      lift the project-root limit of reads (also ai.agents.<name>.read_outside_root)
@@ -60,7 +61,7 @@ function M.client(opts)
   end
   assert(type(opts.agent) == "string", "slop: acp.client needs opts.agent")
   local mod = require("slop.services.ai.acp.client")
-  local cfg = agent_config(opts.agent)
+  local cfg = opts.config or agent_config(opts.agent)
   local fresh = mod.new(opts.agent, cfg, opts)
   local cur = clients[opts.agent]
   if cur and cur.signature == fresh.signature and cur.state ~= "stopped" then
@@ -267,7 +268,7 @@ local function redact_values(lines, ph)
       if exp then
         lead, rest = lead .. exp, rest:sub(#exp + 1)
       end
-      local key, sep, value = rest:match("^(\"[^\"]*\")(%s*[:=]%s*)(.*)$")
+      local key, sep, value = rest:match('^("[^"]*")(%s*[:=]%s*)(.*)$')
       if not key then
         key, sep, value = rest:match("^('[^']*')(%s*[:=]%s*)(.*)$")
       end
@@ -469,7 +470,7 @@ end
 --- its own tools (opencode asks before reading *.env, then reads the file itself), which slop cannot redact.
 --- `agent_reads = "allow"` only lets slop's own fs/read_text_file serve blocked files, redacted.
 ---@param req {toolCall?: table, options?: table[]}
----@param policy? {allow?: string[]}
+---@param policy? {allow?: string[], root?: string}
 ---@return string? option_id, "allow"|"reject" verdict, string reason
 function M.decide(req, policy)
   policy = policy or M.default_policy
@@ -484,6 +485,16 @@ function M.decide(req, policy)
     verdict, reason = "allow", ("tool kind '%s' is allowed"):format(kind)
     local secrets = require("slop.core.secrets")
     for _, p in ipairs(M.tool_paths(tc)) do
+      if policy.root then
+        if not p:match("^[/\\]") and not p:match("^%a:") then
+          p = vim.fs.joinpath(policy.root, p)
+        end
+        p = normalize(p)
+        if not inside(p, policy.root) then
+          verdict, reason = "reject", "outside the project root"
+          break
+        end
+      end
       if is_blocked(secrets, p) then
         verdict, reason = "reject", "blocked file: " .. p
         break

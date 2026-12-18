@@ -250,8 +250,8 @@ function M.generate(kind, opts)
   })
 
   local ok, err = pcall(function()
-    job.handle = require("slop.core.registry").service("ai").chat({
-      provider = c.provider,
+    job.handle = require("slop.services.ai.backend").request("doc", c, {
+      buf = buf,
       system = system,
       messages = { { role = "user", content = user } },
       max_tokens = c.max_tokens,

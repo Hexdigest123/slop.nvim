@@ -43,6 +43,10 @@ local M = {
 ---@field env? table<string, string>
 
 M.defaults = {
+  enabled = true,
+  provider = "api",
+  api = {},
+  acp = {},
   providers = {
     fim = {
       kind = "fim",
@@ -64,75 +68,89 @@ M.defaults = {
   },
 }
 
-function M.schema(cfg, check)
-  check("providers", cfg.providers, "table")
-  check("agents", cfg.agents, "table")
-  for name, p in pairs(cfg.providers or {}) do
-    local pre = "providers." .. name
-    check(pre, p, "table")
-    if type(p) == "table" then
-      check(pre .. ".kind", p.kind, function(v)
-        return v == "fim" or v == "chat"
-      end, false, "'fim'|'chat'")
-      check(pre .. ".url", p.url, "string")
-      check(pre .. ".model", p.model, "string")
-      check(pre .. ".service", p.service, "string", true)
-      check(pre .. ".api_key", p.api_key, function(v)
-        return v == nil or v == false or type(v) == "function" or (type(v) == "string" and v:match("^[%a_][%w_]*$"))
-      end, false, "env var name|function|false")
-      check(pre .. ".format", p.format, "string", true)
-      check(pre .. ".params", p.params, "table", true)
-      check(pre .. ".headers", p.headers, "table", true)
-      check(pre .. ".transform", p.transform, "function", true)
-      check(pre .. ".chat_fim", p.chat_fim, "table", true)
-      check(pre .. ".stream", p.stream, "boolean", true)
-      check(pre .. ".timeout", p.timeout, "number", true)
-      check(pre .. ".max_tokens", p.max_tokens, "number", true)
-      check(pre .. ".name", p.name, "string", true)
-      check(pre .. ".fim_template", p.fim_template, function(v)
-        return v == nil
-          or v == false
-          or type(v) == "function"
-          or (type(v) == "string" and require("slop.services.ai.providers").fim_templates[v] ~= nil)
-      end, false, "false|'qwen'|'deepseek'|'codellama'|'starcoder'|'codestral'|function")
+function M.check_api(pre, p, check, chat_only)
+  check(pre, p, "table")
+  if type(p) == "table" then
+    check(pre .. ".kind", p.kind, function(v)
+      return (not chat_only and v == "fim") or v == "chat"
+    end, false, chat_only and "'chat' (use complete.api for a FIM endpoint)" or "'fim'|'chat'")
+    for _, field in ipairs({ "url", "model" }) do
+      check(pre .. "." .. field, p[field], function(v)
+        return type(v) == "string" and v:find("%S") ~= nil
+      end, false, "non-empty string")
     end
+    check(pre .. ".service", p.service, "string", true)
+    check(pre .. ".api_key", p.api_key, function(v)
+      return v == nil or v == false or type(v) == "function" or (type(v) == "string" and v:match("^[%a_][%w_]*$"))
+    end, false, "env var name|function|false")
+    check(pre .. ".format", p.format, "string", true)
+    check(pre .. ".params", p.params, "table", true)
+    check(pre .. ".headers", p.headers, "table", true)
+    check(pre .. ".transform", p.transform, "function", true)
+    check(pre .. ".chat_fim", p.chat_fim, "table", true)
+    check(pre .. ".stream", p.stream, "boolean", true)
+    check(pre .. ".timeout", p.timeout, "number", true)
+    check(pre .. ".max_tokens", p.max_tokens, "number", true)
+    check(pre .. ".name", p.name, "string", true)
+    check(pre .. ".fim_template", p.fim_template, function(v)
+      return v == nil
+        or v == false
+        or type(v) == "function"
+        or (type(v) == "string" and require("slop.services.ai.providers").fim_templates[v] ~= nil)
+    end, false, "false|'qwen'|'deepseek'|'codellama'|'starcoder'|'codestral'|function")
   end
+end
+
+function M.check_acp(pre, a, check)
   local function positive(v)
     return type(v) == "number" and v > 0
   end
-  for name, a in pairs(cfg.agents or {}) do
-    local pre = "agents." .. name
-    a = type(a) == "table" and a or {}
-    check(pre .. ".cmd", a.cmd, function(v)
-      if type(v) ~= "table" or #v == 0 then
+  a = type(a) == "table" and a or {}
+  check(pre .. ".cmd", a.cmd, function(v)
+    if type(v) ~= "table" or not vim.islist(v) or #v == 0 then
+      return false
+    end
+    for _, x in ipairs(v) do
+      if type(x) ~= "string" or x:find("%z") then
         return false
       end
-      for _, x in ipairs(v) do
-        if type(x) ~= "string" then
-          return false
-        end
-      end
-      return true
-    end, false, "non-empty list of strings")
-    check(pre .. ".mode", a.mode, function(v)
-      return v == nil or v == false or type(v) == "string"
-    end, true, "false|mode id")
-    -- the options used when the agent starts or answers: a wrong type would only fail there, obscurely
-    check(pre .. ".env", a.env, function(v)
-      if type(v) ~= "table" then
+    end
+    return v[1]:find("%S") ~= nil
+  end, false, "non-empty list of strings")
+  check(pre .. ".mode", a.mode, function(v)
+    return v == nil or v == false or type(v) == "string"
+  end, true, "false|mode id")
+  -- the options used when the agent starts or answers: a wrong type would only fail there, obscurely
+  check(pre .. ".env", a.env, function(v)
+    if type(v) ~= "table" then
+      return false
+    end
+    for _, x in pairs(v) do
+      if type(x) ~= "string" and type(x) ~= "number" and type(x) ~= "boolean" then
         return false
       end
-      for _, x in pairs(v) do
-        if type(x) ~= "string" and type(x) ~= "number" and type(x) ~= "boolean" then
-          return false
-        end
-      end
-      return true
-    end, true, "table of name = value")
-    check(pre .. ".auth_method", a.auth_method, "string", true)
-    check(pre .. ".timeout", a.timeout, positive, true, "positive number (ms)")
-    check(pre .. ".init_timeout", a.init_timeout, positive, true, "positive number (ms)")
-    check(pre .. ".read_outside_root", a.read_outside_root, "boolean", true)
+    end
+    return true
+  end, true, "table of name = value")
+  check(pre .. ".auth_method", a.auth_method, "string", true)
+  check(pre .. ".timeout", a.timeout, positive, true, "positive number (ms)")
+  check(pre .. ".init_timeout", a.init_timeout, positive, true, "positive number (ms)")
+  check(pre .. ".read_outside_root", a.read_outside_root, "boolean", true)
+end
+
+function M.schema(cfg, check)
+  check("enabled", cfg.enabled, "boolean", true)
+  if cfg.enabled == false then
+    return
+  end
+  require("slop.services.ai.backend").schema("ai", cfg, check)
+  check("providers", cfg.providers, "table")
+  check("agents", cfg.agents, "table")
+  for name, p in pairs(type(cfg.providers) == "table" and cfg.providers or {}) do
+    M.check_api("providers." .. name, p, check)
+  end
+  for name, a in pairs(type(cfg.agents) == "table" and cfg.agents or {}) do
+    M.check_acp("agents." .. name, a, check)
   end
 end
 
@@ -144,7 +162,8 @@ end
 ---@param name string
 ---@return slop.ai.ProviderConfig?
 function M.provider(name)
-  return cfg().providers[name]
+  local providers = cfg().providers
+  return type(providers) == "table" and providers[name] or nil
 end
 
 --- Sorted provider names (optionally of one kind).
@@ -152,7 +171,8 @@ end
 ---@return string[]
 function M.providers(kind)
   local out = {}
-  for name, p in pairs(cfg().providers) do
+  local providers = cfg().providers
+  for name, p in pairs(type(providers) == "table" and providers or {}) do
     -- (an entry that is no table, e.g. `fim = false`, is a config error and no provider)
     if type(p) == "table" and (not kind or p.kind == kind) then
       out[#out + 1] = name
@@ -165,7 +185,8 @@ end
 ---@param name string
 ---@return slop.ai.AgentConfig?
 function M.agent(name)
-  return cfg().agents[name]
+  local agents = cfg().agents
+  return type(agents) == "table" and agents[name] or nil
 end
 
 --- Where a provider's key comes from: "env" + var name, "function", or "none".
@@ -238,6 +259,9 @@ end
 ---@param name_or_cfg string|slop.ai.ProviderConfig
 ---@return string? key, string? err
 function M.api_key(name_or_cfg)
+  if not require("slop.config").ai_enabled() then
+    return nil, "AI is disabled"
+  end
   local p = type(name_or_cfg) == "table" and name_or_cfg or M.provider(name_or_cfg --[[@as string]])
   if not p then
     return nil, "unknown provider " .. tostring(name_or_cfg)
@@ -310,7 +334,7 @@ end
 ---@field source? string                 label for User SlopAiRequest* events (default: the calling slop module)
 
 ---@class slop.ai.Error : slop.http.Error
----@field kind "timeout"|"cancelled"|"curl"|"http"|"spawn"|"decode"|"config"
+---@field kind "timeout"|"cancelled"|"curl"|"http"|"spawn"|"decode"|"config"|"acp"
 
 local function dead_handle()
   return {
@@ -328,12 +352,20 @@ local function fail(cb, kind, message)
   end)
   return dead_handle()
 end
+M.fail = fail
 
 local function slog()
   return require("slop.core.log").scope("ai")
 end
 
 local request_id = 0
+local active = {}
+
+function M.stop_all()
+  for _, handle in pairs(active) do
+    pcall(handle.cancel, handle)
+  end
+end
 
 --- The slop module that issued the request (`source` of the request events), from the call stack.
 ---@return string?
@@ -350,6 +382,53 @@ local function caller_module()
   end
 end
 
+--- Pair the progress events and keep a cancellation handle for both transports.
+function M.dispatch(kind, req, label, model, finish, start)
+  local events = require("slop.core.events")
+  request_id = request_id + 1
+  local id, t0 = request_id, vim.uv.hrtime()
+  local info = {
+    id = id,
+    kind = kind,
+    provider = label,
+    model = model,
+    source = type(req.source) == "string" and req.source or caller_module(),
+  }
+  local finished = false
+  local function done(text, items, err)
+    if finished then
+      return
+    end
+    finished = true
+    active[id] = nil
+    local data = vim.tbl_extend("force", info, { ms = math.floor((vim.uv.hrtime() - t0) / 1e6) })
+    if err then
+      data.error = err.kind == "cancelled" and "cancelled" or tostring(err.message or err.kind)
+    end
+    events.emit("ai", "RequestFinished", data)
+    return finish(text, items, err)
+  end
+  events.emit("ai", "RequestStarted", info)
+  -- A user handler (or a provider transform) may have turned AI off.
+  if not require("slop.config").ai_enabled() then
+    return fail(function(_, err)
+      done(nil, nil, err)
+    end, "cancelled", "AI is disabled")
+  end
+  local ok, handle = pcall(start, done)
+  if not ok then
+    local msg = ("provider %s: invalid request: %s"):format(label, (tostring(handle):gsub("^[^\n]-:%d+: ", "")))
+    vim.schedule(function()
+      done(nil, nil, { kind = "config", message = msg })
+    end)
+    return dead_handle()
+  end
+  if not finished then
+    active[id] = handle
+  end
+  return handle
+end
+
 ---@param kind "fim"|"chat"
 ---@param req table
 ---@param finish fun(text: string?, items: string[]?, err: slop.ai.Error?)
@@ -362,7 +441,10 @@ local function run(kind, req, finish, on_text)
   local cb = function(_, err)
     finish(nil, nil, err)
   end
-  if not p then
+  if not require("slop.config").ai_enabled() then
+    return fail(cb, "config", "AI is disabled")
+  end
+  if type(p) ~= "table" then
     return fail(cb, "config", ("unknown AI provider %s"):format(vim.inspect(req.provider)))
   end
   local label = pname or p.name or p.model or "provider"
@@ -563,37 +645,10 @@ local function run(kind, req, finish, on_text)
     finish(text, items, nil)
   end
 
-  -- User SlopAiRequestStarted / SlopAiRequestFinished (progress UI); `finish` is the upvalue used above.
-  local events = require("slop.core.events")
-  request_id = request_id + 1
-  local info = {
-    id = request_id,
-    kind = kind,
-    provider = label,
-    model = type(p.model) == "string" and p.model or nil,
-    source = type(req.source) == "string" and req.source or caller_module(),
-  }
-  local done = finish
-  finish = function(t, items, err)
-    local data = vim.tbl_extend("force", info, { ms = math.floor((vim.uv.hrtime() - t0) / 1e6) })
-    if err then
-      data.error = err.kind == "cancelled" and "cancelled" or tostring(err.message or err.kind)
-    end
-    events.emit("ai", "RequestFinished", data)
-    return done(t, items, err)
-  end
-  events.emit("ai", "RequestStarted", info)
-  local ok, handle = pcall(require("slop.core.http").request, hreq)
-  if not ok then
-    -- e.g. no url, a transform that returned a broken request, params that are not JSON: still exactly one
-    -- on_done (and RequestFinished), never an error thrown into the caller
-    local msg = ("provider %s: invalid request: %s"):format(label, (tostring(handle):gsub("^[^\n]-:%d+: ", "")))
-    vim.schedule(function()
-      finish(nil, nil, { kind = "config", message = msg })
-    end)
-    return dead_handle()
-  end
-  return handle
+  return M.dispatch(kind, req, label, p.model, finish, function(done)
+    finish = done
+    return require("slop.core.http").request(hreq)
+  end)
 end
 
 --- Fill-in-the-middle completion. A provider with kind = "chat" is driven through chat-FIM prompting.
@@ -620,14 +675,15 @@ end
 --- fail on (a Vertex url without a project id).
 ---@param name string
 ---@param p slop.ai.ProviderConfig
-local function provider_health(name, p)
+local function provider_health(name, p, path)
+  path = path or "ai.providers." .. name
   local h = vim.health
   local source, var = M.api_key_source(p)
   local label = ("provider `%s` (%s, %s, %s)"):format(name, tostring(p.kind), tostring(p.service), tostring(p.model))
   if source == "env" and not M.valid_var(var) then
     -- never echo the value: it is most likely the key itself
     h.error(("provider `%s`: %s"):format(name, M.no_var_reason(p)), {
-      ('set ai.providers.%s.api_key = "SOME_ENV_VAR" (and export SOME_ENV_VAR=...) or a function'):format(name),
+      ('set %s.api_key = "SOME_ENV_VAR" (and export SOME_ENV_VAR=...) or a function'):format(path),
     })
   elseif source == "env" then
     local set = clean_key(os.getenv(var --[[@as string]]) or "")
@@ -639,9 +695,9 @@ local function provider_health(name, p)
       h.ok(("%s: %s is set"):format(label, shown))
     else
       h.warn(("provider `%s`: %s is NOT set"):format(name, shown), {
-        ('export %s=... or set ai.providers.%s.api_key = "OTHER_ENV_VAR" | function'):format(
+        ('export %s=... or set %s.api_key = "OTHER_ENV_VAR" | function'):format(
           shown:match("^%$(.+)$") or "<the variable>",
-          name
+          path
         ),
       })
     end
@@ -653,18 +709,21 @@ local function provider_health(name, p)
   local providers = require("slop.services.ai.providers")
   if providers.format(p) == "vertex" and type(p.url) == "string" and p.url:find("/projects//", 1, true) then
     h.error(("provider `%s`: the url has no Google Cloud project id (.../projects//...)"):format(name), {
-      "set the project id in ai.providers." .. name .. ".url (e.g. from an environment variable that is set)",
+      "set the project id in " .. path .. ".url (e.g. from an environment variable that is set)",
     })
   end
 end
 
 --- Health report of the provider a module uses (`opts.kind`: the kind the module needs).
----@param name string
----@param opts? {module?: string, kind?: "chat"|"fim"}
+---@param name string|slop.ai.ProviderConfig
+---@param opts? {module?: string, kind?: "chat"|"fim", path?: string}
 ---@return slop.ai.ProviderConfig?
 function M.health_provider(name, opts)
   opts = opts or {}
-  local p = M.provider(name)
+  local p = type(name) == "table" and name or M.provider(name)
+  if type(name) == "table" then
+    name = opts.path or "ai.api"
+  end
   if type(p) ~= "table" then
     vim.health.error(("provider `%s` is not configured in ai.providers"):format(tostring(name)))
     return nil
@@ -680,18 +739,26 @@ function M.health_provider(name, opts)
     )
     return p
   end
-  provider_health(name, p)
+  provider_health(name, p, opts.path)
   return p
 end
 
 function M.health()
   local h = vim.health
+  if not require("slop.config").ai_enabled() then
+    return h.info("AI is disabled")
+  end
   local c = cfg()
+  local raw = require("slop.config").raw().ai or {}
+  if raw.provider or raw.api or raw.acp then
+    -- The module sections report the provider actually used (including overrides).
+    return h.info("Default AI provider: " .. (c.provider == "acp" and "ACP" or "API"))
+  end
   -- entries that are no table were reported with the config errors above
   for _, name in ipairs(M.providers()) do
     provider_health(name, c.providers[name])
   end
-  local agents = vim.tbl_keys(c.agents)
+  local agents = vim.tbl_keys(type(c.agents) == "table" and c.agents or {})
   table.sort(agents)
   for _, name in ipairs(agents) do
     local a = c.agents[name]

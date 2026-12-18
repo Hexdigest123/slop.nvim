@@ -158,6 +158,12 @@ end
 ---@param handlers slop.acp.PromptHandlers
 function Session:prompt(blocks, handlers)
   assert(type(handlers) == "table" and type(handlers.on_done) == "function", "slop: acp prompt needs on_done")
+  if not require("slop.config").ai_enabled() then
+    vim.schedule(function()
+      handlers.on_done(nil, { code = -32600, message = "AI is disabled" })
+    end)
+    return
+  end
   if self._closed then
     vim.schedule(function()
       handlers.on_done(nil, { code = -32600, message = "session is closed" })
@@ -289,7 +295,7 @@ function Client:_methods()
         end
       end
       local turn = session and session._turn
-      if not turn or turn.cancelled then
+      if not turn or turn.cancelled or not require("slop.config").ai_enabled() then
         answer(nil)
         return
       end
@@ -316,6 +322,10 @@ function Client:_methods()
       end
     end,
     ["fs/read_text_file"] = function(params, respond)
+      if not require("slop.config").ai_enabled() then
+        respond(nil, { code = rpc_mod.INTERNAL_ERROR, message = "AI is disabled" })
+        return
+      end
       if type(params.path) ~= "string" or params.path == "" then
         respond(nil, { code = rpc_mod.INVALID_PARAMS, message = "path is required" })
         return
@@ -396,6 +406,10 @@ end
 ---@param cb fun(err: string?)
 function Client:start(cb)
   cb = cb or function() end
+  if not require("slop.config").ai_enabled() then
+    cb("AI is disabled")
+    return
+  end
   if self.state == "ready" and self:is_running() then
     cb(nil)
     return
@@ -700,6 +714,7 @@ end
 function Client:stop()
   self.state = "stopped"
   self:_kill()
+  self:_flush("agent stopped")
 end
 
 function Client:_kill_now()

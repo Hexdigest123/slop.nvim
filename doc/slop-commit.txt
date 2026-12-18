@@ -19,7 +19,7 @@ CONTENTS                                                *slop-commit-contents*
 1. INTRODUCTION                                            *slop-commit-intro*
 
 When a commit message buffer (`COMMIT_EDITMSG`) opens with an empty message,
-the `commit` module asks an AI chat provider (default `chat`) for a
+the `commit` module asks the configured API or ACP agent (|slop-ai|) for a
 commit message and shows it as ghost text on the first empty line of the
 message (line 1 in the buffer git writes). Press `<C-y>` (the completion
 accept key) to insert it, `<C-e>` to dismiss it, `<C-n>`/`<C-p>` to cycle
@@ -194,7 +194,7 @@ Defaults: >lua
     require("slop").setup({
       commit = {
         enabled = true,
-        provider = "chat",          -- a `chat` provider from ai.providers
+        -- provider, api and acp inherit the shared AI settings
         style = "auto",             -- "auto" | "conventional" | "plain"
         auto = true,                -- generate when COMMIT_EDITMSG is empty
         stream = true,
@@ -227,11 +227,8 @@ Defaults: >lua
   `conventional`  Conventional Commits `type(scope): subject`
   `plain`         no type prefixes, capitalised imperative subject
 
-The API key comes from the provider (see |slop-config|), by default
-`$MISTRAL_API_KEY`. Example using a dedicated variable: >lua
-    ai = { providers = {
-      chat = { api_key = "SLOP_API_KEY" },
-    } }
+To override the shared provider just for commits (|slop-ai-overrides|): >lua
+    commit = { provider = "acp", acp = { "vibe-acp" } }
 <
 Disable the module with `commit = false`. Turn off only the automatic
 trigger with `commit = { auto = false }` and use `<leader>ac` instead.

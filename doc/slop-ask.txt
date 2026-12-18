@@ -1,0 +1,80 @@
+*slop-ask.txt*  Ask about the project and jump to the answer
+
+Choose an API or an ACP agent (|slop-ai|). Press `<leader>aq` in Normal
+mode, type a question and press <CR>. <C-s> also submits; <C-c> cancels.
+An empty submission cancels. The input field has no persistent history.
+
+Example: >
+    :SlopAsk Where is the implementation of the clock?
+<
+An answer in the `slop://ask` Markdown split might say: >
+    The clock starts in `src/clock.lua:42:5`.
+<
+Press <CR> on that line to go to line 42, byte column 5 in the source
+window. The answer stays open. Cited paths are relative to the original
+project root, even after `:cd`. A reference has the form `path:line` or
+`path:line:column` (both 1-based). File names with spaces go in backticks.
+The model can make mistakes; check the cited code.
+
+==============================================================================
+COMMANDS AND KEYS                                         *slop-ask-commands*
+
+:SlopAsk [question]                                                *:SlopAsk*
+:Slop ask [run] [question]                                        *:Slop-ask*
+        Ask now, or open the input field without arguments. Starting a new
+        question cancels the previous one and replaces its answer.
+:Slop ask cancel
+        Stop the search, language server lookup or model request.
+:Slop ask open
+        Reopen the last answer.
+:Slop ask quickfix
+        Open a new quickfix list of the answer's distinct references.
+
+In the answer split:
+  <CR>    Jump to the reference under the cursor or the first on the line.
+  ]r  [r  Next / previous reference.
+  gq      Send references to quickfix. Use |:cnext| and |:cprevious|.
+  q       Close the split and cancel any pending question.
+
+==============================================================================
+WHAT IS SENT                                               *slop-ask-context*
+
+Ask gathers a small window of live code around the cursor, the enclosing
+Tree-sitter scope and nearby diagnostics. It looks up workspace symbols
+with attached language servers and searches for words from the question
+under |slop-project|. A missing parser or server is fine. For text search
+it uses ripgrep (`rg`) when available, otherwise a bounded Lua scan of
+project files. Results are excerpts and may be incomplete on large trees.
+
+The model can request additional literal text searches, filename searches,
+LSP symbol or cursor definition lookups and numbered file excerpts.
+Each follow-up sends the question, earlier context and the tool result to
+the provider again. `max_tools = 0` limits slop to the initial request.
+The tools never run model-supplied commands. Hidden paths, `node_modules`,
+blocked files and links outside the project are excluded. The question and
+snippets pass through |slop-secrets|. ACP agents have their own permissions
+and tools; review the caveats in |slop-ai-acp|.
+
+==============================================================================
+OPTIONS AND LUA API                                         *slop-ask-config*
+
+Ask inherits |slop-ai|. Other defaults: >lua
+    ask = {
+      enabled = true,
+      timeout = 60000,        -- ms per request
+      max_tokens = 2048,      -- API answer budget
+      max_tools = 3,          -- additional lookups (0 to 8)
+      keymaps = {
+        ask = "<leader>aq", jump = "<CR>", next = "]r", prev = "[r",
+        quickfix = "gq", close = "q",
+      },
+    }
+<
+Set a key to `false` to disable it (|slop-keymaps|). `SlopAskReference`
+highlights valid project paths. Lua: >lua
+    local ask = require("slop").ask
+    ask.ask()                       -- input field
+    ask.ask("Where is the clock?")  -- direct
+    -- ask.cancel(), ask.open(), ask.quickfix()
+<
+ vim:tw=78:ts=8:noet:ft=help:norl:

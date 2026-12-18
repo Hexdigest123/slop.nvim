@@ -1,4 +1,4 @@
---- edit: selection -> prompt -> ACP agent -> live in-region progress -> inline diff accept/reject. OWNER: edit.
+--- edit: selection -> prompt -> API or ACP -> live in-region progress -> inline diff accept/reject.
 ---
 --- <leader>aa (x: the selection, n: the enclosing treesitter scope) opens the prompt float; the request runs in
 --- its own session on a long-lived agent (default "vibe"); the answer comes back as a <slop:replacement> block and
@@ -23,8 +23,12 @@ local function presets()
   return require("slop.modules.edit.presets").all(cfg().presets)
 end
 
+local function backend(agent)
+  return require("slop.services.ai.backend").resolve("edit", cfg(), agent or state.agent)
+end
+
 local function current_agent()
-  return state.agent or cfg().agent
+  return backend().label
 end
 
 local function agent_names()
@@ -125,6 +129,9 @@ local api_tbl = {}
 ---@param opts? slop.edit.StartOpts
 ---@return integer? id                     request id when started synchronously
 function api_tbl.start(opts)
+  if not require("slop.config").enabled("edit") then
+    return
+  end
   opts = opts or {}
   local buf = opts.buf or api.nvim_get_current_buf()
   if buf == 0 then
@@ -141,7 +148,6 @@ function api_tbl.start(opts)
     linewise = range[2] == 0 and range[4] >= #get_line(buf, range[3])
   end
   local all = presets()
-  local agent = opts.agent or current_agent()
   if opts.preset and not all[opts.preset] then
     log().notify(("unknown preset '%s'"):format(opts.preset), vim.log.levels.WARN)
     return nil
@@ -151,6 +157,9 @@ function api_tbl.start(opts)
   ---@param forced string?  the preset the caller named: `text` is taken as it is (a name is never parsed back out
   ---                       of "#name text": "#fix.types" would run `fix`)
   local function go(text, forced)
+    if not require("slop.config").enabled("edit") then
+      return
+    end
     local P = require("slop.modules.edit.presets")
     local pname, rest
     if forced then
@@ -172,13 +181,15 @@ function api_tbl.start(opts)
       log().notify(("preset '%s' has no prompt (set edit.presets.%s.prompt)"):format(pname, pname), vim.log.levels.WARN)
       return nil
     end
+    local route = backend((preset and preset.agent) or opts.agent)
     local req = require("slop.modules.edit.request").new({
       buf = buf,
       range = range,
       linewise = linewise,
       instruction = rest,
       preset = preset,
-      agent = (preset and preset.agent) or agent,
+      agent = route.label,
+      backend = route,
       cfg = cfg(),
     })
     local ok, err = req:start()
@@ -197,7 +208,7 @@ function api_tbl.start(opts)
   local root = context.root(buf)
   local take = track(buf, range, linewise)
   require("slop.core.ui.input").open({
-    title = ("slop edit · %s"):format(agent),
+    title = ("slop edit · %s"):format(backend(opts.agent).label),
     default = opts.preset and ("#" .. opts.preset .. " ") or nil,
     anchor = { buf = buf, row = range[1], end_row = range[3] },
     history = "edit",
@@ -390,11 +401,14 @@ end
 ---@type slop.ModuleSpec
 return {
   name = "edit",
-  description = "AI edits of a selection through an ACP agent, reviewed as an inline diff",
+  description = "AI edits of a selection, reviewed as an inline diff",
   services = { "ai" },
   open_keys = { "presets" },
   defaults = {
     enabled = true,
+    provider = "acp",
+    api = {},
+    acp = {},
     agent = "vibe",
     apply = "diff",
     context = "scope",
@@ -419,6 +433,7 @@ return {
     },
   },
   schema = function(c, check)
+    require("slop.services.ai.backend").schema("edit", c, check)
     check("agent", c.agent, "string")
     check("apply", c.apply, function(v)
       return v == "diff" or v == "auto"
@@ -468,6 +483,14 @@ return {
     require("slop.core.events").on(nil, "ConfigChanged", function()
       state.cfg = nil
     end, { group = require("slop.core.util").augroup("edit") })
+  end,
+  teardown = function()
+    state.agent, state.cfg = nil, nil
+    pcall(api.nvim_del_augroup_by_name, "slop.edit")
+    local requests = package.loaded["slop.modules.edit.request"]
+    if requests then
+      requests.reset()
+    end
   end,
   highlights = {
     SlopEditRegion = { link = "SlopDim" },
@@ -576,25 +599,7 @@ return {
   health = function()
     local h = vim.health
     local c = require("slop.config").get("edit")
-    local agent = state.agent or c.agent
-    local ok, agents = pcall(function()
-      return require("slop.config").get("ai").agents
-    end)
-    local a = ok and agents and agents[agent]
-    if not a then
-      h.error(("agent `%s` is not configured in ai.agents"):format(agent))
-    else
-      local exe = type(a.cmd) == "table" and a.cmd[1] or nil
-      if exe and vim.fn.executable(exe) == 1 then
-        h.ok(("agent `%s`: `%s` found"):format(agent, exe))
-      else
-        h.warn(("agent `%s`: `%s` not found in $PATH"):format(agent, tostring(exe)), {
-          ("install it or set edit.agent / :Slop edit agent <name> (configured: %s)"):format(
-            table.concat(agent_names(), ", ")
-          ),
-        })
-      end
-    end
+    require("slop.services.ai.backend").health("edit", c, state.agent)
     h.info(
       ("apply = %s, context = %s, presets: %s"):format(
         c.apply,

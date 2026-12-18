@@ -34,6 +34,7 @@ util.hl({ SlopInputToken = { link = "SlopMatch" } })
 ---@field complete? fun(lead: string, line: string): (string|table)[]   e.g. #preset / @file items
 ---@field triggers? string[]               default { "#", "@" }
 ---@field footer? string                   key hints
+---@field submit_on_enter? boolean         also submit with <CR> in insert mode
 ---@field on_submit fun(text: string)
 ---@field on_cancel? fun()
 
@@ -402,7 +403,7 @@ function M.open(opts)
     keymaps.set_buf(buf, mode, lhs, rhs, { desc = "prompt " .. desc, nowait = true })
   end
   set({ "i", "n" }, "<C-s>", submit, "submit")
-  set("n", "<CR>", submit, "submit")
+  set(opts.submit_on_enter and { "i", "n" } or "n", "<CR>", submit, "submit")
   set("n", "<Esc>", cancel, "cancel")
   set("n", "q", cancel, "cancel")
   set({ "i", "n" }, "<C-c>", cancel, "cancel")

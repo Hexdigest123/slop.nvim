@@ -72,7 +72,9 @@ return {
   services = { "ai" },
   defaults = {
     enabled = true,
-    provider = "chat", -- a `chat` provider from ai.providers
+    provider = "api",
+    api = {},
+    acp = {},
     max_tokens = 1024,
     timeout = 30000,
     temperature = 0.2,
@@ -88,7 +90,7 @@ return {
     },
   },
   schema = function(cfg, check)
-    check("provider", cfg.provider, "string")
+    require("slop.services.ai.backend").schema("doc", cfg, check)
     check("max_tokens", cfg.max_tokens, function(v)
       return is_int(v) and v > 0
     end, false, "integer > 0")
@@ -144,7 +146,7 @@ return {
   health = function()
     local h = vim.health
     local c = require("slop.config").get("doc")
-    require("slop.services.ai").health_provider(c.provider, { module = "doc", kind = "chat" })
+    require("slop.services.ai.backend").health("doc", c)
     local keys = {}
     for _, k in ipairs(vim.list_extend({ "generate" }, vim.deepcopy(KINDS))) do
       keys[#keys + 1] = ("%s %s"):format(k, tostring(c.keymaps[k]))

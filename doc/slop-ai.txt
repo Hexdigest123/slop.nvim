@@ -1,0 +1,148 @@
+*slop-ai.txt*  Configure AI features                                *slop-ai*
+
+The same options work for `ask`, `edit`, `complete`, `commit`, `doc` and the
+`gen` and `fix` actions of `rest`. Put them under `ai` once. To use different
+models for different tasks, see |slop-ai-overrides|.
+
+==============================================================================
+TURN AI OFF                                                       *slop-ai-off*
+
+Save this in your Neovim config (lazy.nvim: `opts = { ai = false }`): >lua
+    require("slop").setup({ ai = false })
+<
+Or keep the rest of your AI config and set `ai.enabled = false`. This takes
+precedence over every module's `enabled` and `:Slop modules enable`. It also
+removes the default AI shortcuts and stops active AI requests and agents
+when you call `setup()` again. It leaves ordinary HTTP requests, cloaking,
+LSP progress and the other non-AI features available. No key or ACP command
+is needed. To re-enable AI, change the setting in your config.
+
+==============================================================================
+API EXAMPLES                                                      *slop-ai-api*
+
+Choose `provider = "api"` for an HTTP endpoint. Pick a model your account
+can access. Set the key in the environment where you launch Neovim.
+
+Anthropic Messages API ($ANTHROPIC_API_KEY): >lua
+    require("slop").setup({
+      ai = {
+        provider = "api",
+        api = { service = "anthropic", model = "claude-sonnet-4-6" },
+      },
+    })
+<
+OpenRouter ($OPENROUTER_API_KEY): >lua
+    require("slop").setup({
+      ai = {
+        provider = "api",
+        api = {
+          service = "openrouter",
+          model = "anthropic/claude-sonnet-4.6",
+        },
+      },
+    })
+<
+For `anthropic`, `openrouter`, `openai` and `mistral`, slop knows the chat
+URL. For another service, give the full endpoint URL. For example, a local
+OpenAI-compatible server without authentication: >lua
+    require("slop").setup({
+      ai = {
+        provider = "api",
+        api = {
+          service = "ollama", model = "qwen2.5-coder:7b",
+          url = "http://localhost:11434/v1/chat/completions",
+          api_key = false,
+        },
+      },
+    })
+<
+`api_key` defaults to the environment variable `<SERVICE>_API_KEY`. A
+string is a variable NAME, e.g. `api_key = "WORK_API_KEY"`. Never put the
+key itself there. A function may return the key (cached for five minutes).
+The `api` block also accepts `headers`, `params`, `timeout`, `max_tokens`,
+`format`, `stream` and other HTTP options in |slop-complete-providers|.
+
+==============================================================================
+ACP EXAMPLES                                                      *slop-ai-acp*
+
+Choose `provider = "acp"` for an Agent Client Protocol agent. Install the
+agent, configure its model and sign in first. Give the executable and each
+argument as separate strings. Slop launches it directly over stdio on first
+use. No slop API key is required.
+
+OpenCode 2 (use "opencode" if that is the name on your PATH): >lua
+    require("slop").setup({
+      ai = { provider = "acp", acp = { "opencode2", "acp" } },
+    })
+<
+Mistral Vibe: >lua
+    require("slop").setup({
+      ai = { provider = "acp", acp = { "vibe-acp" } },
+    })
+<
+For additional agent settings use the long form: >lua
+    ai = {
+      provider = "acp",
+      acp = { cmd = { "opencode2", "acp" }, init_timeout = 90000 },
+    }
+<
+See |slop-edit-agents| for `env`, `auth_method`, `mode`, timeouts and
+permissions. Only use trusted agents. Slop can deny requests for permission
+and redact the files it serves. An external agent can also use its own
+tools without asking. Configure restrictions in the agent itself.
+
+==============================================================================
+PER-MODULE OVERRIDES                                       *slop-ai-overrides*
+
+Example: Ask, Edit, Commit and REST use OpenCode. Doc uses the shared API.
+Complete uses a dedicated fill-in-the-middle (FIM) endpoint. >lua
+    require("slop").setup({
+      ai = {
+        provider = "acp",
+        acp = { "opencode2", "acp" },
+        api = { service = "anthropic", model = "claude-sonnet-4-6" },
+      },
+      doc = { provider = "api" },
+      complete = {
+        provider = "api",
+        api = {
+          kind = "fim", service = "ollama", api_key = false,
+          url = "http://localhost:11434/v1/completions",
+          model = "qwen2.5-coder:7b",
+        },
+      },
+    })
+<
+The same syntax works for any task, e.g. >lua
+    ask = { provider = "acp", acp = { "vibe-acp" } },
+    rest = { provider = "api" },
+<
+A module's `provider` overrides `ai.provider`. Omit the local `api` or
+`acp` block to use the corresponding shared one. A local block replaces the
+whole shared block, including credentials. `kind` defaults to "chat". Only
+`complete.api` can set `kind = "fim"`.
+
+Completion runs as you type. With chat models and ACP, slop prompts for the
+missing text; each ACP request opens a session. Consider the latency and
+cost. For manual completion (<M-\>) use: >lua
+    complete = { condition = function() return false end, timeout = 30000 }
+<
+`complete = false` disables completion. `commit = { auto = false }` limits
+commit messages to explicit requests. HTTP generation parameters (token
+limits, temperature, etc.) apply to API requests. ACP agents control their
+own generation settings.
+
+Existing configurations ~
+
+Without a shared choice, Edit uses the named ACP agent `vibe`; the other
+modules use the named API `chat` (`fim` for Complete). The shipped APIs use
+Mistral's `codestral-latest`, deprecated after December 31, 2026.
+Existing `ai.providers` and `ai.agents` tables still work. An explicit
+module provider name chooses that API, e.g. `complete = { provider = "fim" }`.
+`edit.agent`, preset agents and `:Slop edit agent` select named ACP agents.
+`rest.ai.backend` and its `provider` / `agent` options are still accepted.
+
+Run `:checkhealth slop` to check your selections and `:Slop modules` for
+module status. Try `:SlopAsk Where is the clock implemented?` (|slop-ask|).
+
+ vim:tw=78:ts=8:noet:ft=help:norl:

@@ -1,4 +1,4 @@
---- One edit request: region -> ACP session -> live progress -> replacement -> inline diff review.
+--- One edit request: region -> API conversation or ACP session -> replacement -> inline diff review.
 ---@class slop.edit.request_mod
 local M = {}
 
@@ -21,6 +21,7 @@ local next_id = 0
 ---@field instruction string               text without the #preset token
 ---@field preset? slop.edit.Preset
 ---@field agent string
+---@field backend slop.ai.Backend
 ---@field cfg table                        edit module config
 
 ---@class slop.edit.Request
@@ -32,6 +33,9 @@ local next_id = 0
 ---@field preset? slop.edit.Preset
 ---@field sink "diff"|"float"|"scratch"
 ---@field agent string
+---@field backend slop.ai.Backend
+---@field messages? slop.ai.ChatMessage[]
+---@field handle? slop.http.Handle
 ---@field cfg table
 ---@field state "new"|"starting"|"running"|"review"|"done"|"cancelled"|"failed"
 ---@field track slop.edit.Track?            follows the region while the request runs (edit.ui)
@@ -115,6 +119,7 @@ function M.new(o)
     preset = o.preset,
     sink = o.preset and o.preset.sink or "diff",
     agent = o.agent,
+    backend = o.backend,
     cfg = o.cfg,
     state = "new",
     status = "starting",
@@ -306,6 +311,15 @@ end
 --- Start: validate, mark the region, open a session on the long-lived agent and send the prompt.
 ---@return boolean ok, string? err
 function Request:start()
+  local config = require("slop.config")
+  local errors = {}
+  -- A bad preset in a later setup() does not invalidate the provider of an otherwise valid edit.
+  if #config.errors("edit") > 0 then
+    require("slop.services.ai.backend").schema("edit", self.cfg, config.checker("edit.", errors))
+  end
+  if not config.enabled("edit") or #config.errors("ai") > 0 or #errors > 0 then
+    return false, "AI is disabled or misconfigured (see :checkhealth slop)"
+  end
   local buf, r = self.buf, self.range
   local secrets = require("slop.core.secrets")
   if not util.buf_valid(buf) then
@@ -325,9 +339,22 @@ function Request:start()
   M.active[self.id] = self
   self:_progress_start()
   require("slop.core.events").emit("edit", "Start", { id = self.id, buf = buf, agent = self.agent })
+  if self.state ~= "starting" then
+    return false, "edit cancelled before sending"
+  end
 
+  if self.backend.provider == "api" then
+    self.messages = {}
+    local ok, blocks = pcall(self._build_prompt, self, false)
+    if not ok then
+      self:_fail("building the prompt failed: " .. tostring(blocks))
+    else
+      self:_send(blocks)
+    end
+    return true
+  end
   local acp = require("slop.services.ai.acp")
-  local client = acp.client({ agent = self.agent })
+  local client = acp.client({ agent = self.backend.agent, config = self.backend.acp })
   self:_set_status(client.state == "ready" and "opening session" or "starting agent")
   client:new_session({ cwd = require("slop.modules.edit.context").root(buf) }, function(session, err)
     if self.state ~= "starting" then
@@ -364,6 +391,42 @@ function Request:_send(blocks)
   self.message = ""
   self.diffs = {}
   self:_set_status("waiting for " .. self.agent)
+  local function done(stop, err)
+    -- an error while applying the answer must still finish the request (else it stays listed forever)
+    local ok, e = pcall(self._on_done, self, stop, err)
+    if not ok then
+      self:_fail("applying the answer failed: " .. tostring(e), true)
+    end
+  end
+  if self.messages then
+    -- Non-embedded prompts include @files in the text. Replay the original region and answers on refine.
+    table.insert(self.messages, { role = "user", content = blocks[1].text })
+    local ok, handle = pcall(require("slop.core.registry").service("ai").chat, {
+      source = "edit",
+      provider = self.backend.api,
+      messages = vim.list_slice(self.messages),
+      max_tokens = 4096,
+      timeout = 60000,
+      on_done = function(text, err)
+        if self.state ~= "running" then
+          return
+        end
+        self.handle = nil
+        self.message = text or ""
+        if not err then
+          local safe = require("slop.core.secrets").redact_text(self.message, self.buf)
+          table.insert(self.messages, { role = "assistant", content = safe })
+        end
+        done("end_turn", err)
+      end,
+    })
+    if not ok then
+      self:_fail(tostring(handle))
+    elseif self.state == "running" then
+      self.handle = handle
+    end
+    return
+  end
   self.session:prompt(blocks, {
     on_update = function(u)
       self:_on_update(u)
@@ -371,13 +434,7 @@ function Request:_send(blocks)
     on_permission = function(req, respond)
       self:_on_permission(req, respond)
     end,
-    on_done = function(stop, err)
-      -- an error while applying the answer must still finish the request (else it stays listed forever)
-      local ok, e = pcall(self._on_done, self, stop, err)
-      if not ok then
-        self:_fail("applying the answer failed: " .. tostring(e), true)
-      end
-    end,
+    on_done = done,
   })
 end
 
@@ -600,10 +657,10 @@ function Request:_can_refine()
     log().notify(msg, vim.log.levels.WARN)
     return false
   end
-  if self.state ~= "review" or self._finished or not self.diff or not self.diff:is_active() or not self.session then
+  if self.state ~= "review" or self._finished or not self.diff or not self.diff:is_active() then
     return false
   end
-  if not self.session:is_open() then
+  if not self.messages and not (self.session and self.session:is_open()) then
     log().notify(
       "refine: the agent session of this edit is gone (the agent was restarted or stopped); "
         .. "accept or reject the diff and start a new edit",
@@ -667,10 +724,7 @@ function Request:refine(text)
   self._refining = false
   if not ok or withdrawn == false then
     local reason = tostring(not ok and withdrawn or why or "the buffer could not be changed")
-    log().notify(
-      "refine: the shown diff could not be withdrawn: " .. (reason:gsub("\n.*", "")),
-      vim.log.levels.ERROR
-    )
+    log().notify("refine: the shown diff could not be withdrawn: " .. (reason:gsub("\n.*", "")), vim.log.levels.ERROR)
     if not self.diff:is_active() then
       -- the review went down with it: nothing would report this request as done anymore
       self:_finish("failed")
@@ -713,6 +767,9 @@ function Request:cancel()
     return false
   end
   self.state = "cancelled"
+  if self.handle then
+    self.handle:cancel()
+  end
   if self.session then
     self.session:cancel()
   end
@@ -805,6 +862,14 @@ function M.list()
     return a.id < b.id
   end)
   return out
+end
+
+function M.reset()
+  for _, req in ipairs(M.list()) do
+    if not req:cancel() then
+      req:_finish("cancelled")
+    end
+  end
 end
 
 return M

@@ -141,13 +141,13 @@ end
 ---@param name string
 function api.set_provider(name)
   local ai = require("slop.core.registry").service("ai")
-  if not ai.provider(name) then
+  if name ~= "api" and name ~= "acp" and not ai.provider(name) then
     log().notify("unknown provider " .. tostring(name), vim.log.levels.ERROR)
     return
   end
   local e = engine()
   local c = vim.deepcopy(require("slop.config").get("complete"))
-  c.provider = name
+  c.provider_override = name
   e.configure(c)
   log().notify("provider: " .. name, vim.log.levels.INFO)
 end
@@ -210,7 +210,9 @@ return {
   services = { "ai" },
   defaults = {
     enabled = true,
-    provider = "fim",
+    provider = "api",
+    api = {},
+    acp = {},
     frontend = "virtualtext", -- "virtualtext" | "cmp" | "both"
     debounce = 250,
     timeout = 10000,
@@ -291,7 +293,7 @@ return {
     local function pos_int(v)
       return type(v) == "number" and v >= 0 and math.floor(v) == v
     end
-    check("provider", cfg.provider, "string")
+    require("slop.services.ai.backend").schema("complete", cfg, check)
     local f, fmsg = one_of({ "virtualtext", "cmp", "both" })
     check("frontend", cfg.frontend, f, false, fmsg)
     for _, k in ipairs({ "debounce", "timeout", "max_tokens", "candidates", "max_candidates", "max_lines" }) do
@@ -441,7 +443,7 @@ return {
       end,
       complete = function(lead)
         local ok, names = pcall(function()
-          return require("slop.services.ai").providers()
+          return vim.list_extend({ "api", "acp" }, require("slop.services.ai").providers())
         end)
         return require("slop.core.util").complete_prefix(ok and names or {}, lead)
       end,
@@ -458,14 +460,16 @@ return {
   health = function()
     local h = vim.health
     local c = require("slop.config").get("complete")
-    local p = require("slop.services.ai").health_provider(c.provider, { module = "complete" })
+    local p = require("slop.services.ai.backend").health("complete", c)
     if p and p.kind == "chat" then
       h.info("chat provider: completions use chat-FIM prompting (slower than a FIM endpoint)")
     end
-    if vim.fn.executable("curl") == 1 then
-      h.ok("curl found")
-    else
-      h.error("curl not found in $PATH")
+    if p then
+      if vim.fn.executable("curl") == 1 then
+        h.ok("curl found")
+      else
+        h.error("curl not found in $PATH")
+      end
     end
     h.info(("frontend: %s"):format(c.frontend))
     if c.frontend ~= "virtualtext" then

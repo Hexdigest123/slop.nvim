@@ -1,4 +1,4 @@
-*slop-edit.txt*  AI edits of a region through an ACP agent, reviewed as an inline diff
+*slop-edit.txt*  AI edits of a region, reviewed as an inline diff
 
 ==============================================================================
 CONTENTS                                                   *slop-edit-contents*
@@ -19,15 +19,15 @@ CONTENTS                                                   *slop-edit-contents*
 ==============================================================================
 1. INTRODUCTION                                               *slop-edit-intro*
 
-The `edit` module sends a region of a buffer plus an instruction to an ACP
-agent (Agent Client Protocol: vibe, opencode, claude, ...) and shows the
-answer as an inline diff you accept or reject hunk by hunk.
+The `edit` module sends a region of a buffer plus an instruction to the
+configured API or ACP agent (|slop-ai|) and shows the answer as an inline
+diff you accept or reject hunk by hunk.
 
 - The region is the visual selection, or (normal mode) the enclosing
   treesitter function/class (fallback: 50 lines around the cursor).
-- The agent may READ files and search the project; it may not edit, delete,
-  move files or run commands. It answers with the replacement text and slop
-  applies it to your buffer (undoable in one step).
+- An API receives the region, surrounding context and any attached files.
+  An ACP agent may also request reads and searches (|slop-edit-agents|).
+  Slop applies the replacement to your buffer (undoable in one step).
 - Requests run concurrently; each one shows its progress in the buffer and
   can be cancelled on its own.
 - Everything sent to the agent passes through |slop-secrets|: blocked files
@@ -84,9 +84,10 @@ answer as an inline diff you accept or reject hunk by hunk.
    shadows the default LSP maps `grn`, `grr`, `gra`, `gri`, `grt` and `grx`
    (Nvim 0.11+) in that buffer; set another `reject` key under
    `edit.keymaps.diff` if you use them during reviews.
-5. `<C-r>` (refine) asks for changes in the same agent session: the shown
-   diff is withdrawn and the agent's new answer is shown instead. Refine
-   needs that session, a buffer it can change and the rows of the review:
+5. `<C-r>` (refine) asks for changes to the original region. With an API,
+   slop resends the redacted conversation. With ACP it uses the same agent
+   session. The shown diff is withdrawn and the new answer is shown.
+   Refine needs an active review and a buffer it can change:
    when the agent process is gone (it crashed, or its command changed in
    `ai.agents`), the buffer is not 'modifiable', or another change rewrote
    the review's lines beyond recognition (a formatter, a filter), refine
@@ -156,8 +157,8 @@ none of them (reviews are then driven through the Lua API of the diff,
     Run a preset (picker without a name).
 
 :Slop edit agent [name]
-    Switch the agent used by new requests for this session (picker without a
-    name). The configured default is `edit.agent`.
+    Switch new edits to a named ACP agent for this session (picker without
+    a name). This overrides the configured provider for new edits.
 
 :Slop edit cancel [all|{id}]
     Cancel the request under the cursor / the only one / pick one, or all,
@@ -227,7 +228,8 @@ sent.
 ==============================================================================
 7. AGENTS AND THE PROTOCOL                                   *slop-edit-agents*
 
-Agents are configured in `ai.agents` (|slop-config|); the shipped ones are: >lua
+Set a command in `ai.acp` or `edit.acp` (|slop-ai-acp|). For the agent
+picker, `ai.agents` also supports named entries. The shipped ones are: >lua
     ai = { agents = {
       vibe     = { cmd = { "vibe-acp" } },
       opencode = { cmd = { "opencode", "acp" } },
@@ -319,10 +321,10 @@ slop; slop warns when it sees such an edit of the buffer's file.
 ==============================================================================
 8. CONFIGURATION                                              *slop-edit-config*
 
-Defaults: >lua
+See |slop-ai-overrides| to choose an API or ACP. Other defaults: >lua
     edit = {
       enabled = true,
-      agent = "vibe",         -- default agent (a key of ai.agents)
+      -- legacy fallback: agent = "vibe" when no provider is configured
       apply = "diff",         -- "diff": review | "auto": accept all at once
       context = "scope",      -- normal mode region: "scope" | "line"
       surrounding = 50,       -- context lines before/after the region

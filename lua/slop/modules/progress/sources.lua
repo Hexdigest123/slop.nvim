@@ -195,6 +195,9 @@ end
 
 ---@param d {id: integer, kind: string, provider?: string, model?: string, source?: string}
 function M.ai_started(d)
+  if not require("slop.config").ai_enabled() then
+    return
+  end
   if type(d) ~= "table" or type(d.id) ~= "number" or not cfg.sources.ai[d.kind] or ignored("slop") then
     return
   end

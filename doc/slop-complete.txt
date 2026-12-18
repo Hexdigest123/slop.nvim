@@ -43,11 +43,16 @@ inline, further lines below it. It replaces minuet-ai.nvim.
 - Insert mode only: nothing is suggested in Replace mode (|R|, <Insert>).
 - <Tab> is never mapped.
 
-Quick start (default `fim` provider, key in $MISTRAL_API_KEY by default): >lua
+Quick start with a local Ollama server (`ollama pull qwen2.5-coder:7b`): >lua
   require("slop").setup({
-    ai = { providers = { fim = { api_key = "SLOP_API_KEY" } } },
+    complete = { provider = "api", api = {
+      kind = "fim", service = "ollama", model = "qwen2.5-coder:7b",
+      url = "http://localhost:11434/v1/completions", api_key = false,
+    } },
   })
 <
+See |slop-ai| to use a shared chat API or ACP agent.
+
 ==============================================================================
 2. KEYS                                                   *slop-complete-keys*
 
@@ -128,7 +133,7 @@ mappings, use |slop-complete-cmp_map()|.
 Defaults (`opts.complete`): >lua
   complete = {
     enabled = true,
-    provider = "fim",             -- name in ai.providers (FIM or chat)
+    -- provider, api and acp inherit the shared AI settings
     frontend = "virtualtext",     -- "virtualtext" | "cmp" | "both"
     debounce = 250,               -- ms
     timeout = 10000,              -- ms per request
@@ -182,10 +187,15 @@ on request.
 ==============================================================================
 4. PROVIDERS (ai service)                            *slop-complete-providers*
 
-Providers are shared by all slop AI features and live in `opts.ai.providers`.
-Each one has a `kind`: "fim" for native fill-in-the-middle endpoints, or
-"chat" for chat models. A chat provider can also serve completions: slop then
-prompts it to fill in the middle, and it may return several alternatives.
+Use `provider = "api"` with `complete.api` or `provider = "acp"` with
+`complete.acp` to override |slop-ai|. For ACP, slop requests the missing text
+in a fresh agent session each time. Consider increasing `timeout` or using
+manual triggering (|slop-ai-overrides|).
+
+HTTP settings go in `ai.api` or `complete.api`. Named entries under
+`ai.providers` are also supported. `kind` is "fim" for native endpoints
+or "chat" for chat models (the default for `api` blocks). A chat model is
+prompted to fill in the middle and may return several alternatives.
 This is slower than a FIM endpoint. A leading `<think>…</think>` block (local
 reasoning models that inline their thinking) is dropped, never suggested.
 
@@ -242,7 +252,7 @@ reasoning models that inline their thinking) is dropped, never suggested.
                  `max_completion_tokens` (OpenAI's reasoning models reject
                  `max_tokens`)
 
-Recipes: >lua
+Recipes using named API providers: >lua
   ai = { providers = {
     -- the shipped `fim` provider, with your own key variable
     fim = { api_key = "SLOP_API_KEY" },
@@ -282,8 +292,7 @@ Recipes: >lua
   } },
   complete = { provider = "ollama" },
 <
-`:checkhealth slop` lists every provider and whether its key variable is set,
-under each module for the provider that module uses, and reports a vertex
+`:checkhealth slop` checks each active module's provider and reports a Vertex
 URL without a project id. It never shows the key's value.
 
 ==============================================================================
@@ -330,7 +339,7 @@ Post-processing, ported from Copilot (MIT):
 :Slop complete toggle [buffer]     toggle automatic suggestions
 :Slop complete enable [buffer]
 :Slop complete disable [buffer]
-:Slop complete provider [name]     switch the provider (runtime only)
+:Slop complete provider [name]     switch to api, acp or a named API at runtime
 :Slop complete cache               clear the prefix cache
 
 ==============================================================================
@@ -443,7 +452,9 @@ core.ts ~                                                        *slop-ts*
   ts.scopes(buf, pos?) (outermost first)  ts.in_empty_block(buf, pos?)
   ts.lang(buf)  ts.has_parser(buf)
 
-services.ai ~                                                    *slop-ai*
+services.ai ~                                            *slop-ai-service*
+  For user configuration see |slop-ai|. The lower-level HTTP API takes a
+  named or inline provider:
   ai.chat({ provider, messages, system?, max_tokens?, temperature?,
     on_chunk?(delta, text), on_done(text, err) }) -> handle
   ai.complete_fim({ provider, prompt, suffix, max_tokens?, stop?,

@@ -76,7 +76,7 @@ M.core = {
       local reg = registry()
       local want = args[1] == "enable"
       local names = vim.tbl_filter(function(n)
-        return reg.is_enabled(n) ~= want
+        return reg.is_enabled(n) ~= want and (not reg.entry(n).ai or require("slop.config").ai_enabled())
       end, reg.names())
       return util.complete_prefix(names, lead)
     end,
@@ -112,7 +112,14 @@ function M.run(cmd)
     return err(("slop: unknown module or command %q"):format(name))
   end
   if not reg.is_enabled(name) then
+    if reg.entry(name).ai and not require("slop.config").ai_enabled() then
+      return err("slop: AI is disabled in your slop configuration")
+    end
     return err(("slop: module '%s' is disabled (enable it with :Slop modules enable %s)"):format(name, name))
+  end
+  local key = (reg.entry(name).keys or {})[rest[1]]
+  if key and key.ai and not require("slop.config").ai_enabled() then
+    return err("slop: AI is disabled in your slop configuration")
   end
   if not reg.load(name, { report = true }) then
     return
@@ -214,6 +221,14 @@ function M.complete(arg_lead, cmdline, cursor_pos)
   end
   local spec = reg.spec(first)
   local cmds = spec and spec.commands or {}
+  if not require("slop.config").ai_enabled() then
+    cmds = vim.tbl_extend("force", {}, cmds)
+    for action, key in pairs(reg.entry(first).keys or {}) do
+      if key.ai then
+        cmds[action] = nil
+      end
+    end
+  end
   if #words == 2 then
     return util.complete_prefix(vim.tbl_keys(cmds), arg_lead)
   end

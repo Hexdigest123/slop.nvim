@@ -266,6 +266,16 @@ function M.setup(opts)
   if registry then
     registry.on_config_changed()
   end
+  if not M.ai_enabled() then
+    local ai = package.loaded["slop.services.ai"]
+    if ai then
+      ai.stop_all()
+    end
+    local acp = package.loaded["slop.services.ai.acp"]
+    if acp then
+      acp.stop_all()
+    end
+  end
   -- Cheap checks that need no module spec: core namespaces (get() reports their errors, once) + top-level keys.
   for ns in pairs(M.core_namespaces) do
     M.errors(ns)
@@ -344,17 +354,28 @@ function M.defaults(ns)
   return vim.deepcopy(spec and spec.defaults or { enabled = false })
 end
 
+--- The global switch is checked before module overrides, without loading the AI service.
+function M.ai_enabled()
+  local ai = M.raw().ai
+  return ai == nil or (type(ai) == "table" and (ai.enabled == nil or ai.enabled == true))
+end
+
 --- Is the module enabled? Never loads code for built-in modules (uses the manifest default).
 ---@param name string
 ---@return boolean
 function M.enabled(name)
+  local entry = require("slop.manifest")[name]
+  if name == "ai" then
+    return M.ai_enabled()
+  elseif entry and entry.ai and not M.ai_enabled() then
+    return false
+  end
   local r = M.raw()[name]
   if r == false then
     return false
   elseif type(r) == "table" and r.enabled ~= nil then
     return r.enabled == true
   end
-  local entry = require("slop.manifest")[name]
   if entry then
     return entry.default_enabled ~= false
   end
@@ -556,6 +577,10 @@ function M.get(ns)
   elseif user ~= nil then
     -- an error like any other (also listed by :checkhealth), not only a one-off notification
     type_err = ("%s: expected table|false, got %s"):format(ns, type(user))
+  end
+  local entry = require("slop.manifest")[ns]
+  if entry and entry.ai and not M.ai_enabled() then
+    cfg.enabled = false
   end
   cache[ns] = cfg
   errors[ns] = M.validate(ns, cfg)
