@@ -16,21 +16,32 @@ project root, even after `:cd`. A reference has the form `path:line` or
 `path:line:column` (both 1-based). File names with spaces go in backticks.
 The model can make mistakes; check the cited code.
 
+Press `a` in the answer split and ask "Who calls it?" to continue. After
+jumping to code or closing the split, you can still follow up: >
+    :Slop ask followup Who calls it?
+<
+To start a new conversation, press `<leader>aq` from a source buffer.
+
 ==============================================================================
 COMMANDS AND KEYS                                         *slop-ask-commands*
 
 :SlopAsk [question]                                                *:SlopAsk*
 :Slop ask [run] [question]                                        *:Slop-ask*
-        Ask now, or open the input field without arguments. Starting a new
-        question cancels the previous one and replaces its answer.
+        Ask now, or open the input field without arguments. Like `<leader>aq`,
+        continue the conversation in the answer split and start fresh in
+        other buffers. Submitting a question cancels any pending request.
+:Slop ask followup [question]                            *:Slop-ask-followup*
+        Continue the last conversation from anywhere in the same project.
+        Omit the question to open the input field.
 :Slop ask cancel
         Stop the search, language server lookup or model request.
 :Slop ask open
-        Reopen the last answer.
+        Reopen the conversation.
 :Slop ask quickfix
-        Open a new quickfix list of the answer's distinct references.
+        List distinct references from all displayed answers in quickfix.
 
 In the answer split:
+  a       Ask a follow-up question.
   <CR>    Jump to the reference under the cursor or the first on the line.
   ]r  [r  Next / previous reference.
   gq      Send references to quickfix. Use |:cnext| and |:cprevious|.
@@ -46,14 +57,21 @@ under |slop-project|. A missing parser or server is fine. For text search
 it uses ripgrep (`rg`) when available, otherwise a bounded Lua scan of
 project files. Results are excerpts and may be incomplete on large trees.
 
+Follow-ups use the original project, source buffer and cursor position.
+Ask refreshes the code context and sends up to four previous questions and
+answers, clipping long messages. This history stays in memory while the
+split is closed. Cancelled and failed questions are skipped. After changing
+configuration, start a new conversation from a source buffer.
+
 The model can request additional literal text searches, filename searches,
 LSP symbol or cursor definition lookups and numbered file excerpts.
-Each follow-up sends the question, earlier context and the tool result to
-the provider again. `max_tools = 0` limits slop to the initial request.
+Each lookup sends the current question, its context and the tool result to
+the provider again. The lookup budget resets for each question. Set
+`max_tools = 0` for one request per question.
 The tools never run model-supplied commands. Hidden paths, `node_modules`,
-blocked files and links outside the project are excluded. The question and
-snippets pass through |slop-secrets|. ACP agents have their own permissions
-and tools; review the caveats in |slop-ai-acp|.
+blocked files and links outside the project are excluded. Questions, answers
+and snippets pass through |slop-secrets|. ACP agents have their own
+permissions and tools; review the caveats in |slop-ai-acp|.
 
 ==============================================================================
 OPTIONS AND LUA API                                         *slop-ask-config*
@@ -65,8 +83,8 @@ Ask inherits |slop-ai|. Other defaults: >lua
       max_tokens = 2048,      -- API answer budget
       max_tools = 3,          -- additional lookups (0 to 8)
       keymaps = {
-        ask = "<leader>aq", jump = "<CR>", next = "]r", prev = "[r",
-        quickfix = "gq", close = "q",
+        ask = "<leader>aq", followup = "a", jump = "<CR>",
+        next = "]r", prev = "[r", quickfix = "gq", close = "q",
       },
     }
 <
@@ -75,6 +93,7 @@ highlights valid project paths. Lua: >lua
     local ask = require("slop").ask
     ask.ask()                       -- input field
     ask.ask("Where is the clock?")  -- direct
+    ask.followup("Who calls it?")   -- omit the question to prompt
     -- ask.cancel(), ask.open(), ask.quickfix()
 <
  vim:tw=78:ts=8:noet:ft=help:norl:

@@ -148,6 +148,145 @@ describe("Slop Ask", function()
     assert.equal(src, qf[2].bufnr)
   end)
 
+  it("continues from the split with redacted exchanges, live context and a fresh lookup budget", function()
+    require("slop").setup({
+      ask = { api = { url = srv.url, model = "test", api_key = false }, max_tools = 1 },
+    })
+    local second = "It returns the value at `main.lua:2`."
+    answers = {
+      '{"tool":"search","query":"read_time"}',
+      answer .. " " .. token,
+      '{"tool":"read","path":"lib/my clock.lua","line":2}',
+      second,
+      "Third answer",
+    }
+    vim.cmd("SlopAsk " .. question .. " " .. token)
+    wait_for(answer)
+    local buf = api.nvim_get_current_buf()
+    assert.matches("a follow%-up", vim.wo.winbar)
+    api.nvim_buf_set_lines(src, 1, 2, false, { "  return 43" })
+    h.write(root .. "/lib/my clock.lua", "-- time\nfunction clock()\n  return new_time()\nend\n")
+    vim.cmd.cd(root .. "/lib")
+    h.feed("a")
+    assert.equal("slopprompt", vim.bo.filetype)
+    h.feed("iWhy?<CR>")
+    wait_for(second)
+    assert.equal(buf, api.nvim_get_current_buf())
+    assert.equal(second, api.nvim_get_current_line())
+    assert.falsy(displayed():find(token, 1, true))
+    local messages = vim.json.decode(srv.requests[4].body).messages
+    assert.equal(6, #messages)
+    assert.same({ role = "user", content = "Question: " .. question .. " <redacted>" }, messages[2])
+    assert.same({ role = "assistant", content = answer .. " <redacted>" }, messages[3])
+    assert.matches("Question: Why%?", messages[4].content)
+    assert.matches("Cursor: main.lua:2:3", messages[4].content)
+    assert.matches("return 43", messages[4].content)
+    assert.matches("return new_time", messages[6].content)
+    assert.falsy(srv.requests[4].body:find("read_time", 1, true))
+
+    h.feed("[r")
+    assert.matches("my clock.lua", api.nvim_get_current_line())
+    h.feed("]r")
+    assert.equal(second, api.nvim_get_current_line())
+    vim.cmd("SlopAsk What about main.lua:1?")
+    wait_for("Third answer")
+    messages = vim.json.decode(srv.requests[5].body).messages
+    assert.equal("Question: Why?", messages[4].content)
+    assert.equal(second, messages[5].content)
+    h.feed("gq")
+    assert.equal(2, #vim.fn.getqflist()) -- only answers contribute references
+  end)
+
+  it("allows explicit follow-ups after a jump or close and starts fresh from source", function()
+    answers = { answer, "Second answer", "Third answer", "Fresh answer" }
+    vim.cmd("Slop ask followup why?")
+    assert.matches("No completed answer", notes[#notes])
+    vim.cmd("SlopAsk " .. question)
+    wait_for(answer)
+    h.feed("<CR>")
+    assert.equal(root .. "/lib/my clock.lua", api.nvim_buf_get_name(0))
+    vim.cmd("Slop ask followup Who calls it?")
+    wait_for("Second answer")
+    local messages = vim.json.decode(srv.requests[2].body).messages
+    assert.equal(answer, messages[3].content)
+    assert.matches("Who calls it", messages[4].content)
+    assert.matches("Cursor: main.lua:2:3", messages[4].content)
+    h.feed("q")
+    require("slop").ask.followup("Why?")
+    wait_for("Third answer")
+    assert.equal("Second answer", vim.json.decode(srv.requests[3].body).messages[5].content)
+    h.feed("q")
+    vim.cmd("Slop ask Another question")
+    wait_for("Fresh answer")
+    assert.equal("Fresh answer", displayed())
+    assert.equal(2, #vim.json.decode(srv.requests[4].body).messages)
+  end)
+
+  it("keeps the last completed answer through cancelled and failed follow-ups", function()
+    answers = { answer, false, "  ", "Finally answered" }
+    vim.cmd("SlopAsk " .. question)
+    wait_for(answer)
+    h.feed("a")
+    h.feed("<C-c>")
+    assert.equal(answer, displayed())
+    vim.cmd("Slop ask followup pending")
+    assert(http.wait(function()
+      return #srv.requests == 2
+    end))
+    vim.cmd("Slop ask cancel")
+    wait_for("cancelled")
+    assert.truthy(displayed():find(answer, 1, true))
+    vim.cmd("Slop ask followup failed")
+    wait_for("empty answer")
+    h.feed("<leader>aq")
+    h.feed("iTry again<CR>")
+    wait_for("Finally answered")
+    local messages = vim.json.decode(srv.requests[4].body).messages
+    assert.equal(4, #messages)
+    assert.equal(answer, messages[3].content)
+    assert.matches("Try again", messages[4].content)
+    assert.falsy(displayed():find("cancelled", 1, true))
+  end)
+
+  it("refuses follow-ups across projects, blocked buffers and configuration changes", function()
+    vim.cmd("SlopAsk " .. question)
+    wait_for(answer)
+    h.feed("q")
+    h.write(root .. "/.env", "private\n")
+    vim.cmd.edit(root .. "/.env")
+    vim.cmd("Slop ask followup why?")
+    assert.matches("blocked", notes[#notes])
+    local other = h.tmpdir("other")
+    vim.fn.mkdir(other .. "/.git", "p")
+    vim.cmd.edit(other .. "/app.lua")
+    vim.cmd("Slop ask followup why?")
+    assert.matches("different project", notes[#notes])
+    vim.cmd("Slop ask open")
+    require("slop").setup({ ask = { api = { url = srv.url, model = "different", api_key = false } } })
+    vim.cmd("Slop ask followup why?")
+    assert.matches("Configuration changed", notes[#notes])
+    assert.equal(1, #srv.requests)
+    assert.equal(answer, displayed())
+  end)
+
+  it("bounds replay to four recent exchanges and clips large answers", function()
+    answers = { "First", "Second " .. ("x"):rep(9000), "Third", "Fourth", "Fifth", "Sixth\nMore detail" }
+    for i = 1, 6 do
+      local expected = answers[1]:sub(1, 5)
+      vim.cmd("SlopAsk Question " .. i)
+      wait_for(expected)
+    end
+    local messages = vim.json.decode(srv.requests[6].body).messages
+    assert.equal(10, #messages)
+    assert.equal("Question: Question 2", messages[2].content)
+    assert.matches("…$", messages[3].content)
+    assert.equal("Fifth", messages[9].content)
+    assert.falsy(displayed():find("First", 1, true))
+    vim.cmd.redraw()
+    assert.equal("Sixth", api.nvim_get_current_line())
+    assert.equal("More detail", vim.fn.getline(vim.fn.line("w$")))
+  end)
+
   it("uses the original cursor for LSP definitions and filters locations outside this project", function()
     local params
     local outside = h.tmpdir("elsewhere") .. "/outside.lua"
@@ -258,7 +397,9 @@ describe("Slop Ask", function()
   end)
 
   it("uses the same project context with ACP and closes the session", function()
-    local agent, log = mock.agent({ turns = { { { thought = "hidden" }, { chunk = answer } } } })
+    local agent, log = mock.agent({
+      turns = { { { thought = "hidden" }, { chunk = answer } }, { { chunk = "More detail" } } },
+    })
     require("slop").setup({ ask = { provider = "acp", acp = agent } })
     vim.cmd("Slop ask " .. question)
     wait_for(answer)
@@ -273,6 +414,13 @@ describe("Slop Ask", function()
     assert.equal(src, api.nvim_get_current_buf())
     vim.cmd("Slop ask open")
     assert.equal(answer, api.nvim_get_current_line())
+    vim.cmd("Slop ask Why?")
+    wait_for("More detail")
+    local prompt = log.received("session/prompt")[2].params.prompt[1].text
+    assert.truthy(prompt:find("Question: " .. question, 1, true))
+    assert.truthy(prompt:find("assistant:\n" .. answer, 1, true))
+    assert.truthy(prompt:find("Question: Why?", 1, true))
+    assert.falsy(prompt:find("hidden", 1, true))
   end)
 
   it("can cancel before submit or while waiting and reports empty answers", function()

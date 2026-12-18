@@ -57,6 +57,16 @@ local function clip(s, bytes)
   return context.take_head({ s }, bytes)[1] .. "…"
 end
 
+--- Replay redacted questions and final answers, with a byte limit even for long ACP responses.
+function M.messages(history)
+  local messages = {}
+  for _, turn in ipairs(history) do
+    messages[#messages + 1] = { role = "user", content = "Question: " .. clip(turn.question, 2000) }
+    messages[#messages + 1] = { role = "assistant", content = clip(turn.answer, 8000) }
+  end
+  return messages
+end
+
 local function lines(job, rel)
   local path = M.path(job.root, rel)
   local stat = path and vim.uv.fs_stat(path)
@@ -364,11 +374,17 @@ function M.run(job, call, cb)
   local q = call.query
   if call.tool == "read" then
     local rel = call.path
-    local source = job.allowed[rel] and lines(job, rel)
+    -- A follow-up can refer to an earlier search hit. Recheck its path and read its live text.
+    local known = job.allowed[rel]
+    for _, turn in ipairs(job.history) do
+      known = known or turn.allowed[rel]
+    end
+    local source = known and lines(job, rel)
     local start = tonumber(call.line) or 1
     if not source or start < 1 or start > #source or start ~= math.floor(start) then
       return cb("Unavailable path or line. Use a project path found by the tools.")
     end
+    job.allowed[rel] = true
     return cb(excerpt(rel, source, start, start + 59))
   elseif call.tool == "definition" then
     return M.lsp(job, nil, cb)

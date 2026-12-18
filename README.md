@@ -118,6 +118,8 @@ Press **`<leader>aq`**, type **Where is the implementation of the clock?** and p
 
 Ask searches the project and includes nearby code, Tree-sitter scope, diagnostics and LSP symbols when available. It can request additional read-only lookups. A response might say “The clock starts in `src/clock.lua:42:5`.” Press **Enter** on that line to jump to line 42, column 5. Use `]r` / `[r` to move between references, `gq` to open them in quickfix, and `q` to close. `:Slop ask open` brings the answer back.
 
+Press **`a`** in the answer split to ask a follow-up like **Who calls it?** After jumping to code or closing the split, use `:Slop ask followup Who calls it?` in the same project. Ask includes up to four previous exchanges. To start fresh, run `:SlopAsk` or press `<leader>aq` from a source buffer.
+
 ### nvim-cmp users
 
 nvim-cmp maps its keys over slop's: a key both map (`<C-y>`, `<C-n>`, `<C-p>`, `<C-e>`) runs cmp's mapping first and reaches slop only when cmp passes it on (with cmp's preset: `<C-y>` and `<C-e>` while the menu is closed, `<C-n>` and `<C-p>` never). To let slop's ghost text go first, wrap your cmp mappings:

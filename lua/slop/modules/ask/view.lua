@@ -7,7 +7,7 @@ local ns = require("slop.core.util").ns("ask")
 local log = require("slop.core.log").scope("ask")
 local answer
 
-local function references(root, lines)
+local function references(root, lines, row_offset)
   local refs = {}
   for row, line in ipairs(lines) do
     local offset = 1
@@ -25,7 +25,7 @@ local function references(root, lines)
       local rel = line:sub(b + 1, b + 1) == "`" and prefix:match("`([^`]+)$") or prefix:match("([^%s`'\"%(%)*<>|]+)$")
       lnum, col = tonumber(lnum), tonumber(col) or 1
       if rel and lnum > 0 and lnum < 2 ^ 31 and col > 0 and col < 2 ^ 31 and tools.path(root, rel) then
-        refs[#refs + 1] = { rel = rel, lnum = lnum, col = col, row = row, first = a - #rel - 1, last = b }
+        refs[#refs + 1] = { rel = rel, lnum = lnum, col = col, row = row_offset + row, first = a - #rel - 1, last = b }
       end
       offset = b + 1
     end
@@ -33,13 +33,37 @@ local function references(root, lines)
   return refs
 end
 
-function M.open(origin)
+local function split(text)
+  return vim.split(text:gsub("\r\n", "\n"), "\n", { plain = true })
+end
+
+local function add_question(lines, question)
+  for _, line in ipairs(split(question)) do
+    lines[#lines + 1] = "> " .. line
+  end
+  lines[#lines + 1] = ""
+end
+
+function M.open(origin, question)
+  local question_row = 1
   if origin then
-    answer = { origin = origin, refs = {} }
+    answer = { origin = origin, refs = {}, prefix = {} }
+    -- Keep a single answer at the top. On follow-up, quote the questions and link only the answers.
+    if #origin.history > 0 then
+      for _, turn in ipairs(origin.history) do
+        add_question(answer.prefix, turn.question)
+        local lines = split(turn.answer)
+        vim.list_extend(answer.refs, references(origin.root, lines, #answer.prefix))
+        vim.list_extend(answer.prefix, lines)
+        answer.prefix[#answer.prefix + 1] = ""
+      end
+      question_row = #answer.prefix + 1
+      add_question(answer.prefix, question)
+    end
   elseif not answer or not scratch.find("ask") then
     return log.notify("No answer yet", vim.log.levels.INFO)
   end
-  local buf, win = scratch.open("ask", {
+  local buf = scratch.open("ask", {
     layout = "split",
     size = 0.4,
     filetype = "markdown",
@@ -50,23 +74,24 @@ function M.open(origin)
   answer.buf = buf
   require("slop.core.keymaps").apply_buf("ask", buf)
   if origin then
-    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
     local keys = require("slop.config").get("ask").keymaps
     local hints = { " Slop Ask" }
-    for _, action in ipairs({ "jump", "next", "quickfix", "close" }) do
+    for _, action in ipairs({ "followup", "jump", "next", "quickfix", "close" }) do
       if keys[action] and keys[action] ~= "" then
-        hints[#hints + 1] = keys[action]:gsub("%%", "%%%%") .. " " .. action
+        local label = action == "followup" and "follow-up" or action
+        hints[#hints + 1] = keys[action]:gsub("%%", "%%%%") .. " " .. label
       end
     end
     scratch.set_winbar(buf, table.concat(hints, "  ·  "))
-    scratch.set_lines(buf, { "Searching the project…" })
-    api.nvim_win_set_cursor(win, { 1, 0 })
+    M.show("Searching the project…")
+    -- Leave room below the cursor for the answer, even after a long exchange.
+    vim.fn.winrestview({ topline = question_row, lnum = #answer.prefix + 1, col = 0 })
   end
   return buf
 end
 
-function M.origin()
-  if answer and api.nvim_get_current_buf() == answer.buf then
+function M.origin(anywhere)
+  if answer and (anywhere or api.nvim_get_current_buf() == answer.buf) and scratch.find("ask") == answer.buf then
     return answer.origin
   end
 end
@@ -75,13 +100,14 @@ function M.show(text, final)
   if not answer or not api.nvim_buf_is_loaded(answer.buf) then
     return
   end
-  local lines = vim.split(text:gsub("\r\n", "\n"), "\n", { plain = true })
-  scratch.set_lines(answer.buf, lines)
+  local lines = split(text)
+  api.nvim_buf_clear_namespace(answer.buf, ns, 0, -1)
+  scratch.set_lines(answer.buf, vim.list_extend(vim.list_slice(answer.prefix), lines))
   if final then
-    answer.refs = references(answer.origin.root, lines)
-    for _, r in ipairs(answer.refs) do
-      api.nvim_buf_set_extmark(answer.buf, ns, r.row - 1, r.first, { end_col = r.last, hl_group = "SlopAskReference" })
-    end
+    vim.list_extend(answer.refs, references(answer.origin.root, lines, #answer.prefix))
+  end
+  for _, r in ipairs(answer.refs) do
+    api.nvim_buf_set_extmark(answer.buf, ns, r.row - 1, r.first, { end_col = r.last, hl_group = "SlopAskReference" })
   end
 end
 
