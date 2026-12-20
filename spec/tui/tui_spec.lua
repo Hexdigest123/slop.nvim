@@ -133,6 +133,59 @@ local function count(s, needle)
 end
 
 describe("tui", function()
+  it("command filters the list and leaves an editable :! until a second Enter", function()
+    local dir = h.tmpdir("tui-command")
+    local command = "printf 'café  <CR>' > result"
+    h.write(dir .. "/.nvim/commands.txt", "git status\n" .. command .. "\n")
+    with_tui(dir, function(t)
+      t:lua([[require("slop").setup({ ai = false, ui = { picker = "builtin" } })]])
+      t:keys(":Slop command<CR>")
+      local ok, s = t:wait_screen(function(screen)
+        return screen:find("git status", 1, true) and screen:find(command, 1, true)
+      end)
+      assert(ok, "missing project commands:\n" .. s)
+      t:keys("prnf<CR>")
+      ok, s = t:wait_screen(function(screen)
+        return screen:find(":!" .. command, 1, true) ~= nil
+      end)
+      assert(ok, "missing command line:\n" .. s)
+      assert.equal("!" .. command, t:lua("return vim.fn.getcmdline()"))
+      assert.is_nil(h.read(dir .. "/result"))
+      t:keys(".edited<CR>")
+      assert(wait(3000, function()
+        return h.read(dir .. "/result.edited") == "café  <CR>"
+      end), "the edited command did not run:\n" .. t:screen())
+      assert.is_nil(h.read(dir .. "/result"))
+    end)
+  end)
+
+  it("command cancels at either step and leaves the next : prompt empty", function()
+    local dir = h.tmpdir("tui-cancel")
+    h.write(dir .. "/.nvim/commands.txt", "echo test > result\n")
+    with_tui(dir, function(t)
+      t:lua([[require("slop").setup({ ai = false, ui = { picker = "builtin" } })]])
+      for _, select_first in ipairs({ false, true }) do
+        t:keys("<Bslash>!")
+        assert(t:wait_screen(function(s)
+          return s:find("Project commands", 1, true) ~= nil
+        end))
+        if select_first then
+          t:keys("<CR>")
+          assert(t:wait_screen(function(s)
+            return s:find(":!echo test > result", 1, true) ~= nil
+          end))
+        end
+        t:keys("<Esc>:")
+        assert(wait(3000, function()
+          return t:lua("return vim.fn.getcmdtype()") == ":"
+        end))
+        assert.equal("", t:lua("return vim.fn.getcmdline()"))
+        t:keys("<Esc>")
+        assert.is_nil(h.read(dir .. "/result"))
+      end
+    end)
+  end)
+
   it("cloak masks secrets in closed folds and in diff-mode folds", function()
     local dir = h.tmpdir("tui-fold")
     local lines = {}

@@ -1,0 +1,41 @@
+*slop-command.txt*  Saved shell commands for the current project
+
+:Slop command edit                                       *:Slop-command-edit*
+        Open `<root>/.nvim/commands.txt` for the current buffer's project
+        (|slop-project|). Add, remove or reorder commands and use |:write|
+        to save. Write one command per line, leaving off the `:!` prefix: >
+
+            # Checks
+            git diff --check
+            npm test
+            npm run build
+<
+        Blank lines and lines whose first non-blank character is `#` are
+        ignored. Keep the file and its directory local to the project;
+        slop refuses symbolic links at either path.
+
+:Slop command [pick]                      *:Slop-command* *:Slop-command-pick*
+        Open the picker with `<leader>!` in Normal mode or run this command.
+        Each invocation reads the saved file. Type to filter the commands.
+        In the built-in picker, use <C-n> and <C-p> to move and <Esc> to
+        cancel. The picker follows `ui.picker` (|slop-config|).
+
+        Press <CR> to put the selection on the command line, for example
+        `:!npm test`. Review it, especially in a project you just cloned.
+        You can edit the command, press <Esc> to cancel, or press <CR>
+        again to run it with |:!| in Neovim's current working directory.
+        Normal |:!| expansions apply: use `\%`, `\#` and `\!` for literal
+        percent, hash and exclamation marks.
+
+Configuration and Lua API                                *slop-command-config*
+
+Defaults (use `pick = false` to disable the key, see |slop-keymaps|): >lua
+    require("slop").setup({
+      command = { enabled = true, keymaps = { pick = "<leader>!" } },
+    })
+<
+The mapping is `<Plug>(slop-command-pick)`. From Lua: >lua
+    require("slop").command.edit()
+    require("slop").command.pick()
+<
+ vim:tw=78:ts=8:noet:ft=help:norl:

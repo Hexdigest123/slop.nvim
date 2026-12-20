@@ -17,6 +17,7 @@ CONTENTS                                                       *slop-contents*
  11. Writing a module ........................................ |slop-module|
  12. Modules
       term ................................................... |slop-term|
+      command ............................................... |slop-command|
       cloak .................................................. |slop-cloak|
       ask ...................................................... |slop-ask|
       complete ............................................... |slop-complete|
@@ -198,8 +199,8 @@ file is being read fires right after that read.
 
 The project root is found with `vim.fs.root()` and `project.root_markers`,
 falling back to the current directory. `<root>/.nvim/` holds project files:
-hand-written ones (`commit.md`, `rules.md`) and generated state in
-`<root>/.nvim/state/`. slop keeps `state/` ignored in `.nvim/.gitignore`
+hand-written files (`commit.md`, `rules.md`, `commands.txt`) and generated
+state in `<root>/.nvim/state/`. slop ignores `state/` in `.nvim/.gitignore`
 whenever it writes state. A `.nvim/.gitignore`, `state/` or `state/<module>`
 that is a symbolic link is not followed: the first is replaced by a regular
 file, the others are refused (a cloned repository could point them at your
@@ -311,6 +312,12 @@ fired the event (the file is still read).
 TERM                                                               *slop-term*
 
 Toggled float/split terminal. See |slop-term.txt|.
+
+------------------------------------------------------------------------------
+COMMAND                                                         *slop-command*
+
+Search project shell commands and put one on the |:!| command line.
+See |slop-command.txt|.
 
 ------------------------------------------------------------------------------
 CLOAK                                                             *slop-cloak*

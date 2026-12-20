@@ -41,6 +41,13 @@ return {
     },
   },
 
+  command = {
+    cmd = true,
+    keys = {
+      pick = { mode = "n", lhs = "<leader>!", desc = "slop: pick a shell command" },
+    },
+  },
+
   cloak = {
     events = { "BufReadPre", "BufNewFile", "FileType fzf", "User TelescopePreviewerLoaded" },
     provides = { "secrets" },

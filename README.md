@@ -16,6 +16,7 @@ My fun plugin where I just add slop features instead of relying on unmaintained 
 | `rest`     | Run requests from any `.http` file in the project                | `:h slop-rest`       |
 | `cloak`    | Mask secrets on screen and keep them away from the AI            | `:h slop-cloak`      |
 | `term`     | Floating terminal                                                | `:h slop-term`       |
+| `command`  | Search saved project commands and edit them on the `:!` line     | `:h slop-command`    |
 | `marks`    | Per-project file marks to jump between (like harpoon)            | `:h slop-marks`      |
 | `todo`     | Highlight and list TODO/FIX/HACK comments                        | `:h slop-todo`       |
 | `progress` | LSP and AI progress in a corner float (like fidget)              | `:h slop-progress`   |
@@ -45,7 +46,19 @@ Save this in your plugin configuration:
 return { "hexdigest123/slop.nvim", opts = { ai = false } }
 ```
 
-`ai = { enabled = false }` does the same and lets you keep provider settings. Both disable Ask, Complete, Commit, Edit, Doc and REST's AI actions. The HTTP client, terminal, marks, TODOs, cloak, context and LSP progress still work. `:Slop modules enable` cannot override the switch.
+`ai = { enabled = false }` does the same and lets you keep provider settings. Both disable Ask, Complete, Commit, Edit, Doc and REST's AI actions. The HTTP client, terminal, project commands, marks, TODOs, cloak, context and LSP progress still work. `:Slop modules enable` cannot override the switch.
+
+### Project shell commands
+
+Run `:Slop command edit` to open `.nvim/commands.txt` in the current project. Save one command per line:
+
+```text
+git status --short
+npm run build
+npm test
+```
+
+Press `<leader>!` or run `:Slop command` and type to search. Press **Enter** to put the selection on the command line, for example `:!npm test`. Review or edit it, then press **Enter** again to run it or **Esc** to cancel.
 
 ### Choose an AI provider
 
