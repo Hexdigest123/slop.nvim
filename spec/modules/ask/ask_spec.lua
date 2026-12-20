@@ -9,6 +9,10 @@ describe("Slop Ask", function()
   local question = "Where is the implementation of the clock?"
   local answer = "See `lib/my clock.lua:2:10` for the implementation."
 
+  local function delta(text)
+    return http.sse({ choices = { { delta = { content = text } } } })
+  end
+
   local function displayed()
     local buf = require("slop.core.ui.scratch").find("ask")
     return buf and table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n") or ""
@@ -40,7 +44,9 @@ describe("Slop Ask", function()
     h.write(root .. "/lib/my clock.lua", "-- time\nfunction clock()\n  return read_time()\nend\n")
     srv = http.start(function(_, res)
       local text = table.remove(answers, 1)
-      if text then
+      if type(text) == "function" then
+        text(res)
+      elseif text then
         res.json(200, { choices = { { message = { content = text } } } })
       else
         res.hang()
@@ -124,19 +130,27 @@ describe("Slop Ask", function()
     assert.equal("  return unix_now()", api.nvim_buf_get_lines(src, 1, 2, false)[1])
   end)
 
-  it("accepts command arguments, runs bounded follow-up searches and reads, and exports unique citations", function()
+  it("streams a single API answer and exports unique citations after completion", function()
     answers = {
-      '{"tool":"search","query":"read_time"}',
-      '```json\n{"tool":"read","path":"lib/my clock.lua","line":2}\n```',
-      answer .. " Also main.lua:2 and `main.lua:2`.",
+      function(res)
+        res.stream(200, {
+          delta("See `lib/my "),
+          delta("clock.lua:2:10` for the implementation."),
+          delta(" Also main.lua:2 and `main.lua:2`."),
+          http.sse("[DONE]"),
+        })
+      end,
     }
     vim.cmd("SlopAsk how does time work?")
-    wait_for(answer)
-    assert.equal(3, #srv.requests)
-    local body = vim.json.decode(srv.requests[3].body)
+    assert(http.wait(function()
+      return #require("slop.modules.ask.view").origin().history == 1
+    end))
+    assert.equal(answer .. " Also main.lua:2 and `main.lua:2`.", displayed())
+    assert.equal(1, #srv.requests)
+    local body = vim.json.decode(srv.requests[1].body)
+    assert.is_true(body.stream)
+    assert.falsy(body.messages[1].content:find('"tool"', 1, true))
     assert.matches("how does time work", body.messages[2].content)
-    assert.matches("my clock.lua:3:   return read_time", body.messages[4].content)
-    assert.matches("my clock.lua:4: end", body.messages[6].content)
     h.feed("]r")
     assert.equal(5, api.nvim_win_get_cursor(0)[2])
     h.feed("gq")
@@ -148,44 +162,22 @@ describe("Slop Ask", function()
     assert.equal(src, qf[2].bufnr)
   end)
 
-  it("runs lookups with a bare <invoke prefix or paired tags and replays just the JSON", function()
-    h.write(root .. "/types.lua", "---@class ModuleSpec\nlocal spec = {}\n")
-    local search = '{"tool":"search","query":"ModuleSpec"}'
-    local read = '{"tool":"read","path":"types.lua","line":2}'
-    local final = "ModuleSpec is defined in `types.lua:1`."
-    answers = { "<invoke\n" .. search, "<invoke>\n" .. read .. "\n</invoke>", final }
-    h.feed("<leader>aq")
-    h.feed("iWhere is this defined?<CR>")
-    wait_for(final)
-    assert.equal(final, displayed())
-    assert.equal(3, #srv.requests)
-    local messages = vim.json.decode(srv.requests[3].body).messages
-    assert.equal(search, messages[3].content)
-    assert.equal("Tool result:\ntypes.lua:1: ---@class ModuleSpec", messages[4].content)
-    assert.equal(read, messages[5].content)
-    assert.matches("types.lua:2: local spec", messages[6].content)
+  it("treats JSON and invoke tags as answer text without issuing more requests", function()
+    local json = '{"tool":"search","query":"slop.modules."}'
+    local examples = { json, "<invoke\n" .. json, "```json\n" .. json .. "\n```" }
+    answers = vim.list_slice(examples)
+    for i, example in ipairs(examples) do
+      vim.cmd("SlopAsk Show me an example")
+      wait_for(example)
+      assert.equal(i, #srv.requests)
+      assert.equal(example, displayed())
+      h.feed("q")
+    end
   end)
 
-  it("keeps an invocation example with surrounding prose in the answer", function()
-    local example = '<invoke>\n{"tool":"search","query":"ModuleSpec"}\n</invoke>\nThis requests a search.'
-    answers = { example }
-    vim.cmd("SlopAsk What does this example do?")
-    wait_for(example)
-    assert.equal(1, #srv.requests)
-  end)
-
-  it("continues from the split with redacted exchanges, live context and a fresh lookup budget", function()
-    require("slop").setup({
-      ask = { api = { url = srv.url, model = "test", api_key = false }, max_tools = 1 },
-    })
+  it("continues from the split with redacted exchanges and fresh project context", function()
     local second = "It returns the value at `main.lua:2`."
-    answers = {
-      '{"tool":"search","query":"read_time"}',
-      answer .. " " .. token,
-      '{"tool":"read","path":"lib/my clock.lua","line":2}',
-      second,
-      "Third answer",
-    }
+    answers = { answer .. " " .. token, second, "Third answer" }
     vim.cmd("SlopAsk " .. question .. " " .. token)
     wait_for(answer)
     local buf = api.nvim_get_current_buf()
@@ -195,20 +187,20 @@ describe("Slop Ask", function()
     vim.cmd.cd(root .. "/lib")
     h.feed("a")
     assert.equal("slopprompt", vim.bo.filetype)
-    h.feed("iWhy?<CR>")
+    h.feed("iWhy new_time?<CR>")
     wait_for(second)
     assert.equal(buf, api.nvim_get_current_buf())
     assert.equal(second, api.nvim_get_current_line())
     assert.falsy(displayed():find(token, 1, true))
-    local messages = vim.json.decode(srv.requests[4].body).messages
-    assert.equal(6, #messages)
+    local messages = vim.json.decode(srv.requests[2].body).messages
+    assert.equal(4, #messages)
     assert.same({ role = "user", content = "Question: " .. question .. " <redacted>" }, messages[2])
     assert.same({ role = "assistant", content = answer .. " <redacted>" }, messages[3])
-    assert.matches("Question: Why%?", messages[4].content)
+    assert.matches("Question: Why new_time%?", messages[4].content)
     assert.matches("Cursor: main.lua:2:3", messages[4].content)
     assert.matches("return 43", messages[4].content)
-    assert.matches("return new_time", messages[6].content)
-    assert.falsy(srv.requests[4].body:find("read_time", 1, true))
+    assert.matches("return new_time", messages[4].content)
+    assert.falsy(srv.requests[2].body:find("read_time", 1, true))
 
     h.feed("[r")
     assert.matches("my clock.lua", api.nvim_get_current_line())
@@ -216,8 +208,8 @@ describe("Slop Ask", function()
     assert.equal(second, api.nvim_get_current_line())
     vim.cmd("SlopAsk What about main.lua:1?")
     wait_for("Third answer")
-    messages = vim.json.decode(srv.requests[5].body).messages
-    assert.equal("Question: Why?", messages[4].content)
+    messages = vim.json.decode(srv.requests[3].body).messages
+    assert.equal("Question: Why new_time?", messages[4].content)
     assert.equal(second, messages[5].content)
     h.feed("gq")
     assert.equal(2, #vim.fn.getqflist()) -- only answers contribute references
@@ -248,19 +240,27 @@ describe("Slop Ask", function()
     assert.equal(2, #vim.json.decode(srv.requests[4].body).messages)
   end)
 
-  it("keeps the last completed answer through cancelled and failed follow-ups", function()
-    answers = { answer, false, "  ", "Finally answered" }
+  it("shows redacted API chunks while streaming and skips cancelled and failed follow-ups in history", function()
+    answers = {
+      answer,
+      function(res)
+        res.stream(200, { delta("Partial " .. token:sub(1, 16)), delta(token:sub(17)) }, { hang = true })
+      end,
+      "  ",
+      "Finally answered",
+    }
     vim.cmd("SlopAsk " .. question)
     wait_for(answer)
     h.feed("a")
     h.feed("<C-c>")
     assert.equal(answer, displayed())
     vim.cmd("Slop ask followup pending")
-    assert(http.wait(function()
-      return #srv.requests == 2
-    end))
+    wait_for("Partial <redacted>")
+    assert.falsy(displayed():find(token, 1, true))
+    assert.truthy(displayed():find(answer, 1, true))
     vim.cmd("Slop ask cancel")
     wait_for("cancelled")
+    assert.falsy(displayed():find("Partial", 1, true))
     assert.truthy(displayed():find(answer, 1, true))
     vim.cmd("Slop ask followup failed")
     wait_for("empty answer")
@@ -346,7 +346,7 @@ describe("Slop Ask", function()
     assert.falsy(srv.requests[1].body:find("outside.lua", 1, true))
   end)
 
-  it("searches live text without rg and enforces the tool budget", function()
+  it("searches live text without rg and respects a non-streaming API configuration", function()
     vim.fn.executable = function(name)
       if name == "rg" then
         return 0
@@ -357,14 +357,12 @@ describe("Slop Ask", function()
     vim.fn.bufload(buf)
     api.nvim_buf_set_lines(buf, 1, 2, false, { "function clock_live()" })
     require("slop").setup({
-      ask = { provider = "api", api = { url = srv.url, model = "test", api_key = false }, max_tools = 1 },
+      ask = { provider = "api", api = { url = srv.url, model = "test", api_key = false, stream = false } },
     })
-    answers = { '{"tool":"files","query":"clock"}', '{"tool":"search","query":"another"}' }
     vim.cmd("SlopAsk " .. question)
-    wait_for("lookup limit")
-    assert.equal(2, #srv.requests)
+    wait_for(answer)
+    assert.is_false(vim.json.decode(srv.requests[1].body).stream)
     assert.matches("function clock_live", srv.requests[1].body)
-    assert.matches("Tool result:\\nlib/my clock.lua", srv.requests[2].body)
   end)
 
   it("does not revive a cancelled lookup when a language server answers late", function()
@@ -389,7 +387,7 @@ describe("Slop Ask", function()
     assert.equal(src, api.nvim_get_current_buf())
   end)
 
-  it("redacts questions and results and refuses blocked, missing and out-of-root references and reads", function()
+  it("redacts questions and results and refuses blocked, missing and out-of-root references", function()
     h.write(root .. "/.env", "clock=do-not-send\n")
     h.write(root .. "/code.lua", "clock = '" .. token .. "'\n")
     h.write(root .. "/preview.lua", "clock = 'private'\n")
@@ -399,15 +397,11 @@ describe("Slop Ask", function()
     local outside = h.tmpdir("outside") .. "/outside.lua"
     h.write(outside, "clock = 'private'\n")
     assert(vim.uv.fs_symlink(outside, root .. "/link.lua"))
-    answers = {
-      '{"tool":"read","path":"link.lua"}',
-      "Result: `.env:1`, `link.lua:1`, `../outside.lua:1`, `missing.lua:1` and `code.lua:1`",
-    }
+    answers = { "Result: `.env:1`, `link.lua:1`, `../outside.lua:1`, `missing.lua:1` and `code.lua:1`" }
     vim.cmd("Slop ask clock " .. token)
     wait_for("Result:")
-    local body = srv.requests[2].body
+    local body = srv.requests[1].body
     assert.matches("<redacted>", body)
-    assert.matches("Unavailable path", body)
     for _, bad in ipairs({ token, "private", "do-not-send" }) do
       assert.falsy(body:find(bad, 1, true), body)
     end
@@ -419,7 +413,30 @@ describe("Slop Ask", function()
     vim.cmd.edit(root .. "/.env")
     vim.cmd("SlopAsk clock")
     assert.matches("blocked", notes[#notes])
-    assert.equal(2, #srv.requests)
+    assert.equal(1, #srv.requests)
+  end)
+
+  it("shows ACP answer chunks before the turn ends and leaves tools and thoughts to the agent", function()
+    local agent, log = mock.agent({
+      turns = { {
+        { thought = "hidden" },
+        { tool = { toolCallId = "1", kind = "search", title = "Looking up modules" } },
+        { chunk = "Modules live in " },
+        { chunk = "`lua/slop/modules/`." },
+        { wait_cancel = true },
+      } },
+    })
+    require("slop").setup({ ask = { provider = "acp", acp = agent } })
+    vim.cmd("SlopAsk where can i add a new module and where does the code go?")
+    wait_for("Modules live in `lua/slop/modules/`.")
+    assert.equal("Modules live in `lua/slop/modules/`.", displayed())
+    local prompt = log.received("session/prompt")[1].params.prompt[1].text
+    assert.falsy(prompt:find('"tool"', 1, true))
+    vim.cmd("Slop ask cancel")
+    wait_for("cancelled")
+    assert(mock.wait(function()
+      return #log.received("session/cancel") == 1
+    end))
   end)
 
   it("uses the same project context with ACP and closes the session", function()

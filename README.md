@@ -116,7 +116,9 @@ Run `:checkhealth slop` to check the selected providers. See `:h slop-ai` for ad
 
 Press **`<leader>aq`**, type **Where is the implementation of the clock?** and press **Enter**. Or run `:SlopAsk Where is the implementation of the clock?`.
 
-Ask searches the project and includes nearby code, Tree-sitter scope, diagnostics and LSP symbols when available. It can request additional read-only lookups. A response might say “The clock starts in `src/clock.lua:42:5`.” Press **Enter** on that line to jump to line 42, column 5. Use `]r` / `[r` to move between references, `gq` to open them in quickfix, and `q` to close. `:Slop ask open` brings the answer back.
+Ask searches the project and includes nearby code, Tree-sitter scope, diagnostics and LSP symbols when available. It sends one request per question and streams the answer into a Markdown split. ACP agents can use their own tools to inspect the project.
+
+A response might say “The clock starts in `src/clock.lua:42:5`.” Once the answer finishes, press **Enter** on that line to jump to line 42, column 5. Use `]r` / `[r` to move between references, `gq` to open them in quickfix, and `q` to close. `:Slop ask open` brings the answer back.
 
 Press **`a`** in the answer split to ask a follow-up like **Who calls it?** After jumping to code or closing the split, use `:Slop ask followup Who calls it?` in the same project. Ask includes up to four previous exchanges. To start fresh, run `:SlopAsk` or press `<leader>aq` from a source buffer.
 

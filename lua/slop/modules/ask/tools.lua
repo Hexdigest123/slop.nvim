@@ -79,14 +79,6 @@ local function lines(job, rel)
   end
 end
 
-local function excerpt(rel, source, first, last)
-  local out = {}
-  for i = first, math.min(#source, last) do
-    out[#out + 1] = ("%s:%d: %s"):format(rel, i, clip(source[i], 400))
-  end
-  return clip(table.concat(out, "\n"), 8000)
-end
-
 --- The cursor and buffer belong to the window where the question was asked, not the answer split.
 function M.editor(job)
   local buf, pos = job.buf, job.cursor
@@ -102,9 +94,6 @@ function M.editor(job)
   local rel = relative(job.root, path)
   if path ~= "" and not M.path(job.root, rel) then
     return ""
-  end
-  if rel then
-    job.allowed[rel] = true
   end
   rel = rel or "[unnamed]"
   local row = pos[1] - 1
@@ -218,7 +207,6 @@ local function scan(job, paths, terms, fallback, cb)
       local count = 0
       for n, line in ipairs(source or {}) do
         if matches(line, terms) then
-          job.allowed[rel] = true
           results[#results + 1] = ("%s:%d: %s"):format(rel, n, clip(line, 320))
           count = count + 1
           if count == 4 or #results == 24 then
@@ -302,7 +290,6 @@ local function locations(job, responses)
         local rel = relative(job.root, vim.uri_to_fname(uri))
         local path = M.path(job.root, rel)
         if path then
-          job.allowed[rel] = true
           local name = type(s.name) == "string" and s.name or "definition at cursor"
           results[#results + 1] = ("%s:%d: %s"):format(rel, line + 1, clip(secrets.redact_text(name, path), 150))
           if #results == 12 then
@@ -368,48 +355,6 @@ function M.lsp(job, query, cb)
     stop()
     cb("")
   end
-end
-
-function M.run(job, call, cb)
-  local q = call.query
-  if call.tool == "read" then
-    local rel = call.path
-    -- A follow-up can refer to an earlier search hit. Recheck its path and read its live text.
-    local known = job.allowed[rel]
-    for _, turn in ipairs(job.history) do
-      known = known or turn.allowed[rel]
-    end
-    local source = known and lines(job, rel)
-    local start = tonumber(call.line) or 1
-    if not source or start < 1 or start > #source or start ~= math.floor(start) then
-      return cb("Unavailable path or line. Use a project path found by the tools.")
-    end
-    job.allowed[rel] = true
-    return cb(excerpt(rel, source, start, start + 59))
-  elseif call.tool == "definition" then
-    return M.lsp(job, nil, cb)
-  end
-  if type(q) ~= "string" or not q:find("%S") or q:find("%c") or #q > 128 then
-    return cb("Expected a short literal query.")
-  end
-  if call.tool == "search" then
-    return M.search(job, { q }, cb)
-  elseif call.tool == "symbols" then
-    return M.lsp(job, q, cb)
-  elseif call.tool == "files" then
-    local found = {}
-    for _, rel in ipairs(context.files(job.root)) do
-      if matches(rel, { q }) and M.path(job.root, rel) then
-        job.allowed[rel] = true
-        found[#found + 1] = rel
-        if #found == 40 then
-          break
-        end
-      end
-    end
-    return cb(clip(table.concat(found, "\n"), 4000))
-  end
-  cb("Unknown tool.")
 end
 
 return M

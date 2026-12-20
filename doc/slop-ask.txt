@@ -7,11 +7,11 @@ An empty submission cancels. The input field has no persistent history.
 Example: >
     :SlopAsk Where is the implementation of the clock?
 <
-An answer in the `slop://ask` Markdown split might say: >
+The answer streams into the `slop://ask` Markdown split. For example: >
     The clock starts in `src/clock.lua:42:5`.
 <
-Press <CR> on that line to go to line 42, byte column 5 in the source
-window. The answer stays open. Cited paths are relative to the original
+Once the answer finishes, press <CR> on that line to go to line 42, byte
+column 5 in the source window. Cited paths are relative to the original
 project root, even after `:cd`. A reference has the form `path:line` or
 `path:line:column` (both 1-based). File names with spaces go in backticks.
 The model can make mistakes; check the cited code.
@@ -63,15 +63,14 @@ answers, clipping long messages. This history stays in memory while the
 split is closed. Cancelled and failed questions are skipped. After changing
 configuration, start a new conversation from a source buffer.
 
-The model can request additional literal text searches, filename searches,
-LSP symbol or cursor definition lookups and numbered file excerpts.
-Each lookup sends the current question, its context and the tool result to
-the provider again. The lookup budget resets for each question. Set
-`max_tools = 0` for one request per question.
-The tools never run model-supplied commands. Hidden paths, `node_modules`,
-blocked files and links outside the project are excluded. Questions, answers
-and snippets pass through |slop-secrets|. ACP agents have their own
-permissions and tools; review the caveats in |slop-ai-acp|.
+Ask sends one request per question. If the API doesn't stream, the answer
+appears when the request finishes. Ask treats the reply as text and never
+executes instructions from it. ACP agents can use their own tools during
+the request; review the permission caveats in |slop-ai-acp|.
+
+Ask excludes hidden paths, `node_modules`, blocked files and links outside
+the project from its search. Questions, answers and snippets pass through
+|slop-secrets|.
 
 ==============================================================================
 OPTIONS AND LUA API                                         *slop-ask-config*
@@ -81,7 +80,6 @@ Ask inherits |slop-ai|. Other defaults: >lua
       enabled = true,
       timeout = 60000,        -- ms per request
       max_tokens = 2048,      -- API answer budget
-      max_tools = 3,          -- additional lookups (0 to 8)
       keymaps = {
         ask = "<leader>aq", followup = "a", jump = "<CR>",
         next = "]r", prev = "[r", quickfix = "gq", close = "q",
