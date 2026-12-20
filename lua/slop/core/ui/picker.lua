@@ -387,6 +387,8 @@ local function pick_fzf(items, opts)
   end
 
   fzf.fzf_exec(contents, {
+    -- The hide profile runs the placeholder actions in place and never delivers the selection to fn_selected.
+    no_hide = true,
     prompt = (opts.prompt or "") .. "> ",
     winopts = {
       title = opts.title and (" " .. opts.title .. " ") or nil,

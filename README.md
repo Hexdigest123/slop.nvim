@@ -36,7 +36,9 @@ My fun plugin where I just add slop features instead of relying on unmaintained 
 return { "hexdigest123/slop.nvim" }
 ```
 
-Modules load on demand. With no AI settings, Edit uses `vibe-acp` and the other AI features use Mistral (`MISTRAL_API_KEY`). To choose one provider for everything, put one of the `ai` blocks below in `opts`. With `vim.pack`, pass the same options to `require("slop").setup({...})`.
+Modules load on demand. After updating Slop, restart Neovim to pick up new modules and shortcuts.
+
+With no AI settings, Edit uses `vibe-acp` and the other AI features use Mistral (`MISTRAL_API_KEY`). To choose one provider for everything, put one of the `ai` blocks below in `opts`. With `vim.pack`, pass the same options to `require("slop").setup({...})`.
 
 ### Use slop without AI
 

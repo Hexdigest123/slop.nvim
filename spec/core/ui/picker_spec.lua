@@ -578,6 +578,27 @@ describe("core.ui.picker", function()
       assert.equal("vsplit", got.action)
     end)
 
+    it("receives Enter via fn_selected even with fzf-lua's default hide profile", function()
+      local got
+      picker.pick({ "git status", "npm test" }, {
+        on_select = function(item)
+          got = item or "cancelled"
+        end,
+      })
+      -- The hide profile calls the action directly. Closing fzf normally delivers the indexed row.
+      local opts = captured.opts
+      opts.winopts.on_close()
+      if opts.no_hide or opts.no_resume then
+        opts.fn_selected({ "enter", captured.contents[2] })
+      else
+        opts.actions.enter({ captured.contents[2] })
+      end
+      wait_for(function()
+        return got ~= nil
+      end)
+      assert.equal("npm test", got)
+    end)
+
     it("esc cancels with on_select(nil)", function()
       local calls = 0
       local got = "unset"
