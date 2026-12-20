@@ -148,6 +148,32 @@ describe("Slop Ask", function()
     assert.equal(src, qf[2].bufnr)
   end)
 
+  it("runs lookups with a bare <invoke prefix or paired tags and replays just the JSON", function()
+    h.write(root .. "/types.lua", "---@class ModuleSpec\nlocal spec = {}\n")
+    local search = '{"tool":"search","query":"ModuleSpec"}'
+    local read = '{"tool":"read","path":"types.lua","line":2}'
+    local final = "ModuleSpec is defined in `types.lua:1`."
+    answers = { "<invoke\n" .. search, "<invoke>\n" .. read .. "\n</invoke>", final }
+    h.feed("<leader>aq")
+    h.feed("iWhere is this defined?<CR>")
+    wait_for(final)
+    assert.equal(final, displayed())
+    assert.equal(3, #srv.requests)
+    local messages = vim.json.decode(srv.requests[3].body).messages
+    assert.equal(search, messages[3].content)
+    assert.equal("Tool result:\ntypes.lua:1: ---@class ModuleSpec", messages[4].content)
+    assert.equal(read, messages[5].content)
+    assert.matches("types.lua:2: local spec", messages[6].content)
+  end)
+
+  it("keeps an invocation example with surrounding prose in the answer", function()
+    local example = '<invoke>\n{"tool":"search","query":"ModuleSpec"}\n</invoke>\nThis requests a search.'
+    answers = { example }
+    vim.cmd("SlopAsk What does this example do?")
+    wait_for(example)
+    assert.equal(1, #srv.requests)
+  end)
+
   it("continues from the split with redacted exchanges, live context and a fresh lookup budget", function()
     require("slop").setup({
       ask = { api = { url = srv.url, model = "test", api_key = false }, max_tools = 1 },

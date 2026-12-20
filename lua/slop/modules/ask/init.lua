@@ -13,7 +13,7 @@ The clock is implemented in `src/time/clock.lua:42:5`.
 Prefer definitions over usages. Only cite locations you verified. If evidence is insufficient, say so.
 Do not use absolute paths, URLs, ranges, or Markdown links for citations. Never edit files or run commands.]]
 
-local instructions = [[For more evidence you may reply with JUST ONE JSON object instead of an answer:
+local instructions = [[For more evidence you may reply with one raw JSON object (no tags, code fences or prose):
 {"tool":"search","query":"literal text"} to search the project case-insensitively
 {"tool":"files","query":"part of a filename"} to find project paths
 {"tool":"read","path":"src/time.lua","line":12} to read up to 60 lines at a known project path
@@ -72,11 +72,15 @@ local function finish(job, text, failed)
 end
 
 local function tool_call(text)
-  local json = text:match("^```%w*%s*\n(.-)\n```$") or text
+  -- Some models emit only the opening "<invoke" prefix. Require the lookup to fill the whole reply.
+  local json = text:match("^```%w*%s*\n(.-)\n```$")
+    or text:match("^<invoke>?%s*({.*})%s*</invoke>$")
+    or text:match("^<invoke>?%s*({.*})$")
+    or text
   if json:sub(1, 1) == "{" then
     local ok, call = pcall(vim.json.decode, json)
     if ok and type(call) == "table" and type(call.tool) == "string" then
-      return call
+      return call, json
     end
   end
 end
@@ -115,14 +119,14 @@ local function send(job, context)
       if text == "" then
         return finish(job, "The model returned an empty answer.", true)
       end
-      local call = tool_call(text)
+      local call, json = tool_call(text)
       if not call then
         return finish(job, text)
       elseif remaining == 0 then
         return finish(job, "The model did not answer within the lookup limit.", true)
       end
       job.turn = job.turn + 1
-      table.insert(job.messages, { role = "assistant", content = redact(text) })
+      table.insert(job.messages, { role = "assistant", content = redact(json) })
       view().show(("Checking the project… (%d/%d)"):format(job.turn, job.cfg.max_tools))
       require("slop.modules.ask.tools").run(job, call, function(result)
         send(job, "Tool result:\n" .. (result ~= "" and result or "No results available."))
