@@ -28,7 +28,7 @@ local PROTOCOL = {
     "How to answer:",
     "- You may read files and search the project for context. Do NOT edit, create, delete or move files and do NOT",
     "  run commands: the editor rejects such requests and applies your answer itself.",
-    "- Reply with the complete new text of the region inside exactly one block:",
+    "- Reply with the complete new text of the region inside exactly one block. Keep the slop: prefix on both tags:",
     "<slop:replacement>",
     "(new text of the region)",
     "</slop:replacement>",
@@ -42,7 +42,7 @@ local PROTOCOL = {
     "How to answer:",
     "- You may read files and search the project for context. Do NOT edit, create, delete or move files and do NOT",
     "  run commands: the editor rejects such requests.",
-    "- Reply with the complete resulting code inside exactly one block (no code fences inside):",
+    "- Reply with the complete code in exactly one block, without code fences. Keep the slop: prefix on both tags:",
     "<slop:replacement>",
     "(the code)",
     "</slop:replacement>",
@@ -176,6 +176,7 @@ function M.refine(instruction, sink, buf)
       "",
       "Reply again with the complete new text for the ORIGINAL region (as given in the first message) inside",
       "exactly one <slop:replacement>...</slop:replacement> block, following the same rules.",
+      "Keep the slop: prefix on both tags.",
     }, "\n")
   end
   return { acp.text(text) }, text

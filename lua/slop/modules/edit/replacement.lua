@@ -26,36 +26,48 @@ function M.unfence(s)
   return s
 end
 
+--- Some agents drop "slop:" from the close. Accept that at the end of the block
+--- or at the start of a line followed by whitespace, so a quoted tag stays in the code.
+local function closing_tag(block)
+  local full = block:find(M.CLOSE, 1, true)
+  local short = block:match("\n[ \t]*()</replacement>%s") or block:find("</replacement>%s*$")
+  if not short or (full and full < short) then
+    return full
+  end
+  -- An XML element named "replacement" needs an unambiguous outer close.
+  local xml = block:find("<replacement[%s>]")
+  if xml and xml < short then
+    return full
+  end
+  -- Prefer a full close unless it is mentioned in prose on the short close's line.
+  if full and block:sub(short, full):find("\n", 1, true) then
+    return full
+  end
+  return short
+end
+
 --- Content of the last complete replacement block.
 ---@param text string
 ---@param keep_fence? boolean              keep a code fence that wraps the whole block (the region is one)
 ---@return string? content, string? err  err = "unterminated" when an opening tag has no closing tag
 function M.from_tag(text, keep_fence)
+  local _, open_end = text:find(M.OPEN, 1, true)
+  if not open_end then
+    return nil
+  end
   local last
-  local pos = 1
-  while true do
-    local s, e = text:find(M.OPEN, pos, true)
-    if not s then
-      break
+  while open_end do
+    -- A new opener supersedes an unclosed one (often a mention in prose).
+    local next_start, next_end = text:find(M.OPEN, open_end + 1, true)
+    local block = text:sub(open_end + 1, next_start and next_start - 1 or -1)
+    local close = closing_tag(block)
+    if close then
+      last = block:sub(1, close - 1)
     end
-    local cs, ce = text:find(M.CLOSE, e + 1, true)
-    -- the tag mentioned in prose before the real block: use the innermost open tag
-    local s2, e2 = text:find(M.OPEN, e + 1, true)
-    while cs and s2 and s2 < cs do
-      e = e2
-      s2, e2 = text:find(M.OPEN, e + 1, true)
-    end
-    if not cs then
-      if not last then
-        return nil, "unterminated"
-      end
-      break
-    end
-    last = text:sub(e + 1, cs - 1)
-    pos = ce + 1
+    open_end = next_end
   end
   if not last then
-    return nil
+    return nil, "unterminated"
   end
   last = strip_edges(last)
   return keep_fence and last or M.unfence(last)

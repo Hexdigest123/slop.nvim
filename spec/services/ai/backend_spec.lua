@@ -96,11 +96,9 @@ describe("shared AI settings", function()
   it("runs edit over HTTP, including a follow-up on the original region and rejecting the diff", function()
     srv = http.start(function(req, res)
       local body = vim.json.decode(req.body)
-      local code = #body.messages == 1 and "return 2" or "return 3"
-      res.json(
-        200,
-        { content = { { type = "text", text = "<slop:replacement>\n" .. code .. "\n</slop:replacement>" } } }
-      )
+      local answer = #body.messages == 1 and "I increased it.\n\n<slop:replacement>\nreturn 2\n</replacement>"
+        or "<slop:replacement>\nreturn 3\n</slop:replacement>"
+      res.json(200, { content = { { type = "text", text = answer } } })
     end)
     local keys = 0
     slop.setup({

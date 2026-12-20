@@ -103,6 +103,26 @@ describe("edit module (mock ACP agent)", function()
     diff.list(buf)[1]:accept_all()
   end)
 
+  it("reviews the last complete replacement when a short closing tag spans streamed chunks", function()
+    setup({
+      turns = {
+        {
+          { chunk = "<slop:replacement>\nshort int g = 12;\n</replacement> I added NAND and NOR.\n\n" },
+          { chunk = "<slop:replacement>\nshort int g = 53;\n</repl" },
+          { chunk = "acement>" },
+        },
+      },
+    })
+    local buf = open("mask.c", "short int g = 0;\n")
+    edit.start({ lines = { 0, 0 }, instruction = "change the mask" })
+    assert.truthy(wait_review(buf))
+    assert.same({ "short int g = 53;" }, lines(buf))
+    diff.list(buf)[1]:accept_all()
+    assert.equal("accepted", done[1].result)
+    vim.cmd("silent undo")
+    assert.same({ "short int g = 0;" }, lines(buf))
+  end)
+
   it("rejects edit permissions with the agent's optionId and falls back to the rejected diff", function()
     local path = h.tmpdir("p") .. "/ignored"
     setup({

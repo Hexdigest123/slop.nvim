@@ -14,6 +14,38 @@ describe("edit replacement protocol", function()
       assert.equal("  a\n  b", R.from_tag(msg))
     end)
 
+    it("accepts a missing slop: prefix on the closing tag and keeps the last complete answer", function()
+      local first = "<slop:replacement>\nshort int g = 12;\n</replacement> I added NAND and NOR."
+      local code = 'short int g = 53;\n  printf("NOR 0b%08b\\n", ~(g | h) & 0xFF);'
+      local second = "<slop:replacement>\n" .. code .. "\n</replacement> "
+      assert.equal("short int g = 12;", R.from_tag(first))
+      assert.same({ code, "tag" }, { R.extract(first .. "\n\n" .. second, { old_text = "short int g = 0;" }) })
+      assert.equal(code, R.from_tag("<slop:replacement>old</slop:replacement>\n" .. second))
+      assert.equal(code, R.from_tag(second .. "\n<slop:replacement>\ncut off"))
+    end)
+
+    it("accepts a short close at the end or before an explanation mentioning the full close", function()
+      assert.equal("inline", R.from_tag("<slop:replacement>inline</replacement>"))
+      assert.equal("x", R.from_tag("<slop:replacement>\r\nx\r\n  </replacement>\r\n"))
+      assert.equal("x", R.from_tag("<slop:replacement>\nx\n</replacement> I closed with </slop:replacement>."))
+    end)
+
+    it("preserves literal replacement tags in code and still requires an opening slop: tag", function()
+      local xml = "<replacement>value</replacement>\n<other/>"
+      assert.equal(xml, R.from_tag("<slop:replacement>\n" .. xml .. "\n</slop:replacement>"))
+      assert.is_nil(R.from_tag(xml))
+      for _, partial in ipairs({
+        'print("</replacement>")',
+        'print("</replacement> is a tag")',
+        '<replacement id="1">\nvalue\n</replacement>\n<other',
+        "x\n</replacement",
+      }) do
+        local t, err = R.from_tag("<slop:replacement>\n" .. partial)
+        assert.is_nil(t)
+        assert.equal("unterminated", err)
+      end
+    end)
+
     it("unwraps a fence that wraps the whole block, keeps empty blocks", function()
       assert.equal("x = 1", R.from_tag("<slop:replacement>\n```lua\nx = 1\n```\n</slop:replacement>"))
       assert.equal("", R.from_tag("<slop:replacement>\n</slop:replacement>"))

@@ -277,8 +277,11 @@ Replacement-text protocol:
   agent would read the file with its own tools, unredacted. Edits, moves and
   deletes of blocked files are always rejected.
 - The prompt asks for exactly one `<slop:replacement>...</slop:replacement>`
-  block containing the new region text. When the answer mentions the tag in
-  its prose, the block that is actually closed is used.
+  block containing the new region text. Slop uses the last complete block,
+  ignoring any earlier mention of the opening tag in prose. Slop also accepts
+  `</replacement>` at the end of the answer or on a new line before a short
+  explanation. If the code contains a `<replacement>` element, the full
+  `</slop:replacement>` closing tag is required.
 - Permission requests: `read`, `search`, `fetch`, `think` tools are allowed;
   `edit`, `delete`, `move`, `execute` and anything else are rejected, always
   with the agent's own option id. Configure with `edit.permissions.allow`.
