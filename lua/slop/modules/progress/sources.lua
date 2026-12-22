@@ -5,6 +5,7 @@ local M = {}
 
 local api = vim.api
 local store = require("slop.modules.progress.store")
+local spinner = require("slop.core.ui.spinner")
 
 local cfg ---@type table
 local on_change = function(_) end
@@ -18,13 +19,6 @@ local STATUS = { running = "running", success = "success", failed = "failed", ca
 ---@return boolean
 local function ignored(group)
   return vim.tbl_contains(cfg.ignore, group)
-end
-
----@param item slop.progress.Item
----@param t number
----@return boolean
-local function recent(item, t)
-  return item.status == "running" and math.abs(t - item.started) <= cfg.dedupe_ms
 end
 
 --- Key part of an LSP progress token / a message id: both are `integer | string`, and 1 is not "1".
@@ -116,18 +110,6 @@ end
 
 -- Native progress messages ----------------------------------------------------------------------------
 
----@param ai_key string
----@param native slop.progress.Item
-local function merge(ai_key, native)
-  local ai = store.get(ai_key)
-  if not ai then
-    return
-  end
-  linked[ai.ai_id] = native.key
-  native.ai_id, native.detail = ai.ai_id, ai.detail
-  store.remove(ai_key)
-end
-
 ---@param ev {match?: string, data?: vim.event.progress.data}
 function M.native(ev)
   local d = ev.data
@@ -139,47 +121,64 @@ function M.native(ev)
     return
   end
   local text = type(d.text) == "table" and table.concat(d.text) or tostring(d.text or "")
+  local title = type(d.title) == "string" and d.title ~= "" and d.title or nil
   local fields = {
     origin = "native",
     group = source,
-    title = type(d.title) == "string" and d.title or "",
+    title = title,
     message = text,
+    progress_id = type(d.id) == "string" and d.id or nil,
   }
   local key = "native:" .. token(d.id)
   local status = STATUS[d.status] or "running"
-  if source == "nvim" then
-    -- Neovim's own messages come from synchronous code (a file write): the window cannot be drawn before the
-    -- operation is over, and one that fails sends no final message (E212: "running" for good). Only the final
-    -- state is a task.
-    if status == "running" then
+  if source == "nvim" and status == "running" then
+    -- Synchronous file I/O cannot draw until it finishes. A failed :write (E212) may never send a final.
+    return
+  end
+  local old = store.get(key)
+  if status == "cancel" and (not old or old.status ~= "running" or d.text == nil or spinner.is_active(d.id)) then
+    -- A UI can request cancellation even when the owner cannot or will not cancel. A slop spinner removes
+    -- itself from the active set before echoing its actual final status.
+    return
+  end
+  if old and old.status ~= "running" then
+    -- A late cancel or an identical final is a duplicate. Different results with the same ID are new tasks,
+    -- as is every Neovim write (even if the file, line count and byte count did not change).
+    if
+      source ~= "nvim"
+      and old.group == source
+      and old.status == status
+      and store.now() - old.finished < cfg.linger
+      and (not title or old.title == store.single_line(title))
+      and (text == "" or old.message == store.single_line(text))
+    then
       return
     end
-    local old = store.get(key)
-    if old and old.status ~= "running" then
-      store.remove(key) -- the same id while the last one lingers (the next :w): a new task, not a second finish
+    store.remove(key)
+    old = nil
+  end
+  if not old and source == "slop" and fields.progress_id then
+    -- The AI event may have arrived first, including when a spinner was scheduled from a fast event.
+    local ai = store.find(function(i)
+      return i.origin == "ai" and i.status == "running" and i.progress_id == d.id
+    end)
+    if ai then
+      linked[ai.ai_id] = key
+      fields.ai_id, fields.detail = ai.ai_id, ai.detail
+      store.remove(ai.key)
     end
   end
-  local created = false
   if status == "running" then
-    fields.percent = (type(d.percent) == "number" and d.percent > 0) and percentage(d.percent) or nil
-    local item
-    item, created = store.update(key, fields)
-    if created and source == "slop" then
-      local t = item.started
-      local ai = store.find(function(i)
-        return i.origin == "ai" and recent(i, t)
-      end)
-      if ai then
-        merge(ai.key, item)
-      end
-    end
+    local item = store.update(key, fields)
+    -- 0.12 supplies 0 for an unknown percentage; 0.13 leaves it unset.
+    item.percent = (type(d.percent) == "number" and d.percent > 0) and percentage(d.percent) or nil
   else
     if text == "" then
       fields.message = nil
     end
     store.finish(key, status, fields)
   end
-  local now = status ~= "running" or created
+  local now = status ~= "running" or not old
   if source == "nvim" then
     -- Neovim's own messages (bufwrite: '"f" 4L, 116B written') still sit in IObuff during the autocmd and
     -- nvim_buf_set_lines reuses IObuff ("'replacement string' item"), so drawing now clobbers the echo
@@ -193,7 +192,7 @@ end
 
 -- AI requests -------------------------------------------------------------------------------------
 
----@param d {id: integer, kind: string, provider?: string, model?: string, source?: string}
+---@param d {id: integer, kind: string, provider?: string, model?: string, source?: string, progress_id?: string}
 function M.ai_started(d)
   if not require("slop.config").ai_enabled() then
     return
@@ -208,13 +207,11 @@ function M.ai_started(d)
     end
   end
   local detail = table.concat(parts, " · ")
-  local t = store.now()
-  local native = store.find(function(i)
-    return i.origin == "native" and i.group == "slop" and not i.ai_id and recent(i, t)
-  end)
-  if native then
+  local progress_id = type(d.progress_id) == "string" and d.progress_id ~= "" and d.progress_id or nil
+  local native = progress_id and store.get("native:" .. token(progress_id))
+  if native and native.group == "slop" and native.status == "running" and not native.ai_id then
     linked[d.id] = native.key
-    native.ai_id, native.detail = d.id, detail
+    store.update(native.key, { ai_id = d.id, detail = detail })
     return
   end
   store.update("ai:" .. d.id, {
@@ -223,6 +220,8 @@ function M.ai_started(d)
     title = d.source or "ai",
     message = detail,
     ai_id = d.id,
+    ai_kind = d.kind,
+    progress_id = progress_id,
     detail = detail,
   })
   on_change(true)
@@ -233,17 +232,57 @@ function M.ai_finished(d)
   if type(d) ~= "table" or type(d.id) ~= "number" then
     return
   end
-  if linked[d.id] then
-    linked[d.id] = nil
+  local key = linked[d.id] or "ai:" .. d.id
+  linked[d.id] = nil
+  local item = store.get(key)
+  if not item or item.ai_id ~= d.id or item.status ~= "running" then
     return
   end
-  local key = "ai:" .. d.id
-  if not store.get(key) then
-    return
+  if item.progress_id and d.error == "cancelled" then
+    spinner.transport_cancelled(item.progress_id)
+  end
+  if item.origin == "native" then
+    return -- the spinner owns the final message
   end
   local status = d.error == nil and "success" or (d.error == "cancelled" and "cancel" or "failed")
   store.finish(key, status, d.error and status == "failed" and { message = d.error } or nil)
   on_change(true)
+end
+
+--- Prefer the spinner's owner so it can also clean up local state. Fall back
+--- to the linked AI handle while its transport is still running.
+---@param item slop.progress.Item
+---@return string?
+function M.cancel_id(item)
+  if item.status ~= "running" then
+    return nil
+  end
+  if item.progress_id and spinner.can_cancel(item.progress_id, item.group) then
+    return item.progress_id
+  end
+  if
+    item.ai_id
+    and (item.origin == "ai" or linked[item.ai_id] == item.key)
+    and require("slop.config").ai_enabled()
+    and type(require("slop.services.ai").cancel) == "function"
+  then
+    return tostring(item.ai_id)
+  end
+end
+
+--- Never synthesize a final event: a cancellation can be refused, ignored, or race with completion.
+---@param item slop.progress.Item
+---@param id string
+---@return boolean
+function M.cancel(item, id)
+  if store.get(item.key) ~= item or M.cancel_id(item) ~= id then
+    return false
+  end
+  if id == item.progress_id and spinner.can_cancel(id, item.group) then
+    return spinner.cancel(id)
+  end
+  local ok, dispatched = pcall(require("slop.services.ai").cancel, item.ai_id)
+  return ok and dispatched == true
 end
 
 -- 'messagesopt' -----------------------------------------------------------------------------------
@@ -297,6 +336,21 @@ function M.suppressing()
   return mopt ~= nil
 end
 
+--- 'messagesopt' is global: with an ignore list we cannot suppress only the groups the window covers.
+function M.sync_echo()
+  if not cfg then
+    return
+  end
+  M.suppress_echo(
+    cfg.suppress_echo
+      and cfg.sources.native
+      and cfg.linger > 0
+      and #cfg.ignore == 0
+      and vim.fn.getcmdwintype() == ""
+      and require("slop.modules.progress.view").visible()
+  )
+end
+
 -- Lifecycle ---------------------------------------------------------------------------------------
 
 --- Does the config (still) track a task? `ignore` and `sources` may change with a later setup().
@@ -310,7 +364,7 @@ local function tracked(item)
   elseif item.origin == "native" then
     return cfg.sources.native and not (cfg.sources.lsp and vim.tbl_contains(cfg.lsp_mirror_sources, item.group))
   end
-  return true
+  return require("slop.config").ai_enabled() and cfg.sources.ai[item.ai_kind]
 end
 
 ---@param c table             merged module config
@@ -322,15 +376,13 @@ function M.configure(c)
       store.remove(item.key)
     end
   end
-  M.suppress_echo(c.suppress_echo)
+  M.sync_echo()
 end
 
 --- Create the autocmds (in augroup "slop.progress", where the registry replays the lazy-load trigger).
----@param c table
 ---@param changed fun(now: boolean?)  called after the store changed (now = an item appeared/finished)
 ---@param ui fun()             re-layout (VimResized / TabEnter / 'laststatus' / 'cmdheight')
-function M.start(c, changed, ui)
-  M.configure(c)
+function M.start(changed, ui)
   on_change = changed
   local util = require("slop.core.util")
   local group = util.augroup("progress")
@@ -357,26 +409,34 @@ function M.start(c, changed, ui)
   })
   au({ "VimResized", "TabEnter" }, { desc = "slop: progress layout", callback = ui })
   au("OptionSet", { pattern = { "laststatus", "cmdheight" }, desc = "slop: progress layout", callback = ui })
-  -- a UI attaching after startup (--embed, --remote-ui) or the last one leaving decides whether to echo
-  au({ "UIEnter", "UILeave" }, {
+  -- The progress float cannot open in the command-line window. Let native
+  -- messages through even when they finish and expire before the user leaves.
+  au("CmdwinEnter", {
+    desc = "slop: progress in the command-line window",
+    callback = function()
+      M.suppress_echo(false)
+    end,
+  })
+  au({ "UIEnter", "UILeave", "CmdwinLeave" }, {
     desc = "slop: progress echo",
     callback = function()
-      vim.schedule(function() -- the UI list is final on the next tick
+      vim.schedule(function() -- the UI list and cmdwin state are final on the next tick
         if #ids > 0 then -- not stopped meanwhile
-          M.suppress_echo(cfg.suppress_echo)
+          M.sync_echo()
         end
       end)
     end,
   })
 end
 
---- Delete the autocmds (only ours: core.ui.spinner shares the augroup) and restore 'messagesopt'.
+--- Delete our autocmds and restore 'messagesopt'. The spinner's own cancel listener stays active.
 function M.stop()
   for _, id in ipairs(ids) do
     pcall(api.nvim_del_autocmd, id)
   end
   ids, linked = {}, {}
   on_change = function(_) end
+  cfg = nil
   M.suppress_echo(false)
 end
 

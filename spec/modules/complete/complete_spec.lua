@@ -28,7 +28,11 @@ describe("complete module", function()
       elseif r.html then
         res.send(200, "<html><body>Sign in</body></html>", { ["Content-Type"] = "text/html" })
       elseif body.stream then
-        res.stream(200, sse_fim(r), { delay = r.delay or 2 })
+        local chunks = sse_fim(r)
+        if r.hang then
+          table.remove(chunks) -- no [DONE]: wait for the client timeout
+        end
+        res.stream(200, chunks, { delay = r.delay or 2, hang = r.hang })
       else
         res.json(200, { choices = { { message = { content = table.concat(r) } } } })
       end
@@ -95,6 +99,21 @@ describe("complete module", function()
 
   local function lines()
     return api.nvim_buf_get_lines(buf, 0, -1, false)
+  end
+
+  local function health_report()
+    local orig, out = vim.health, {}
+    vim.health = setmetatable({}, {
+      __index = function(_, kind)
+        return function(msg, advice)
+          out[#out + 1] = kind .. ": " .. tostring(msg) .. " " .. vim.inspect(advice)
+        end
+      end,
+    })
+    local ok, err = pcall(require("slop.modules.complete").health)
+    vim.health = orig
+    assert(ok, err)
+    return table.concat(out, "\n")
   end
 
   before_each(function()
@@ -271,6 +290,40 @@ describe("complete module", function()
     end)
   end)
 
+  it("a timeout's partial is never cached, even if an alternative succeeds before retrying", function()
+    responses = {
+      { "compute(alpha, be", hang = true },
+      { "complete()" },
+      { "partial(", hang = true },
+      { "alternative()" },
+      { "fresh()" },
+    }
+    setup({ complete = { timeout = 500 } })
+    local c = require("slop").complete
+    local finished = {}
+    require("slop.core.events").on("complete", "RequestFinished", function(d)
+      finished[#finished + 1] = d.ok
+    end)
+    open({ "local x = " })
+    insert(function()
+      wait_ghost("compute(alpha, be", true)
+      assert.is_true(c.trigger())
+      wait_ghost("complete()", true)
+      assert.is_true(c.trigger()) -- a successful retry can be reused
+      assert.equal("complete()", text())
+    end)
+    open({ "local y = " })
+    insert(function()
+      wait_ghost("partial(", true)
+      assert.is_true(c.next())
+      wait_ghost("alternative()", true)
+      assert.is_true(c.trigger())
+      wait_ghost("fresh()", true)
+    end)
+    assert.same({ false, true, false, true, true }, finished)
+    assert.equal(5, #srv.requests)
+  end)
+
   it("gates: blocked files, vim.b.completion=false, excluded filetypes, mid-line text, auto toggle", function()
     setup()
     open({ "TOKEN=" }, ".env", "sh")
@@ -315,6 +368,43 @@ describe("complete module", function()
     local body = vim.json.decode(srv.requests[1].body)
     assert.are.same({ "\n\n", "\n" }, body.stop)
     assert.equal(")", body.suffix)
+  end)
+
+  it("normalizes the initial newline of an inline chat reply in both the preview and final insertion", function()
+    responses = { { "\n", ", b", ")", "\nextra", delay = 70 }, { "\r\n, c)\nextra" } }
+    setup({ ai = { providers = { mock = { kind = "chat" } } } })
+    open({ "count(a)" })
+    api.nvim_win_set_cursor(0, { 1, 7 })
+    insert(function()
+      wait_ghost(", b")
+      assert.equal("loading", engine.status(buf).state)
+      wait_ghost(", b", true)
+      assert.is_true(engine.accept())
+    end, "i")
+    assert.same({ "count(a, b)" }, lines())
+    local slop = require("slop")
+    local opts = vim.deepcopy(slop.config.raw())
+    opts.complete.stream = false
+    slop.setup(opts)
+    open({ "count(a)" })
+    api.nvim_win_set_cursor(0, { 1, 7 })
+    insert(function()
+      wait_ghost(", c", true)
+      assert.is_true(engine.accept())
+    end, "i")
+    assert.same({ "count(a, c)" }, lines())
+  end)
+
+  it("accepting a streamed body leaves the existing else branch intact", function()
+    responses = { { "count(a)", "\n  else\n    c()", "\n  end" } }
+    setup({ ai = { providers = { mock = { kind = "chat" } } } })
+    open({ "  if a then", "    local n = ", "  else", "    b()", "  end" })
+    api.nvim_win_set_cursor(0, { 2, 0 })
+    insert(function()
+      wait_ghost("count(a)", true)
+      assert.is_true(engine.accept())
+    end)
+    assert.same({ "  if a then", "    local n = count(a)", "  else", "    b()", "  end" }, lines())
   end)
 
   it("does not trigger over another owner's ghost text (commit)", function()
@@ -385,6 +475,8 @@ describe("complete module", function()
     assert.equal(1, #got.items)
     assert.equal("from_engine", got.items[1].insertText)
     assert.equal("from_engine", got.items[1].label)
+    assert.same({ line = 0, character = 4 }, got.items[1].textEdit.range.start)
+    assert.same(got.items[1].textEdit.range.start, got.items[1].textEdit.range["end"])
     assert.is_true(got.isIncomplete)
   end)
 
@@ -414,6 +506,151 @@ describe("complete module", function()
     assert.equal("menu_item\nsecond", got.items[1].insertText)
   end)
 
+  it("cmp inserts repeated punctuation at the exact UTF-16 request position, including after non-BMP text", function()
+    responses = { { ":string name;" }, { ":string name;" } }
+    setup({ complete = { frontend = "cmp" } })
+    local src = require("slop.modules.complete.cmp").source.new()
+    assert.equal("utf-16", src:get_position_encoding_kind())
+    for _, case in ipairs({ { "std:", 4 }, { "🌍ü std:", 8 } }) do
+      local prefix, units = unpack(case)
+      open({ "// comment", prefix }, "main.cpp", "cpp")
+      insert(function()
+        local cursor = { line = 1, character = units, row = 2, col = #prefix + 1 }
+        local ctx = { bufnr = buf, cursor = cursor, cursor_line = prefix, option = { reason = "manual" } }
+        local edit
+        src:complete({ context = ctx }, function(res)
+          edit = res.items[1].textEdit
+        end)
+        cursor.character = 0 -- the source must have captured the position before dispatch
+        assert(vim.wait(2000, function()
+          return edit ~= nil
+        end))
+        local pos = { line = 1, character = units }
+        assert.same({ newText = ":string name;", range = { start = pos, ["end"] = pos } }, edit)
+        local immediate
+        src:complete({ context = { bufnr = buf } }, function(res)
+          immediate = res.items[1].textEdit
+        end)
+        assert.same(edit, immediate)
+        vim.lsp.util.apply_text_edits({ edit }, buf, src:get_position_encoding_kind())
+      end, "GA")
+      assert.same({ "// comment", prefix .. ":string name;" }, lines())
+    end
+    assert.equal(2, #srv.requests)
+  end)
+
+  it("manual cmp completion in both only reads the ghost; a switch to virtualtext retires the source", function()
+    responses = { { "once()", delay = 30 } }
+    local src, removed
+    package.loaded["cmp"] = {
+      register_source = function(_, s)
+        src = s
+        return 15
+      end,
+      unregister_source = function(id)
+        removed = id
+      end,
+    }
+    setup({ complete = { frontend = "both", cache = false } })
+    local slop = require("slop")
+    open({ "local x = " })
+    local function ask()
+      local result
+      src:complete({ context = { bufnr = buf, option = { reason = "manual" } } }, function(res)
+        result = res.items
+      end)
+      return result
+    end
+    insert(function()
+      assert.is_true(slop.complete.trigger())
+      assert.same({}, ask()) -- waiting for the first chunk
+      wait_ghost("once()", true)
+      assert.equal("once()", ask()[1].insertText)
+    end)
+    local opts = vim.deepcopy(slop.config.raw())
+    opts.complete.frontend = "virtualtext"
+    opts.complete.condition = function()
+      return false
+    end
+    slop.setup(opts)
+    assert.equal(15, removed)
+    assert.is_false(src:is_available())
+    insert(function()
+      assert.same({}, ask())
+      vim.wait(40)
+    end)
+    assert.equal(1, #srv.requests)
+  end)
+
+  it("switching away from cmp also cancels a late registration", function()
+    setup({ complete = { frontend = "cmp" } })
+    local slop = require("slop")
+    local opts = vim.deepcopy(slop.config.raw())
+    opts.complete.frontend = "virtualtext"
+    slop.setup(opts)
+    local count = 0
+    package.loaded["cmp"] = {
+      register_source = function()
+        count = count + 1
+      end,
+    }
+    api.nvim_exec_autocmds("User", { pattern = "CmpReady", modeline = false })
+    assert.equal(0, count)
+  end)
+
+  it("manual cmp-only completion bypasses the auto condition and buffer toggle", function()
+    responses = { { "manual()" } }
+    local src
+    package.loaded["cmp"] = {
+      register_source = function(_, s)
+        src = s
+      end,
+    }
+    setup({ complete = {
+      frontend = "cmp",
+      condition = function()
+        return false
+      end,
+    } })
+    open({ "local y = " })
+    vim.b[buf].slop_complete = false
+    insert(function()
+      local got
+      local function ask(reason)
+        got = nil
+        src:complete({ context = { bufnr = buf, option = { reason = reason } } }, function(res)
+          got = res.items
+        end)
+      end
+      ask("auto")
+      assert.same({}, got)
+      ask("manual")
+      assert(vim.wait(2000, function()
+        return got ~= nil
+      end))
+      assert.equal("manual()", got[1].insertText)
+      assert.is_false(engine.visible(buf))
+    end)
+    assert.equal(1, #srv.requests)
+  end)
+
+  it("typing past a pending cmp request settles the callback once without stale items", function()
+    responses = { { "stale" } }
+    setup({ complete = { frontend = "cmp" } })
+    local src = require("slop.modules.complete.cmp").source.new()
+    local replies = {}
+    open({ "local x = " })
+    insert(function()
+      src:complete({ context = { bufnr = buf, option = { reason = "manual" } } }, function(res)
+        replies[#replies + 1] = res.items
+      end)
+      type_text("z")
+      assert.equal("idle", engine.status(buf).state)
+      vim.wait(40)
+    end)
+    assert.same({ {} }, replies)
+  end)
+
   it("missing API key: one notification, no request, never throws", function()
     vim.uv.os_unsetenv("NOPE_KEY")
     setup({ ai = { providers = { mock = { api_key = "NOPE_KEY" } } } })
@@ -435,7 +672,7 @@ describe("complete module", function()
 
   it("commands, api and health", function()
     h.source_plugin()
-    setup()
+    setup({ ai = { providers = { fim = { kind = "fim", model = "example", url = "http://127.0.0.1:9" } } } })
     local c = require("slop")
     assert.is_true(c.complete.is_enabled())
     vim.cmd("Slop complete disable")
@@ -448,12 +685,166 @@ describe("complete module", function()
     vim.cmd("Slop complete provider fim")
     assert.equal("fim", c.complete.status().provider)
     assert.are.same(
-      { "acp", "api", "chat", "fim", "mock" },
+      { "acp", "api", "fim", "mock" },
       require("slop.core.commands").complete("", "Slop complete provider ", 23)
     )
     local spec = require("slop.modules.complete")
     local ok = pcall(spec.health)
     assert.is_true(ok)
+  end)
+
+  it("sources reports only packed context, survives InsertLeave and cache hits, and never starts a request", function()
+    h.source_plugin()
+    responses = { { "suggestion_text" } }
+    setup({
+      complete = {
+        context = { neighbors = true, recent_edits = true, ring = true, diagnostics = true, budget = 4000 },
+        condition = function()
+          return api.nvim_get_mode().mode == "i"
+        end,
+      },
+    })
+    local slop = require("slop")
+    local c = slop.complete
+    local dir = h.tmpdir("provenance")
+    vim.fn.mkdir(dir .. "/.git", "p")
+    local function file(name, contents)
+      h.write(dir .. "/" .. name, contents .. "\n")
+      vim.cmd.edit(vim.fn.fnameescape(dir .. "/" .. name))
+      return api.nvim_get_current_buf()
+    end
+    local neighbor = file("lib/helper.lua", "local common_symbol = 'neighbor_text'")
+    local edit = file("notes.txt", "old_edit_text")
+    api.nvim_set_current_line("new_edit_text")
+    local ring = file("snippet.txt", "ring_text\nsecond_line\nthird_line")
+    file("oversize.lua", "local common_symbol = '" .. string.rep("x", 2000) .. "'")
+    buf = file("src/main.lua", "local result = common_symbol")
+    vim.diagnostic.set(api.nvim_create_namespace("complete.sources"), buf, {
+      { lnum = 0, col = 0, message = "private_diagnostic", severity = vim.diagnostic.severity.WARN },
+    })
+    local messages = {}
+    vim.notify = function(msg)
+      messages[#messages + 1] = msg
+    end
+    vim.cmd("Slop complete sources")
+    assert.matches("no completion sources", messages[#messages])
+    assert.same({}, c.sources())
+    assert.equal(0, #srv.requests)
+    local expected = {
+      { kind = "buffer", buf = buf, path = "src/main.lua" },
+      { kind = "diagnostics", buf = buf, path = "src/main.lua" },
+      { kind = "neighbor", buf = neighbor, path = "lib/helper.lua" },
+      { kind = "recent_edit", buf = edit, path = "notes.txt" },
+      { kind = "ring", buf = ring, path = "snippet.txt" },
+    }
+    insert(function()
+      wait_ghost("suggestion_text", true)
+      assert.same(expected, c.sources(buf))
+    end)
+    local prompt = vim.json.decode(srv.requests[1].body).prompt
+    for _, value in ipairs({ "neighbor_text", "new_edit_text", "ring_text", "private_diagnostic" }) do
+      assert.matches(value, prompt)
+    end
+    assert.falsy(prompt:find("oversize", 1, true))
+    assert.same(expected, c.sources())
+    c.sources()[1].path = "modified"
+    vim.cmd("Slop complete sources")
+    local msg = messages[#messages]
+    for _, entry in ipairs(expected) do
+      assert.truthy(msg:find(entry.path, 1, true), msg)
+    end
+    for _, private in ipairs({ dir, "common_symbol", "suggestion_text", "_text", "private_diagnostic", "oversize" }) do
+      assert.falsy(msg:find(private, 1, true), msg)
+    end
+    insert(function()
+      assert.is_true(c.trigger())
+      assert.equal("suggestion_text", text())
+      assert.same(expected, c.sources())
+    end)
+    assert.equal(1, #srv.requests)
+    slop.setup(vim.deepcopy(slop.config.raw()))
+    assert.same({}, c.sources())
+    assert.equal(1, #srv.requests)
+  end)
+
+  it("sources withholds credential-like names and invalidates renamed paths", function()
+    h.source_plugin()
+    responses = { { "ok()" } }
+    setup()
+    local c = require("slop").complete
+    local token = "ghp_" .. string.rep("A", 36)
+    open({ "local x = " }, token .. ".lua")
+    insert(function()
+      wait_ghost("ok()", true)
+    end)
+    assert.same({ { kind = "buffer", buf = buf } }, c.sources())
+    assert.falsy(srv.requests[1].body:find(token, 1, true))
+    local message
+    vim.notify = function(msg)
+      message = msg
+    end
+    vim.cmd("Slop complete sources")
+    assert.falsy(message:find(token, 1, true))
+    vim.cmd("silent file " .. vim.fn.fnameescape(h.tmpdir("rename") .. "/elsewhere.lua"))
+    assert.same({}, c.sources())
+    assert.equal(1, #srv.requests)
+  end)
+
+  it("uses a literal filename in sources and the prompt without expanding environment variables", function()
+    responses = { { "ok()" } }
+    setup()
+    vim.env.SLOP_SOURCE_TEST = "private_value"
+    local name = "$SLOP_SOURCE_TEST.lua"
+    open({ "local x = " }, name)
+    insert(function()
+      wait_ghost("ok()", true)
+    end)
+    local path = require("slop").complete.sources()[1].path
+    vim.env.SLOP_SOURCE_TEST = nil
+    assert.equal(name, path)
+    assert.truthy(srv.requests[1].body:find(name, 1, true))
+    assert.falsy(srv.requests[1].body:find("private_value", 1, true))
+  end)
+
+  it("rechecks contributing buffers before lazy alternatives and cache reuse", function()
+    responses = { { "original()" }, { "updated()" } }
+    setup({ complete = { context = { neighbors = true } } })
+    local c = require("slop").complete
+    local other = open({ "local shared_symbol = 'donor_marker'" }, "other.lua")
+    local dir = vim.fs.dirname(api.nvim_buf_get_name(other))
+    vim.cmd.edit(vim.fn.fnameescape(dir .. "/main.lua"))
+    buf = api.nvim_get_current_buf()
+    vim.bo.filetype = "lua"
+    api.nvim_set_current_line("local x = shared_symbol")
+    insert(function()
+      wait_ghost("original()", true)
+      assert.equal(other, c.sources()[2].buf)
+      vim.b[other].slop_complete = false
+      c.next()
+      assert.same({}, c.sources())
+      assert.is_false(c.is_visible())
+      assert.is_true(c.trigger())
+      wait_ghost("updated()", true)
+    end)
+    assert.equal(2, #srv.requests)
+    assert.matches("donor_marker", srv.requests[1].body)
+    assert.falsy(srv.requests[2].body:find("donor_marker", 1, true))
+  end)
+
+  it("rechecks the target after a request-started handler changes its effective path", function()
+    setup()
+    open({ "local x = " })
+    local slop = require("slop")
+    require("slop.core.events").on("complete", "RequestStarted", function()
+      slop.cloak.attach(buf, vim.fs.dirname(api.nvim_buf_get_name(buf)) .. "/.env")
+    end)
+    insert(function()
+      slop.complete.trigger()
+      vim.wait(40)
+      assert.equal("idle", slop.complete.status().state)
+      assert.same({}, slop.complete.sources())
+    end)
+    assert.equal(0, #srv.requests)
   end)
 
   local function wait_settled(n)
@@ -530,6 +921,29 @@ describe("complete module", function()
     assert.is_false(finished[1].ok)
     assert.equal("cancelled", finished[1].error)
     assert.is_true(finished[2].ok)
+  end)
+
+  it("an independent AI cancellation clears loading and finishes the completion exactly once", function()
+    responses = { { "partial", "_more", "_more", delay = 100 } }
+    setup()
+    local id, finished = nil, {}
+    local events = require("slop.core.events")
+    events.on("ai", "RequestStarted", function(d)
+      id = d.id
+    end)
+    events.on("complete", "RequestFinished", function(d)
+      finished[#finished + 1] = d.error
+    end)
+    open({ "local x = " })
+    insert(function()
+      wait_ghost("partial")
+      assert.is_true(require("slop.services.ai").cancel(id))
+      assert(vim.wait(1000, function()
+        return engine.status(buf).state == "idle"
+      end))
+      assert.is_false(engine.visible(buf))
+    end)
+    assert.same({ "cancelled" }, finished)
   end)
 
   it("<M-n> + a non-digit: the key goes back in front of pending typeahead, multibyte intact", function()
@@ -909,7 +1323,6 @@ describe("complete module", function()
   end)
 
   it("health never prints an api_key value that is not an env var name", function()
-    local orig = vim.health
     for _, pasted in ipairs({ "sk-live-PASTED0123456789abcdef", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY" }) do
       require("slop").setup({
         ai = {
@@ -919,21 +1332,24 @@ describe("complete module", function()
         },
         complete = { provider = "p" },
       })
-      local out = {}
-      vim.health = setmetatable({}, {
-        __index = function(_, kind)
-          return function(msg, advice)
-            out[#out + 1] = kind .. ": " .. tostring(msg) .. " " .. vim.inspect(advice)
-          end
-        end,
-      })
-      local ok, err = pcall(require("slop.modules.complete").health)
-      vim.health = orig
-      assert(ok, err)
-      local all = table.concat(out, "\n")
+      local all = health_report()
       assert.is_nil(all:find(pasted, 1, true), all)
       assert.matches(pasted:find("-", 1, true) and "environment variable NAME" or "named by api_key", all)
     end
+  end)
+
+  it("health uses runtime choices and the active ACP command after a rejected reload", function()
+    setup({ ai = { acp = { vim.v.progpath, "--headless" } } })
+    local slop = require("slop")
+    assert.matches("provider `mock`", health_report())
+    slop.complete.set_provider("acp")
+    assert.truthy(health_report():find(vim.v.progpath, 1, true))
+    slop.setup({ ai = { acp = { "unused-agent" } }, complete = { provider = "api", debounce = "oops" } })
+    local report = health_report()
+    assert.truthy(report:find(vim.v.progpath, 1, true))
+    assert.falsy(report:find("unused-agent", 1, true))
+    assert.matches("last valid settings", report)
+    assert.equal(0, #srv.requests)
   end)
 
   it("<C-c> leaves Insert mode without InsertLeave: the ghost goes away, a streaming request is cancelled", function()
@@ -1012,6 +1428,47 @@ describe("complete module", function()
     assert.equal(3, #srv.requests)
   end)
 
+  it("keeps the selected candidate when typing or accepting a word filters an earlier candidate", function()
+    responses = { { "return value" }, { "self.first()" }, { "self.second()" } }
+    setup({ complete = { candidates = 3 } })
+    open({ "  " })
+    local function select_second()
+      assert.is_true(engine.trigger(buf, { manual = true }))
+      assert(vim.wait(2000, function()
+        return #engine.items(buf) == 3
+      end))
+      assert.is_true(engine.next())
+      assert.equal("self.first()", text())
+    end
+    insert(function()
+      select_second()
+      assert.is_true(engine.accept_word())
+      assert.equal(".first()", text())
+      assert.equal(1, engine.status(buf).index)
+      assert.equal(2, engine.status(buf).total)
+      assert.is_true(engine.accept())
+    end)
+    assert.same({ "  self.first()" }, lines())
+    api.nvim_set_current_line("  ")
+    insert(function()
+      select_second() -- prefix cache
+      api.nvim_feedkeys(vim.keycode("self.<C-y>"), "mti", false)
+    end)
+    assert.same({ "  self.first()" }, lines())
+    assert.equal(3, #srv.requests)
+  end)
+
+  it("accepts a chat model's leading line break at the end of a Python signature", function()
+    responses = { { "\n", "    return 42" } }
+    setup({ ai = { providers = { mock = { kind = "chat" } } } })
+    open({ "def f():" }, "main.py", "python")
+    insert(function()
+      wait_ghost("\n    return 42", true)
+      assert.is_true(engine.accept())
+    end)
+    assert.same({ "def f():", "    return 42" }, lines())
+  end)
+
   it("keeps a fetched alternative after the streamed candidate stopped at max_lines", function()
     responses = { { "one\nnext\nmore", delay = 20 }, { "two" } }
     setup({ complete = { max_lines = 1 } })
@@ -1065,6 +1522,72 @@ describe("complete module", function()
       assert.is_false(engine.trigger(buf, { manual = true }))
     end)
     assert.equal(1, #srv.requests, "a disabled module sends nothing")
+  end)
+
+  it("an invalid reload cannot reroute the previous named local provider to a shared API or a new URL", function()
+    responses = { { "one" }, { "two" }, { "three" } }
+    setup()
+    local slop = require("slop")
+    local opts = {
+      ai = {
+        provider = "api",
+        api = { service = "openrouter", model = "shared", api_key = false, url = srv.url .. "/shared" },
+        providers = {
+          local_fim = { kind = "fim", service = "ollama", model = "local", api_key = false, url = srv.url .. "/local" },
+        },
+      },
+      complete = { provider = "local_fim", debounce = 10 },
+    }
+    slop.setup(opts)
+    open({ "local x = " })
+    insert(function()
+      wait_ghost("one", true)
+    end)
+    opts.complete = { debounce = "oops", frontend = "cmp" }
+    opts.ai.providers.local_fim.url = srv.url .. "/changed"
+    opts.ai.providers.local_fim.model = "redirected"
+    slop.setup(opts)
+    assert.matches("complete%.debounce", slop.config.errors("complete")[1])
+    assert.equal("local_fim", slop.complete.status().provider)
+    assert.same({}, slop.complete.sources())
+    local report = health_report()
+    assert.matches("local_fim` %(fim, ollama, local%)", report)
+    assert.matches("last valid settings", report)
+    assert.matches("frontend: virtualtext", report)
+    assert.falsy(report:find("redirected", 1, true))
+    assert.falsy(report:find("openrouter", 1, true))
+    insert(function()
+      wait_ghost("two", true)
+    end)
+    opts.complete = { debounce = 10 }
+    slop.setup(opts)
+    assert.matches("openrouter, shared", health_report())
+    insert(function()
+      wait_ghost("three", true)
+    end)
+    assert.equal("/local", srv.requests[1].path)
+    assert.equal("/local", srv.requests[2].path)
+    assert.equal("local", vim.json.decode(srv.requests[2].body).model)
+    assert.equal("/shared", srv.requests[3].path)
+  end)
+
+  it("a saveas between deleting an HTTP credential and flushing the baseline cannot expose the old value", function()
+    responses = { { "safe()" } }
+    setup({ cloak = { disable_completion = false }, complete = { context = { ring = true, recent_edits = true } } })
+    open({ "GET https://example.test", "Authorization: Bearer OLD_PRIVATE", "Accept: text/plain" }, "req.http", "http")
+    local dir = vim.fs.dirname(api.nvim_buf_get_name(buf))
+    vim.cmd("2delete _")
+    vim.cmd("silent saveas " .. vim.fn.fnameescape(dir .. "/public.txt"))
+    api.nvim_buf_set_lines(buf, 1, 2, false, { "Accept: application/json" })
+    vim.cmd.edit(vim.fn.fnameescape(dir .. "/main.lua"))
+    buf = api.nvim_get_current_buf()
+    api.nvim_set_current_line("local x = ")
+    insert(function()
+      wait_ghost("safe()", true)
+    end)
+    local prompt = vim.json.decode(srv.requests[1].body).prompt
+    assert.falsy(prompt:find("OLD_PRIVATE", 1, true), prompt)
+    assert.matches("application/json", prompt)
   end)
 
   it("frontend = cmp: the trigger key opens nvim-cmp with the slop source (not an invisible request)", function()

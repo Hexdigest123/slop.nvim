@@ -89,9 +89,8 @@ local function usage()
   err("slop: usage :Slop {" .. table.concat(names, "|") .. "} [subcommand] [args]")
 end
 
---- Entry point of the :Slop user command.
 ---@param cmd vim.api.keyset.create_user_command.command_args
-function M.run(cmd)
+local function dispatch(cmd)
   local name = cmd.fargs[1]
   if not name then
     return usage()
@@ -108,10 +107,11 @@ function M.run(cmd)
     return core.impl(rest, cmd)
   end
   local reg = registry()
-  if reg.kind(name) ~= "module" then
+  local status = reg.status(name)
+  if status == "missing" then
     return err(("slop: unknown module or command %q"):format(name))
   end
-  if not reg.is_enabled(name) then
+  if status == "disabled" then
     if reg.entry(name).ai and not require("slop.config").ai_enabled() then
       return err("slop: AI is disabled in your slop configuration")
     end
@@ -160,6 +160,15 @@ function M.run(cmd)
   if not ok then
     err(("slop: %s %s failed: %s"):format(name, subname or "", e))
   end
+end
+
+--- Entry point of the :Slop user command.
+---@param cmd vim.api.keyset.create_user_command.command_args
+function M.run(cmd)
+  if cmd.smods and cmd.smods.silent then
+    return require("slop.core.events")._silent(dispatch, cmd)
+  end
+  return dispatch(cmd)
 end
 
 --- Words of a command line the way Nvim splits <f-args>: blanks separate words unless escaped with a backslash

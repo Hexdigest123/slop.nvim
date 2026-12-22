@@ -5,7 +5,7 @@
 
 ---@class slop.cloak.SafeConfig  what an invalid config is still good for (see api._secrets_fallback)
 ---@field patterns table[]          the rules that are valid on their own
----@field blocked string[]          file patterns of the others
+---@field guard? slop.cloak.Rule    whole-file protection for the unusable rules
 ---@field builtin_patterns boolean
 ---@field exclude string[]
 ---@field try_all_patterns boolean
@@ -54,7 +54,11 @@ local function rules_for(path)
   local c = state.path_cache[path]
   if not c then
     local cfg = state.cfg or state.safe
-    c = patterns().rules_for(state.rules, path, cfg and cfg.exclude)
+    if not state.cfg and state.safe and state.safe.guard and patterns().rule_matches(state.safe.guard, path) then
+      c = { state.safe.guard }
+    else
+      c = patterns().rules_for(state.rules, path, cfg and cfg.exclude)
+    end
     state.path_cache[path] = c
   end
   return c
@@ -73,8 +77,8 @@ local function block_globs(into)
       vim.list_extend(into, r.file_patterns)
     end
   end
-  if not state.cfg and state.safe then
-    vim.list_extend(into, state.safe.blocked)
+  if not state.cfg and state.safe and state.safe.guard then
+    vim.list_extend(into, state.safe.guard.file_patterns)
   end
   return into
 end
@@ -87,8 +91,18 @@ local function provider()
     match_path = function(path)
       return #rules_for(path) > 0
     end,
-    spans = function(path, lines, first_row)
-      return patterns().compute(rules_for(path), lines, first_row, state.cfg or state.safe)
+    spans = function(path, lines, first_row, buf)
+      local rules = rules_for(path)
+      if not buf and first_row > 0 and patterns().multiline(rules) then
+        -- A standalone hunk without the opening lines has no reliable quote state. Do not guess whether
+        -- its text is the middle of a credential. Buffer queries can recover the state from the prefix.
+        local spans = {}
+        for i, line in ipairs(lines) do
+          spans[i] = { row = first_row + i - 1, col = 0, end_col = #line }
+        end
+        return spans
+      end
+      return patterns().compute(rules, lines, first_row, state.cfg or state.safe, buf)
     end,
   }
 end
@@ -99,15 +113,12 @@ local function register_provider()
 end
 
 ---@param v any
----@return string[]
-local function strings(v)
-  local out = {}
-  for _, g in ipairs(type(v) == "table" and v or { v }) do
-    if type(g) == "string" and g ~= "" then
-      out[#out + 1] = g
-    end
+---@return string[]?
+local function globs(v)
+  local list = type(v) == "string" and { v } or v
+  if type(list) == "table" and vim.islist(list) and vim.iter(list):all(require("slop.core.secrets").valid_glob) then
+    return list
   end
-  return out
 end
 
 --- What a config that failed validation is still good for: every rule that is valid on its own. The files of the
@@ -116,18 +127,32 @@ end
 local function salvage(cfg)
   local p = patterns()
   local good, blocked = {}, {}
-  for _, r in ipairs(type(cfg.patterns) == "table" and cfg.patterns or {}) do
+  local list = type(cfg.patterns) == "table" and vim.islist(cfg.patterns)
+  local unknown = not list
+  for _, r in ipairs(list and cfg.patterns or {}) do
     if #p.validate({ r }, "patterns") == 0 then
       good[#good + 1] = r
-    elseif type(r) == "table" then
-      vim.list_extend(blocked, strings(r.file_pattern))
+    else
+      local targets = type(r) == "table" and globs(r.file_pattern)
+      if targets and #targets > 0 then
+        vim.list_extend(blocked, targets)
+      else
+        unknown = true -- an invalid glob would match nothing; the intended files cannot be determined
+      end
     end
+  end
+  local guard
+  if unknown or #blocked > 0 then
+    -- Cover the text too: even an explicitly allowed read of a blocked file uses the provider's spans.
+    guard = p.normalize({
+      { file_pattern = unknown and "*" or blocked, cloak_pattern = "^(.).*", replace = "", block = true },
+    }, "fallback")[1]
   end
   return {
     patterns = good,
-    blocked = blocked,
+    guard = guard,
     builtin_patterns = cfg.builtin_patterns ~= false,
-    exclude = strings(cfg.exclude),
+    exclude = type(cfg.exclude) == "table" and globs(cfg.exclude) or {},
     try_all_patterns = cfg.try_all_patterns ~= false,
   }
 end
@@ -199,12 +224,14 @@ function api.spans(buf, srow, erow)
   end
   buf = (buf == nil or buf == 0) and vim.api.nvim_get_current_buf() or buf
   srow = srow or 0
-  local rules = rules_for(require("slop.core.secrets").effective_path(buf))
-  if #rules == 0 then
+  local path = require("slop.core.secrets").effective_path(buf)
+  local rules = rules_for(path)
+  local keys = patterns().private_keys(buf, path, state.cfg)
+  if #rules == 0 and not keys then
     return {} -- cheap for un-cloaked buffers (status() is used in completion-source filters)
   end
   local lines = vim.api.nvim_buf_get_lines(buf, srow, erow and erow + 1 or -1, false)
-  return patterns().compute(rules, lines, srow, state.cfg)
+  return patterns().compute(rules, lines, srow, state.cfg, buf, keys)
 end
 
 ---@class slop.cloak.Status
@@ -229,6 +256,9 @@ function api.status(buf)
   local names = {}
   for _, r in ipairs(state.cfg and rules_for(path) or {}) do
     names[#names + 1] = ("%s[%d] %s"):format(r.source, r.index, table.concat(r.file_patterns, ","))
+  end
+  if state.cfg and patterns().private_keys(buf, path, state.cfg) then
+    names[#names + 1] = "builtin private key"
   end
   local status = {
     buf = buf,
@@ -323,11 +353,16 @@ function api._secrets_fallback()
   state.safe = salvage(ok and type(cfg) == "table" and cfg or {})
   compile()
   state.fallback = provider()
-  log().warn(
-    "could not load (see :checkhealth slop): no masks on screen. AI requests are still redacted with its"
-      .. " valid rules%s",
-    #state.safe.blocked > 0 and "; the files of the invalid rules are blocked" or ""
-  )
+  local guard = state.safe.guard
+  if guard and vim.tbl_contains(guard.file_patterns, "*") then
+    log().warn("could not load: no masks on screen. All named files are blocked for AI until the cloak rules are fixed")
+  else
+    log().warn(
+      "could not load (see :checkhealth slop): no masks on screen. AI requests are still redacted with its"
+        .. " valid rules%s",
+      guard and "; the files of the invalid rules are blocked" or ""
+    )
+  end
   return state.fallback
 end
 
@@ -380,7 +415,7 @@ return {
     -- slop additions
     render = "overlay", -- "overlay" | "conceal"
     nowrap = true, -- overlay: window-local 'nowrap' on cloaked buffers (restored when uncloaked)
-    builtin_patterns = true, -- extra slop rules (http-client env json, .npmrc, .netrc, aws, .nvim/state, .http)
+    builtin_patterns = true, -- extra rules for private keys, shells, package managers, AWS, state and HTTP
     exclude = {}, -- globs never cloaked, e.g. { ".env.example" }
     disable_completion = true, -- cmp / blink / native autocomplete / slop complete off in cloaked buffers
     nobuflisted = false, -- 'nobuflisted' while cloaked: <C-n>/'autocomplete' in other buffers skip their words
@@ -404,9 +439,7 @@ return {
     check("nowrap", cfg.nowrap, "boolean")
     check("builtin_patterns", cfg.builtin_patterns, "boolean")
     check("exclude", cfg.exclude, function(v)
-      return type(v) == "table" and vim.iter(v):all(function(g)
-        return require("slop.core.secrets").valid_glob(g)
-      end)
+      return type(v) == "table" and globs(v) ~= nil
     end, false, "a list of globs")
     check("disable_completion", cfg.disable_completion, "boolean")
     check("nobuflisted", cfg.nobuflisted, "boolean")
@@ -570,10 +603,14 @@ return {
         vim.health.error("cloak loaded but its core.secrets provider is missing")
       end
     elseif state.fallback and vim.tbl_contains(names, "cloak") then
-      vim.health.warn(
-        "cloak could not load (errors above): no masks on screen. AI requests are redacted with its valid rules;"
-          .. " the files of invalid rules are blocked"
-      )
+      if vim.tbl_contains(state.fallback.block, "*") then
+        vim.health.warn("cloak could not load: no masks on screen. All named files are blocked for AI until fixed")
+      else
+        vim.health.warn(
+          "cloak could not load (errors above): no masks on screen. AI requests are redacted with its valid rules;"
+            .. " the files of invalid rules are blocked"
+        )
+      end
     else
       vim.health.info("cloak not loaded yet (loads on the first file read or secrets query)")
     end

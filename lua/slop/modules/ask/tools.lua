@@ -2,8 +2,12 @@
 local M = {}
 local api = vim.api
 local secrets = require("slop.core.secrets")
+local util = require("slop.core.util")
 local context = require("slop.services.ai.context")
+local windows = vim.fn.has("win32") == 1
 local MAX_FILE = 512 * 1024
+local MAX_SELECTION_LINES, MAX_SELECTION_BYTES = 1000, 8000
+local selection_ns = util.ns("ask.selection")
 
 local function relative(root, path)
   -- vim.fs.relpath expands $NAME in a filename. Treat all filenames literally.
@@ -23,9 +27,53 @@ local function visible(rel)
     and vim.fs.basename(rel):lower() ~= "http-client.private.env.json"
 end
 
---- Resolve a project-relative path from a search, a language server or a model citation.
---- Check the target too, including on every jump (a link may have changed since the answer).
-function M.path(root, rel)
+-- A named file must have its own project. For a launch buffer, help, quickfix, etc.,
+-- look for a marker above the working directory, never above the help or scratch file.
+function M.source(buf)
+  local project = require("slop.core.project")
+  local path = api.nvim_buf_get_name(buf)
+  local effective = secrets.effective_path(buf)
+  local file = path ~= "" and vim.bo[buf].buftype == "" and vim.fn.isdirectory(path) == 0
+  local anchor = file and path or vim.fn.getcwd()
+  local root = anchor ~= "" and project.find_root(anchor)
+  if
+    root
+    and (
+      (root ~= anchor and not relative(root, anchor))
+      or ((file or effective ~= path) and not relative(root, effective))
+    )
+  then
+    root = nil
+  end
+  return {
+    buf = buf,
+    path = path,
+    effective = effective,
+    anchor = anchor,
+    from_cwd = not file,
+    root = root or project.root(buf),
+    source_only = not root,
+  }
+end
+
+function M.same_project(origin)
+  if origin.source_only then
+    return true -- never upgrade the original buffer-only grant
+  end
+  local project = require("slop.core.project")
+  if project.find_root(origin.anchor) ~= origin.root then
+    return false
+  end
+  if origin.from_cwd then
+    local cwd = vim.fn.getcwd(api.nvim_win_is_valid(origin.win) and origin.win or 0)
+    return cwd ~= "" and project.find_root(cwd) == origin.root
+  end
+  return true
+end
+
+-- A live buffer may be new. In that case check the existing directory and the prospective
+-- filename together. A dangling symlink or an inaccessible file is not a new file.
+local function checked_path(root, rel, allow_new)
   if type(rel) ~= "string" then
     return
   end
@@ -35,19 +83,35 @@ function M.path(root, rel)
   end
   local path = vim.fs.joinpath(root, rel)
   local base, real = vim.uv.fs_realpath(root), vim.uv.fs_realpath(path)
+  if real then
+    local stat = vim.uv.fs_stat(path)
+    if not stat or stat.type ~= "file" then
+      return
+    end
+  elseif allow_new then
+    local _, _, code = vim.uv.fs_lstat(path)
+    local parent = vim.uv.fs_realpath(vim.fs.dirname(path))
+    if code == "ENOENT" and parent then
+      real = vim.fs.joinpath(parent, vim.fs.basename(path))
+    end
+  end
   if not base or not real then
     return
   end
-  if package.config:sub(1, 1) == "\\" then
+  if windows then
     base, real = base:gsub("\\", "/"), real:gsub("\\", "/")
   end
   if not visible(relative(base, real)) then
     return
   end
-  local stat = vim.uv.fs_stat(path)
-  if stat and stat.type == "file" and not secrets.is_blocked(path) and not secrets.is_blocked(real) then
+  if not secrets.is_blocked(path) and not secrets.is_blocked(real) then
     return path
   end
+end
+
+--- Searches and citations always require an existing file. Recheck on every jump.
+function M.path(root, rel)
+  return checked_path(root, rel, false)
 end
 
 local function clip(s, bytes)
@@ -79,8 +143,174 @@ local function lines(job, rel)
   end
 end
 
+-- Extmark gravity alone cannot distinguish replacing a boundary character from typing
+-- beside it. Follow the half-open interval through each splice; keep no source text.
+-- Neovim restores displaced boundaries on undo, even across several partial deletions.
+-- A replacement can shrink or invert the mark, so keep the calculated range in that case.
+local function tracked_range(buf, selection)
+  local range = selection.range or selection.deleted
+  local mark = range and util.mark_range(buf, selection_ns, selection.region)
+  if
+    mark
+    and (mark[1] < range[1] or (mark[1] == range[1] and mark[2] <= range[2]))
+    and (mark[3] > range[3] or (mark[3] == range[3] and mark[4] >= range[4]))
+  then
+    selection.range, selection.deleted = mark, nil
+  end
+  return selection.range
+end
+
+local function splice(buf, selections, row, col, old_rows, old_cols, old_bytes, new_rows, new_cols)
+  local old_end, new_end = row + old_rows, row + new_rows
+  local old_col = old_rows == 0 and col + old_cols or old_cols
+  local new_col = new_rows == 0 and col + new_cols or new_cols
+  local function move(r, c, closing)
+    if r < row or (r == row and (c < col or (c == col and (closing or old_bytes > 0)))) then
+      return r, c
+    elseif r > old_end or (r == old_end and c >= old_col) then
+      return r + new_rows - old_rows, r == old_end and c + new_col - old_col or c
+    end
+    -- A change crossing an edge: keep only the surviving part of the selection.
+    if closing then
+      return row, col
+    end
+    return new_end, new_col
+  end
+  for selection in pairs(selections) do
+    local r = tracked_range(buf, selection)
+    if r then
+      local first, left = move(r[1], r[2], false)
+      local last, right = move(r[3], r[4], true)
+      if first > last or (first == last and left >= right) then
+        -- Even deleting the whole buffer is a replacement (one empty line).
+        if vim.deep_equal(r, util.mark_range(buf, selection_ns, selection.region)) then
+          selection.deleted = r
+        end
+        selection.range = nil
+      else
+        -- A join across an edge leaves that edge inside a line. Keep its byte
+        -- position until extraction so undo can separate the neighbour again.
+        if selection.linewise and r[2] == 0 and row >= r[1] then
+          left = 0
+        end
+        r[1], r[2], r[3], r[4] = first, left, last, right
+      end
+    end
+  end
+end
+
+-- A new question and the last successful conversation can both track the same buffer.
+local watched = {}
+local function watch(buf)
+  if watched[buf] then
+    return watched[buf]
+  end
+  local selections = {}
+  local function invalidate()
+    for selection in pairs(selections) do
+      selection.range, selection.deleted, selections[selection] = nil, nil, nil
+    end
+  end
+  api.nvim_buf_attach(buf, false, {
+    on_bytes = function(_, _, _, row, col, _, old_rows, old_cols, old_bytes, new_rows, new_cols)
+      if not next(selections) then
+        watched[buf] = nil
+        return true
+      end
+      splice(buf, selections, row, col, old_rows, old_cols, old_bytes, new_rows, new_cols)
+    end,
+    on_reload = invalidate,
+    on_detach = function()
+      invalidate()
+      watched[buf] = nil
+    end,
+  })
+  watched[buf] = selections
+  return selections
+end
+
+-- Keep positions, never a copy of the source. Follow-ups read and redact the current text again.
+local next_mark = 0
+function M.track_selection(origin, range)
+  local buf = origin.buf
+  -- Don't reuse a cursor mark id after :bdelete and reopening the same buffer.
+  next_mark = next_mark + 2
+  local r = origin.linewise and { range[1], 0, range[3] + 1, 0 } or vim.list_slice(range)
+  origin.selection = {
+    cursor = api.nvim_buf_set_extmark(buf, selection_ns, origin.cursor[1] - 1, origin.cursor[2], {
+      id = next_mark,
+      invalidate = true,
+    }),
+    region = api.nvim_buf_set_extmark(buf, selection_ns, r[1], r[2], {
+      id = next_mark - 1,
+      end_row = r[3],
+      end_col = r[4],
+      invalidate = true,
+    }),
+    linewise = origin.linewise,
+    range = r,
+  }
+  watch(buf)[origin.selection] = true
+end
+
+function M.selection_range(origin)
+  local buf = origin.buf
+  local r = origin.selection and tracked_range(buf, origin.selection)
+  if not r or not util.buf_valid(buf) then
+    return
+  end
+  if origin.linewise then
+    local last = r[3] - (r[4] == 0 and 1 or 0)
+    local text = api.nvim_buf_get_lines(buf, last, last + 1, false)[1]
+    if text then
+      return { r[1], 0, last, #text }
+    end
+  else
+    return vim.list_slice(r)
+  end
+end
+
+function M.untrack_selection(origin)
+  if not origin.selection then
+    return
+  end
+  if watched[origin.buf] then
+    watched[origin.buf][origin.selection] = nil
+  end
+  if util.buf_valid(origin.buf) then
+    api.nvim_buf_del_extmark(origin.buf, selection_ns, origin.selection.cursor)
+    api.nvim_buf_del_extmark(origin.buf, selection_ns, origin.selection.region)
+  end
+  origin.selection = nil
+end
+
+local function selection_text(buf, range)
+  local first, left, last, right = unpack(range)
+  local from = math.max(0, first - secrets.LOOKBACK)
+  local stop = math.min(last + 1, first + MAX_SELECTION_LINES)
+  local source = api.nvim_buf_get_lines(buf, from, stop, false)
+  -- Detect secrets on whole lines before slicing: the selection may start or end inside a token.
+  local spans = {}
+  for _, s in ipairs(secrets.spans(buf, source, from)) do
+    local lo = s.row == first and left or 0
+    local hi = s.row == last and right or math.huge
+    if s.row >= first and s.end_col > lo and s.col < hi then
+      s.col, s.end_col = math.max(s.col, lo) - lo, math.min(s.end_col, hi) - lo
+      spans[#spans + 1] = s
+    end
+  end
+  local selected = vim.list_slice(source, first - from + 1)
+  if stop > last then
+    selected[#selected] = selected[#selected]:sub(1, right)
+  end
+  selected[1] = selected[1]:sub(left + 1)
+  local safe = context.apply_spans(selected, spans, first, secrets.placeholder())
+  local text = table.concat(safe, "\n")
+  return clip(text, MAX_SELECTION_BYTES), stop <= last or #text > MAX_SELECTION_BYTES
+end
+
 --- The cursor and buffer belong to the window where the question was asked, not the answer split.
-function M.editor(job)
+function M.editor(job, range)
   local buf, pos = job.buf, job.cursor
   if
     not api.nvim_buf_is_loaded(buf)
@@ -92,10 +322,31 @@ function M.editor(job)
   end
   local path = api.nvim_buf_get_name(buf)
   local rel = relative(job.root, path)
-  if path ~= "" and not M.path(job.root, rel) then
+  if path ~= "" and not checked_path(job.root, rel, true) then
+    return ""
+  end
+  local effective = secrets.effective_path(buf)
+  if effective ~= path and not checked_path(job.root, relative(job.root, effective), true) then
     return ""
   end
   rel = rel or "[unnamed]"
+  local selection, truncated = "", false
+  if range then
+    local cursor = util.mark_range(buf, selection_ns, job.selection.cursor)
+    if cursor then
+      pos = { cursor[1] + 1, cursor[2] }
+      job.cursor = pos
+    end
+    local text
+    text, truncated = selection_text(buf, range)
+    selection = ("Selection: %s:%d:%d\n%s%s\n\n"):format(
+      rel,
+      range[1] + 1,
+      range[2] + 1,
+      text,
+      truncated and "\n[Selection truncated]" or ""
+    )
+  end
   local row = pos[1] - 1
   local first = math.max(0, row - 12)
   local source = api.nvim_buf_get_lines(buf, first, row + 13, false)
@@ -132,7 +383,7 @@ function M.editor(job)
       end
     end
   end
-  return clip(table.concat(out, "\n"), 8000)
+  return selection .. clip(table.concat(out, "\n"), 8000), truncated
 end
 
 local skip = {}
@@ -140,21 +391,57 @@ for word in
   (
     "and are can class code could defined definition does explain file find for from function how "
     .. "implementation implemented implement into method please project show that the this what when where which why "
-    .. "with would you"
+    .. "with would you who calls callers called call use uses used its them they there else files other anywhere "
+    .. "these those their about also any did has have"
   ):gmatch("%w+")
 do
   skip[word] = true
 end
 
-function M.terms(question)
+local pronouns = { it = true, its = true, that = true, this = true, they = true, them = true, their = true }
+
+function M.terms(question, history)
   local terms = {}
-  for word in question:gmatch("[%w_]+") do
-    if #word >= 3 and #word <= 80 and not skip[word:lower()] and not vim.tbl_contains(terms, word) then
-      terms[#terms + 1] = word
-      if #terms == 3 then
-        break
+  local function add(text, limit)
+    for word in text:gmatch("[%w_]+") do
+      if #terms >= limit then
+        return
+      end
+      if #word >= 3 and #word <= 80 and not skip[word:lower()] and not vim.tbl_contains(terms, word) then
+        terms[#terms + 1] = word
       end
     end
+  end
+  -- Keep the previous subject first for LSP, even if "it" is accompanied by a new term.
+  local refers = false
+  for word in question:lower():gmatch("[%w_]+") do
+    if pronouns[word] then
+      refers = true
+      break
+    end
+  end
+  if not refers then
+    add(question, 3)
+  end
+  local limit = refers and 2 or 3
+  for i = #(history or {}), 1, -1 do
+    if terms[1] then
+      break
+    end
+    local turn = history[i]
+    add(clip(turn.question, 2000), limit)
+    for code in clip(turn.answer, 8000):gmatch("`([^`\n]+)`") do
+      if #terms == limit then
+        break
+      end
+      local name = code:match("^([%w_]+)%(?%)?$") or code:match("([%w_]+)%.[%w_]+:%d+")
+      if name then
+        add(name, limit)
+      end
+    end
+  end
+  if refers then
+    add(question, 3)
   end
   return terms
 end
@@ -238,6 +525,10 @@ function M.search(job, terms, cb)
   end
   -- Ask rg for filenames only. A matching line alone may belong to a multiline secret.
   local cmd = { "rg", "--no-config", "-0", "-l", "-i", "-F", "--max-filesize", "512K", "-g", "!node_modules" }
+  if job.preview then
+    -- The second collection must see candidates in the same order as the preview.
+    vim.list_extend(cmd, { "--sort", "path" })
+  end
   for _, q in ipairs(terms) do
     vim.list_extend(cmd, { "-e", q })
   end
@@ -274,27 +565,44 @@ function M.search(job, terms, cb)
 end
 
 -- SymbolInformation, Location, and LocationLink use different wrappers for the same coordinates.
+local function by_location(a, b)
+  if a.uri ~= b.uri then
+    return a.uri < b.uri
+  elseif a.line ~= b.line then
+    return a.line < b.line
+  end
+  return a.name < b.name
+end
+
 local function locations(job, responses)
   local results = {}
-  for _, response in pairs(responses) do
+  for _, response in vim.spairs(responses) do
     local symbols = type(response.result) == "table" and response.result or {}
     if symbols.uri then
       symbols = { symbols }
     end
-    for i = 1, math.min(#symbols, 50) do
-      local s = symbols[i]
+    -- Sort before either cutoff: a reordered response must yield the same preview.
+    -- Keep filesystem checks bounded even when a server returns the whole workspace.
+    local candidates = {}
+    for _, s in ipairs(symbols) do
       local loc = s.location or s
       local uri = loc.uri or loc.targetUri
       local line = vim.tbl_get(loc.targetSelectionRange or loc.range or {}, "start", "line")
       if type(uri) == "string" and uri:match("^file:") and type(line) == "number" then
-        local rel = relative(job.root, vim.uri_to_fname(uri))
-        local path = M.path(job.root, rel)
-        if path then
-          local name = type(s.name) == "string" and s.name or "definition at cursor"
-          results[#results + 1] = ("%s:%d: %s"):format(rel, line + 1, clip(secrets.redact_text(name, path), 150))
-          if #results == 12 then
-            return table.concat(results, "\n")
-          end
+        local name = type(s.name) == "string" and s.name or "definition at cursor"
+        candidates[#candidates + 1] = { uri = uri, line = line, name = name }
+      end
+    end
+    table.sort(candidates, by_location)
+    for i = 1, math.min(#candidates, 50) do
+      local item = candidates[i]
+      local rel = relative(job.root, vim.uri_to_fname(item.uri))
+      local path = M.path(job.root, rel)
+      if path then
+        local name = clip(secrets.redact_text(item.name, path), 150)
+        results[#results + 1] = ("%s:%d: %s"):format(rel, item.line + 1, name)
+        if #results == 12 then
+          return table.concat(results, "\n")
         end
       end
     end
@@ -304,6 +612,11 @@ end
 
 --- No query: look up the definition at the original cursor position, if it is still current.
 function M.lsp(job, query, cb)
+  -- A timed-out lookup contributed nothing to this preview. Don't introduce
+  -- previously unseen symbols when the user confirms it.
+  if job.lsp_timeout then
+    return cb("")
+  end
   local method = query and "workspace/symbol" or "textDocument/definition"
   if not api.nvim_buf_is_loaded(job.buf) or #vim.lsp.get_clients({ bufnr = job.buf, method = method }) == 0 then
     return cb("")
@@ -340,6 +653,7 @@ function M.lsp(job, query, cb)
       return
     end
     stop()
+    job.lsp_timeout = true
     cb("")
   end, 800)
   local ok

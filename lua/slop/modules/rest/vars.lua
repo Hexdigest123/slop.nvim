@@ -26,6 +26,9 @@ local M = {}
 ---@field response? fun(name: string): slop.rest.Response?
 ---@field private? table<string, boolean>  names of `env` that come from a private env file
 ---@field secrets? slop.rest.Secret[]      filled by expand(): the values taken from secret sources
+---@field pending? table<string, boolean> dependencies whose responses do not exist yet
+---@field evaluate? fun(expr: string): string?  dry run or replay of preflight dynamic variables
+---@field used? fun(name: string, value: string)  values interpolated in a preview
 
 ---@class slop.rest.Secret   a value that must not be displayed (prompt answer, .env, private env, process env)
 ---@field value string
@@ -281,36 +284,38 @@ local function secret(ctx, name, value, source)
   end
 end
 
---- Dynamic variable value ("$uuid", "$randomInt 1 10", "$processEnv HOME", ...); nil if unknown/missing.
----@param expr string  without the leading "$"
----@param ctx slop.rest.VarCtx
----@return string?
-function M.dynamic(expr, ctx)
-  if not seeded then
-    math.randomseed(vim.uv.hrtime() % 2147483647)
-    seeded = true
+local function random_int(args)
+  local a, b = args:match("^(%-?%d+)%s+(%-?%d+)$")
+  a, b = tonumber(a) or 0, tonumber(b) or 1000
+  if a > b then
+    a, b = b, a
   end
+  return tostring(math.random(a, b))
+end
+
+local generators = {
+  uuid = M.uuid,
+  ["random.uuid"] = M.uuid,
+  guid = M.uuid,
+  randomInt = random_int,
+  ["random.integer"] = random_int,
+  timestamp = function()
+    return tostring(os.time())
+  end,
+  isoTimestamp = function()
+    return os.date("!%Y-%m-%dT%H:%M:%SZ")
+  end,
+}
+
+--- Read an environment value, or return a deferred generator and its arguments. Planning can
+--- distinguish a missing name from an unevaluated function without calling it or seeding the RNG.
+function M.dynamic_source(expr, ctx)
   local name, args = expr:match("^(%S+)%s*(.*)$")
   if not name then
     return nil
   end
   if ctx.dynamic and ctx.dynamic[name] then
-    local ok, v = pcall(ctx.dynamic[name], args)
-    return ok and v ~= nil and tostring(v) or nil
-  end
-  if name == "uuid" or name == "random.uuid" or name == "guid" then
-    return M.uuid()
-  elseif name == "timestamp" then
-    return tostring(os.time())
-  elseif name == "isoTimestamp" then
-    return os.date("!%Y-%m-%dT%H:%M:%SZ") --[[@as string]]
-  elseif name == "randomInt" or name == "random.integer" then
-    local a, b = args:match("^(%-?%d+)%s+(%-?%d+)$")
-    a, b = tonumber(a) or 0, tonumber(b) or 1000
-    if a > b then
-      a, b = b, a
-    end
-    return tostring(math.random(a, b))
+    return nil, ctx.dynamic[name], args
   elseif name == "processEnv" then
     local var = vim.trim(args)
     local v = var ~= "" and os.getenv(var) or nil
@@ -322,7 +327,24 @@ function M.dynamic(expr, ctx)
     secret(ctx, var, v, "dotenv")
     return v
   end
-  return nil
+  return nil, generators[name], args
+end
+
+--- Dynamic variable value ("$uuid", "$randomInt 1 10", "$processEnv HOME", ...); nil if unknown/missing.
+---@param expr string  without the leading "$"
+---@param ctx slop.rest.VarCtx
+---@return string?
+function M.dynamic(expr, ctx)
+  local value, generate, args = M.dynamic_source(expr, ctx)
+  if not generate then
+    return value
+  end
+  if not seeded then
+    math.randomseed(vim.uv.hrtime() % 2147483647)
+    seeded = true
+  end
+  local ok, v = pcall(generate, args)
+  return ok and v ~= nil and tostring(v) or nil
 end
 
 ---@param name string
@@ -376,7 +398,12 @@ local function expand(text, ctx, stack, depth, missing, seen_missing, memo)
         return nil -- keep the original text
       end
       if ref:sub(1, 1) == "$" then
-        local v = M.dynamic(ref:sub(2), ctx)
+        local v
+        if ctx.evaluate then
+          v = ctx.evaluate(ref:sub(2))
+        else
+          v = M.dynamic(ref:sub(2), ctx)
+        end
         if v == nil then
           return miss()
         end
@@ -384,10 +411,16 @@ local function expand(text, ctx, stack, depth, missing, seen_missing, memo)
       end
       local cname, kind, path = M.chain_ref(ref)
       if cname then
+        if ctx.pending and ctx.pending[cname] then
+          return "{{pending}}"
+        end
         local res = ctx.response and ctx.response(cname)
         local v = res and M.from_response(res, kind --[[@as "body"|"headers"]], path or "")
         if v == nil then
           return miss()
+        end
+        if ctx.used then
+          ctx.used(ref, v)
         end
         return v
       end
@@ -410,6 +443,9 @@ local function expand(text, ctx, stack, depth, missing, seen_missing, memo)
       end
       if source then
         secret(ctx, ref, value, source)
+      end
+      if ctx.used then
+        ctx.used(ref, value)
       end
       return value
     end)

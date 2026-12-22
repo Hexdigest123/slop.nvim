@@ -10,7 +10,10 @@ describe("ai api key resolution", function()
     vim.uv.os_unsetenv("MY_KEY")
   end)
 
-  it("defaults to <SERVICE>_API_KEY", function()
+  it("uses <SERVICE>_API_KEY for an explicitly configured service", function()
+    require("slop.config").setup({
+      ai = { providers = { fim = { kind = "fim", service = "mistral", url = "local", model = "example" } } },
+    })
     assert.are.same({ "env", "MISTRAL_API_KEY" }, { ai.api_key_source(ai.provider("fim")) })
     local key, err = ai.api_key("fim")
     assert.is_nil(key)
@@ -32,7 +35,9 @@ describe("ai api key resolution", function()
       })
     )
     assert.is_nil((ai.api_key({ service = "ollama", api_key = false })))
-    require("slop.config").setup({ ai = { providers = { fim = { api_key = "MY_KEY" } } } })
+    require("slop.config").setup({
+      ai = { providers = { fim = { kind = "fim", url = "local", model = "example", api_key = "MY_KEY" } } },
+    })
     assert.equal("k2", ai.api_key("fim"))
   end)
 
@@ -54,10 +59,37 @@ describe("ai api key resolution", function()
     assert.equal(2, calls)
   end)
 
+  it("backs off a failing key helper without caching its exception or blocking retries forever", function()
+    local calls = 0
+    local p = {
+      api_key = function()
+        calls = calls + 1
+        if calls < 2 then
+          error("private helper details")
+        end
+        return "ok"
+      end,
+    }
+    for _ = 1, 3 do
+      local key, err = ai.api_key(p)
+      assert.is_nil(key)
+      assert.equal("api_key function failed", err)
+    end
+    assert.equal(1, calls)
+    ai.key_failure_ttl = 0
+    assert.equal("ok", ai.api_key(p))
+    assert.equal(2, calls)
+  end)
+
   it(
     "a provider or agent set to false (an invalid entry, reported as such) breaks neither providers() nor health()",
     function()
-      require("slop.config").setup({ ai = { providers = { fim = false }, agents = { vibe = false } } })
+      require("slop.config").setup({
+        ai = {
+          providers = { chat = { kind = "chat", url = "local", model = "example" }, fim = false },
+          agents = { vibe = false },
+        },
+      })
       local errs = table.concat(require("slop.config").errors("ai"), "\n")
       assert.matches("ai%.providers%.fim", errs)
       assert.matches("ai%.agents%.vibe", errs)
@@ -205,6 +237,8 @@ describe("ai api key resolution", function()
         },
       },
       commit = { provider = "chat" },
+      complete = { provider = "fim" },
+      rest = { provider = "chat" },
       doc = { provider = "fim" },
     })
     local reg = require("slop.core.registry")

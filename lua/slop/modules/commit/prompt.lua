@@ -81,7 +81,10 @@ function M.sanitize_diff(diff)
   for _, l in ipairs(vim.split(diff or "", "\n", { plain = true })) do
     if vim.startswith(l, "diff --git ") then
       started = true
-      keep = paths(l) ~= nil
+      local a, b = paths(l)
+      -- Git doesn't quote spaces alone. With two unquoted " b/" separators even a forced-prefix
+      -- diff could apply the wrong path's rules. C-quoted names have an explicit boundary.
+      keep = a ~= nil and b ~= nil and (l:find('"', 1, true) ~= nil or not b:find(" b/", 1, true))
       if not keep then
         dropped = dropped + 1
         out[#out + 1] = "[slop: diff of a file with an unreadable path omitted]"

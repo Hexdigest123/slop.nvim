@@ -1,8 +1,8 @@
 --- commit: AI commit message as ghost text in gitcommit buffers (`git commit` with EDITOR=nvim, fugitive).
 ---
---- On `FileType gitcommit` in COMMIT_EDITMSG with an empty message area, the staged diff (verbose scissors section,
---- else `git diff --cached` honouring GIT_INDEX_FILE / --amend), branch, recent commits and <root>/.nvim/commit.md
---- are redacted (core.secrets), sent to services.ai.chat and streamed as ghost text on the first empty line of the
+--- On `FileType gitcommit` in COMMIT_EDITMSG with an empty message area, the staged diff from Git's
+--- index, branch, recent commits and <root>/.nvim/commit.md
+--- are redacted (core.secrets), sent to the AI backend and streamed as ghost text on the first empty line of the
 --- message, line 1 in the buffer git writes (core.ui.ghost).
 --- Tag annotations, notes and branch descriptions (also filetype gitcommit) are left alone.
 --- The heavy parts live in session.lua / prompt.lua and are required lazily.
@@ -21,6 +21,19 @@ function api.generate(buf, opts)
   return session().generate(buf, opts)
 end
 
+---@class slop.commit.PreviewOpts
+---@field amend? boolean
+---@field fresh? boolean
+---@field on_done? fun(result: slop.commit.Preview?, err: string?)  receive the prompt instead of opening a split
+
+--- Inspect the prompt locally, from a commit message or a file in the repository.
+---@param buf? integer
+---@param opts? slop.commit.PreviewOpts
+---@return boolean started
+function api.preview(buf, opts)
+  return session().preview(buf, opts)
+end
+
 --- New variant (higher temperature); clears a typed message first (one undo step; sign-off trailers stay).
 ---@param buf? integer
 ---@return boolean
@@ -29,7 +42,7 @@ function api.regenerate(buf)
 end
 
 ---@param buf? integer
----@return boolean accepted  false when no commit suggestion is visible
+---@return boolean accepted  false until a complete suggestion is visible
 function api.accept(buf)
   return session().accept(buf)
 end
@@ -92,11 +105,9 @@ return {
   name = "commit",
   description = "AI commit message as ghost text in gitcommit buffers",
   services = { "ai" },
+  open_keys = { "provider", "api", "acp" },
   defaults = {
     enabled = true,
-    provider = "api",
-    api = {},
-    acp = {},
     style = "auto", -- "auto" (follow recent commits) | "conventional" | "plain"
     auto = true, -- generate when COMMIT_EDITMSG opens with an empty message
     stream = true,
@@ -116,7 +127,7 @@ return {
       "*.min.css",
       "*.map",
     },
-    unstaged_fallback = true, -- nothing staged and Nvim is not git's editor: describe tracked changes
+    unstaged_fallback = true, -- manual requests outside a detected commit: describe tracked changes if nothing is staged
     temperature = 0.3,
     max_temperature = 1.0,
     max_tokens = 512,
@@ -194,6 +205,12 @@ return {
     pcall(vim.api.nvim_del_augroup_by_name, "slop.commit")
   end,
   commands = {
+    preview = {
+      desc = "preview the redacted commit prompt locally (! refreshes context)",
+      impl = function(_, cmd)
+        session().preview(0, { fresh = cmd and cmd.bang or false })
+      end,
+    },
     generate = {
       desc = "generate a commit message (! replaces the current message)",
       default = true,
@@ -242,7 +259,7 @@ return {
       end,
     },
     accept = key(function(b)
-      return session().accept(b)
+      return session().accept(b) or session().is_visible(b) -- wait for the stop reason during streaming
     end, "accept commit message"),
     dismiss = key(function(b)
       return session().dismiss(b)
@@ -274,10 +291,7 @@ return {
         tostring(c.keymaps.regenerate)
       )
     )
-    h.info(
-      "tip: `git config --global commit.verbose true` lets slop read the exact diff from the buffer "
-        .. "(covers -a, pathspecs, --amend and fugitive; not used for files with a textconv diff filter)"
-    )
+    h.info("tip: :Slop commit preview shows the redacted prompt. Set commit.auto = false to inspect it before sending.")
   end,
   api = api,
 }

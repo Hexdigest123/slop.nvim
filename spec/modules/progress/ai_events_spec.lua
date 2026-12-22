@@ -55,11 +55,12 @@ describe("services.ai request events", function()
     end
   end)
 
-  it("chat: started then finished with ms, provider, model and source", function()
+  it("chat: started then finished with ms, provider, model, source and the same progress_id", function()
     local got
     ai.chat({
       provider = "oa",
-      source = "commit",
+      source = "doc",
+      progress_id = "slop.slop.12",
       messages = { { role = "user", content = "q" } },
       on_done = function(text)
         got = text
@@ -71,7 +72,8 @@ describe("services.ai request events", function()
     assert.equal("chat", s.kind)
     assert.equal("oa", s.provider)
     assert.equal("gpt-x", s.model)
-    assert.equal("commit", s.source)
+    assert.equal("doc", s.source)
+    assert.equal("slop.slop.12", s.progress_id)
     assert.equal("number", type(s.id))
     respond(1, { choices = { { message = { content = "hi" } } } })
     assert.equal("hi", got)
@@ -79,6 +81,7 @@ describe("services.ai request events", function()
     local f = seen[2].data
     assert.equal("RequestFinished", seen[2].ev)
     assert.equal(s.id, f.id)
+    assert.equal(s.progress_id, f.progress_id)
     assert.equal("number", type(f.ms))
     assert.is_nil(f.error)
   end)

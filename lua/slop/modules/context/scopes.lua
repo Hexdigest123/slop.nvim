@@ -2,7 +2,7 @@
 ---
 --- A context node is a node whose type is in the language's list (M.types, or the user's `node_types`), or, for
 --- languages without a list, a core.ts scope kind (function/method/class) or a generic control-flow / literal type.
---- Its header is the node's start row up to the last row before its body.
+--- Its header runs from the declaration (after any leading annotations) to the last row before its body.
 local M = {}
 
 local api = vim.api
@@ -307,6 +307,52 @@ local BODY_TYPES = {
 -- took ~150 ms, so the search for the body stops after this many.
 local MAX_HEADER_CHILDREN = 64
 
+-- A decoration can take several rows. Start at the declaration itself so the name survives a short
+-- max_lines and a jump lands on the declaration. Java groups annotations and keywords in `modifiers`.
+local DECORATIONS = {
+  annotation = true,
+  marker_annotation = true,
+  attribute_declaration = true,
+  attribute_list = true,
+  attribute_specifier = true,
+  decorator = true,
+}
+
+---@param node TSNode
+---@param lang string
+---@return integer? row, integer? col
+local function header_start(node, lang)
+  local t = node:type()
+  if lang == "markdown" and t == "section" then
+    -- The Markdown parser also wraps everything before the first heading in a section, even blank lines.
+    local heading = node:named_child(0)
+    if not heading or (heading:type() ~= "atx_heading" and heading:type() ~= "setext_heading") then
+      return nil
+    end
+    return heading:start()
+  end
+  if t:match("_declaration$") or t:match("_definition$") or t == "class" then
+    local first = node:child(0)
+    local modifiers = lang == "java" and first and first:type() == "modifiers" and first or nil
+    local child = modifiers and modifiers:child(0) or first
+    if child and DECORATIONS[child:type()] then
+      for _ = 1, MAX_HEADER_CHILDREN do
+        child = child:next_sibling()
+        if not child and modifiers then
+          child, modifiers = modifiers:next_sibling(), nil
+        end
+        if not child then
+          break
+        end
+        if not DECORATIONS[child:type()] and not child:extra() then
+          return child:start()
+        end
+      end
+    end
+  end
+  return node:start()
+end
+
 --- Last header row of `node`: the end row of the last child before its body (comments ignored); the start row when
 --- the node has no body (literals, case labels, sections).
 ---@param node TSNode
@@ -382,10 +428,11 @@ end
 --- of a row wins; its header covers the longest header of that row). Multi-line nodes only.
 ---@param buf integer
 ---@param row integer
----@param col integer
+---@param col integer?  nil = end of the line
 ---@param user? table<string, string[]>
 ---@param on_ready? fun()  do not block on an outdated tree (see M.parser)
 ---@return slop.context.Candidate[]|false|nil  nil without a parser, false while the buffer is being parsed
+---@return integer? error_row  start of an ERROR enclosing the lookup, if any
 function M.candidates(buf, row, col, user, on_ready)
   local parser, ready = M.parser(buf, require("slop.core.ts").parse_ranges(buf, row), on_ready)
   if not parser then
@@ -394,7 +441,20 @@ function M.candidates(buf, row, col, user, on_ready)
   if not ready then
     return false
   end
+  -- A Python method or C case can end before trailing blanks. At or beyond its exclusive end, use the
+  -- last nonblank character's first byte. Avoid scanning the whole line for ordinary interior lookups.
+  if col ~= 0 then
+    local line = api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+    col = col or #line
+    if not line:find("%S", col + 1) then
+      local last = line:match("^.*()%S")
+      if last then
+        col = last - 1 + vim.str_utf_start(line, last)
+      end
+    end
+  end
   local found = {} ---@type {row: integer, col: integer, erow: integer, last: integer}[]
+  local error_row
   parser:for_each_tree(function(tstree, ltree)
     if not tstree then
       return
@@ -407,9 +467,15 @@ function M.candidates(buf, row, col, user, on_ready)
     local lang = ltree:lang()
     local node = root:named_descendant_for_range(row, col, row, col)
     while node do
-      local srow, scol, erow = node:range()
+      local srow, _, erow = node:range()
+      if node:type() == "ERROR" then
+        error_row = math.min(error_row or srow, srow)
+      end
       if erow > srow and srow <= row and M.is_context(lang, node:type(), user) then
-        found[#found + 1] = { row = srow, col = scol, erow = erow, last = M.header_last(node) }
+        local start, col0 = header_start(node, lang)
+        if start and col0 and start <= row and erow > start then
+          found[#found + 1] = { row = start, col = col0, erow = erow, last = math.max(start, M.header_last(node)) }
+        end
       end
       node = node:parent()
     end
@@ -429,7 +495,7 @@ function M.candidates(buf, row, col, user, on_ready)
       out[#out + 1] = { row = f.row, col = f.col, last = f.last }
     end
   end
-  return out
+  return out, error_row
 end
 
 --- Pick the groups whose start rows are hidden: scrolled above `top` or covered by the groups picked before them.
@@ -450,9 +516,9 @@ function M.pick(cands, top, limit, cfg, pos)
   end
   local groups, h = {}, 0 ---@type slop.context.Group[], integer
   for _, c in ipairs(cands) do
-    -- a start at or below screen row `max` (e.g. on the cursor row) is never covered: it would only push others out
+    -- Include a start under the separator if it fits. A start at `max` could only push other headers out.
     local p = pos(c.row)
-    if p < h and p < max then
+    if (p < h or (cfg.separator and h > 0 and p == h)) and p < max then
       local n = math.min(c.last - c.row + 1, cfg.multiline_threshold)
       groups[#groups + 1] = { row = c.row, col = c.col, rows = n }
       h = h + n
@@ -486,14 +552,46 @@ local function indent_col(buf, row)
   return #(line:match("^%s*"))
 end
 
+--- Autoindent on a new line can put the cursor just beyond a method or case body. Supplement the current
+--- tree with parents of the preceding statement. A dedent drops inner scopes, and a closing `}` or `end`
+--- at the header's indentation must not bring a finished scope back. Compare display columns for tabs.
+local function include_indented(buf, row, cands, cfg, on_ready)
+  local prev = vim.fn.prevnonblank(row + 1)
+  if prev == 0 or prev == row + 1 then
+    return true
+  end
+  local indent = math.min(vim.fn.virtcol(".") - 1, vim.fn.indent(prev))
+  if indent <= 0 then
+    return true
+  end
+  local above = M.candidates(buf, prev - 1, nil, cfg.node_types, on_ready)
+  if not above then
+    return above ~= false -- false means this lookup also needs the background parse
+  end
+  local seen = {}
+  for _, c in ipairs(cands) do
+    seen[c.row] = true
+  end
+  for _, c in ipairs(above) do
+    if not seen[c.row] and vim.fn.indent(c.row + 1) < indent then
+      cands[#cands + 1] = c
+    end
+  end
+  table.sort(cands, function(a, b)
+    return a.row < b.row
+  end)
+  return true
+end
+
 --- The context of a window: groups (outer -> inner) and their total height. nil when the buffer has no parser;
 --- false (with `on_ready`) while the buffer is being parsed, the number then being the rows a float may cover now.
 ---@param win integer
 ---@param cfg table  context config
 ---@param limit integer  max rows (window height minus what must stay visible)
 ---@param on_ready? fun()  do not block on an outdated tree (see M.parser)
+---@param recover? fun(win: integer, cands: slop.context.Candidate[], error_row: integer)
 ---@return slop.context.Group[]|false|nil, integer
-function M.compute(win, cfg, limit, on_ready)
+function M.compute(win, cfg, limit, on_ready, recover)
   local buf = api.nvim_win_get_buf(win)
   local top = vim.fn.line("w0", win) - 1
   local cursor = api.nvim_win_get_cursor(win)
@@ -524,11 +622,19 @@ function M.compute(win, cfg, limit, on_ready)
     return require("slop.core.ts").has_parser(buf) and {} or nil, 0
   end
   if cfg.mode ~= "topline" then
-    local cands = M.candidates(buf, crow, ccol, cfg.node_types, on_ready)
+    local cands, error_row = M.candidates(buf, crow, ccol, cfg.node_types, on_ready)
     if cands == false then
       return false, limit
     elseif not cands then
       return nil, 0
+    end
+    if win == api.nvim_get_current_win() and api.nvim_get_mode().mode:match("^[iR]") then
+      if ccol > 0 and not include_indented(buf, crow, cands, cfg, on_ready) then
+        return false, limit
+      end
+      if error_row and recover then
+        recover(win, cands, error_row)
+      end
     end
     for _, c in ipairs(cands) do
       -- a multi-line header the cursor is in shows only the rows above the cursor
@@ -541,8 +647,9 @@ function M.compute(win, cfg, limit, on_ready)
   -- topline: the context of the first row below the float; re-evaluated until the height is stable
   local h, groups = 0, {}
   for _ = 1, 4 do
-    -- the buffer row on screen row h (the filler lines above the topline belong to it)
-    local row = h < fill and top or height({ max_height = h - fill + 1 }).end_row
+    -- the first row below the float and its border (filler lines above the topline belong to it)
+    local below = h + (cfg.separator and h > 0 and 1 or 0)
+    local row = below < fill and top or height({ max_height = below - fill + 1 }).end_row
     local cands = M.candidates(buf, row, indent_col(buf, row), cfg.node_types, on_ready)
     if cands == false then
       return false, limit

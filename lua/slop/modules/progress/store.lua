@@ -20,6 +20,9 @@ local M = {}
 ---@field time? integer                os.time() at finish
 ---@field client_id? integer           origin "lsp"
 ---@field ai_id? integer               origin "ai", or a native item merged with an AI request
+---@field ai_kind? string             chat or fim, for source filtering
+---@field progress_id? string         native spinner ID, also supplied by its AI request
+---@field cancel_id? string           available cancellation target on public items()
 ---@field detail? string               extra info kept for the history ("provider · model")
 
 local items = {} ---@type table<string, slop.progress.Item>
@@ -54,7 +57,18 @@ local FIELDS = {
   percent = "number",
   client_id = "number",
   ai_id = "number",
+  ai_kind = "string",
+  progress_id = "string",
 }
+
+--- One window line per item. Match each run of whitespace once, including long indentation without a newline.
+---@param s string
+---@return string
+function M.single_line(s)
+  return vim.trim((s:gsub("%s+", function(ws)
+    return ws:find("[\r\n]") and " " or string.rep(" ", #ws)
+  end)))
+end
 
 ---@param item slop.progress.Item
 ---@param fields table
@@ -65,10 +79,8 @@ local function apply(item, fields)
       v = tostring(v)
     end
     if type(v) == want then
-      if want == "string" then
-        -- one window line per item: multi-line LSP/AI messages are flattened; tabs become spaces (a tab is drawn
-        -- up to 'tabstop' cells wide wherever it lands, which the right-aligned lines cannot measure)
-        v = vim.trim((v:gsub("%s*[\r\n]+%s*", " "):gsub("%s", " ")))
+      if want == "string" and f ~= "progress_id" then
+        v = M.single_line(v)
       end
       item[f] = v
     end
@@ -108,6 +120,9 @@ function M.update(key, fields)
     return create(key, fields), true
   end
   if item.status ~= "running" then
+    -- A pending picker retains the old object. Keep the display order, but give this run a fresh identity.
+    item = vim.deepcopy(item)
+    items[key] = item
     item.status, item.finished, item.ms, item.time = "running", nil, nil, nil
     -- a new run: the percentage of the finished one (100 after a success) is not its progress
     item.percent = nil

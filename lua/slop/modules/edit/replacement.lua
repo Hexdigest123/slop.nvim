@@ -188,6 +188,10 @@ function M.extract(message, ctx, diffs)
   if tag then
     return tag, "tag"
   end
+  -- A fence inside a cut-off Markdown replacement is only a piece of the requested text.
+  if terr == "unterminated" then
+    return nil, "the answer ended inside a <slop:replacement> block (truncated?)"
+  end
   local d = M.from_diffs(diffs or {}, ctx)
   if d then
     return d, "diff"
@@ -195,9 +199,6 @@ function M.extract(message, ctx, diffs)
   local fence = M.from_fence(message or "")
   if fence then
     return fence, "fence"
-  end
-  if terr == "unterminated" then
-    return nil, "the answer ended inside a <slop:replacement> block (truncated?)"
   end
   return nil, "the agent did not return a <slop:replacement> block"
 end

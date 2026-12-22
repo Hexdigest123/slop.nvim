@@ -34,6 +34,63 @@ describe("keymaps", function()
     assert.equal("", vim.fn.maparg(" sH", "n"))
   end)
 
+  it("explains explicit collisions for startup and lazy keys without replacing the existing maps", function()
+    local notices = {}
+    local notify = vim.notify_once
+    vim.notify_once = function(msg)
+      table.insert(notices, msg)
+    end
+    vim.keymap.set("n", "<F9>", "user-command")
+    vim.keymap.set("n", "<F10>", "user-todo")
+    h.source_plugin()
+    require("slop").setup({
+      command = { keymaps = { pick = "<F9>" } },
+      todo = { keymaps = { next = "<F10>" } },
+    })
+    require("slop").load("todo")
+    vim.wait(500, function()
+      return #notices > 0
+    end)
+    local pick, next_todo = vim.fn.maparg("<F9>", "n"), vim.fn.maparg("<F10>", "n")
+    vim.notify_once = notify
+    vim.keymap.del("n", "<F9>")
+    vim.keymap.del("n", "<F10>")
+    assert.equal("user-command", pick)
+    assert.equal("user-todo", next_todo)
+    assert.equal(1, #notices)
+    assert.matches("2 key conflict", notices[1])
+    local entries = require("slop.core.log").entries({ scope = "keymaps" })
+    assert.matches("slop%-command%-pick", vim.inspect(entries))
+    assert.matches("slop%-todo%-next", vim.inspect(entries))
+  end)
+
+  it("does not warn about a free key when the user already mapped the Plug elsewhere", function()
+    local notices = {}
+    local notify = vim.notify_once
+    vim.notify_once = function(msg)
+      notices[#notices + 1] = msg
+    end
+    vim.keymap.set("n", "<F6>", "<Plug>(slop-command-pick)")
+    vim.keymap.set("n", "<F7>", "<Plug>(slop-todo-next)")
+    h.source_plugin()
+    require("slop").setup({
+      command = { keymaps = { pick = "<F8>" } },
+      todo = { keymaps = { next = "<F9>" } },
+    })
+    require("slop").load("todo")
+    local flushed = false
+    vim.schedule(function()
+      flushed = true
+    end)
+    vim.wait(500, function()
+      return flushed
+    end)
+    vim.notify_once = notify
+    assert.equal("", vim.fn.maparg("<F8>", "n"))
+    assert.equal("", vim.fn.maparg("<F9>", "n"))
+    assert.same({}, notices)
+  end)
+
   it("<Plug> stub loads the module and runs the handler", function()
     h.source_plugin()
     require("slop").setup({ hello = { enabled = true, silent = true } })

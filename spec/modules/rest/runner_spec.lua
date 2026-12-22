@@ -70,9 +70,9 @@ describe("rest runner", function()
         nil,
       },
       {
-        "explicit Cookie header skips -b but keeps -c",
+        "explicit Cookie header leaves the jar untouched",
         base({ cookie_jar = "/j.txt", headers = { { "Cookie", "a=b" } } }),
-        { "-sS", "--globoff", "-H", "Cookie: a=b", "--max-time", "30", "-c", "/j.txt" },
+        { "-sS", "--globoff", "-H", "Cookie: a=b", "--max-time", "30" },
         nil,
       },
       {

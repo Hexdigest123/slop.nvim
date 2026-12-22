@@ -76,9 +76,21 @@ function M.parse_fim(body)
   return out
 end
 
+local function finish_reason(c)
+  if type(c) == "table" then
+    local msg = c.message or c.delta
+    if type(msg) == "table" and type(msg.refusal) == "string" and msg.refusal ~= "" then
+      return "refusal"
+    end
+    if c.finish_reason ~= "" and c.finish_reason ~= vim.NIL then
+      return c.finish_reason
+    end
+  end
+end
+
 function M.parse_chat(body)
   local c = type(body) == "table" and body.choices and body.choices[1]
-  return choice_text(c) or ""
+  return choice_text(c) or "", finish_reason(c)
 end
 
 function M.delta(ev)
@@ -105,8 +117,8 @@ function M.delta(ev)
     end
   end
   local text = choice_text(c)
-  local done = type(c) == "table" and c.finish_reason ~= nil and c.finish_reason ~= vim.NIL or nil
-  return text ~= "" and text or nil, done
+  local reason = finish_reason(c)
+  return text ~= "" and text or nil, (reason ~= nil and reason ~= vim.NIL) or nil, nil, reason
 end
 
 M.error_message = P.error_message

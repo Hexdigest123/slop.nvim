@@ -1,4 +1,4 @@
-*slop-doc.txt*  AI-written doc comments for slop.nvim
+*slop-doc.txt*  Doc comments and local parameter checks for slop.nvim
 
 ==============================================================================
 CONTENTS                                                   *slop-doc-contents*
@@ -22,8 +22,10 @@ writes the text as well. Put the cursor anywhere in a function, class or
 type and press `<leader>nd`. The comment is shown as an inline diff with the
 cursor on it, and you keep it with `ga`/`gA` or drop it with `gr`/`gR`.
 
-If the item already has a doc comment, the model updates that comment and
-the diff replaces it. You never get a second comment.
+If the item already has an attached doc comment, the model updates it.
+After a signature change, use |:Slop-doc-check| to compare parameter names
+locally. Checking uses the current buffer, makes no AI request and changes
+no text.
 
 The module loads on its first key press or `:Slop doc`. It needs a
 treesitter parser for the buffer.
@@ -54,27 +56,34 @@ treesitter parser for the buffer.
      `local x =`, `type X struct`), in Lua and JavaScript/TypeScript also a
      declaration whose value starts on the line after its `=` or `:`
      (`const f =` / `  (a) =>` / `  (b) => { ... }`, found from the
-     declaration's line as well), its decorators and C++ `template <...>`
-     line, the Rust `#[...]` attributes above it, and the tool directives
-     directly above it (`// eslint-disable-next-line`, `// @ts-ignore`,
-     `// NOLINT...`, `//go:...`, `//nolint`, `---@diagnostic`,
-     `-- stylua: ignore`, `# shellcheck`, `# rubocop:`, ...). The comment
-     goes above all of these; directives are kept as they are.
+     declaration's line as well), its decorators, C++ `template <...>`,
+     `friend` and `extern "C"` headers, Rust `#[...]` attributes and tool
+     directives directly above it (`// eslint-disable-next-line`,
+     `// @ts-ignore`, `// NOLINT...`, `//go:...`, `//nolint`,
+     `---@diagnostic`, `-- stylua: ignore`, `# shellcheck`, `# rubocop:`,
+     ...). Doc inserts the comment above them and leaves directives intact.
 2. Existing doc comment. Comment lines, or one block comment, directly above
    the item (no blank line in between, each comment on its own line) count
-   as its doc comment. A shebang line (`#!`), Rust `//!` lines and a tool
-   directive above the comment (`-- stylua: ignore`, `// clang-format off`,
-   `//go:generate ...`) never do, and nothing above them either. Neither
-   does a license header (`Copyright ...`, `SPDX-License-Identifier`),
-   including the plain comments under its license line
-   (`// Licensed under ...`); a comment in doc style under it (`/** */`,
-   `///`, `---`) is the item's doc.
-   In Python the existing doc is the leading constant string of the body.
-   Bytes and f-strings are code, never docstrings. A body
-   on the header's line (also after a multi-line signature: `): return a`)
-   is not supported.
+   as its doc comment. A shebang line (`#!`), Rust inner docs (`//!` or
+   `/*! ... */`) and tool directives above the comment (`-- stylua: ignore`,
+   `// clang-format off`, `//go:generate ...`) are excluded along with
+   anything above them. Doc also preserves license headers (`Copyright ...`,
+   `SPDX-License-Identifier`) and the plain comments that continue them
+   (`// Licensed under ...`). A doc-style comment below a license header
+   (`/** */`, `///`, `---`) belongs to the item.
+   The first statement of a Lua block and nested C/C++ types also use
+   comments and directives attached to their enclosing syntax node.
+   In Python the existing doc is a leading constant string statement.
+   Tuples, bytes and f-strings stay in the code. Put the body on its own
+   line and keep the docstring on separate lines: Doc refuses to replace
+   `"""Old."""; return x` or a docstring with a trailing comment.
+
+   Regenerating an untouched Doc proposal withdraws it first. The next
+   request sees the original doc, and `gR` restores that original. If you
+   edited the proposal, decided some hunks or have another review over
+   the item, finish that review before requesting a new comment.
 3. Request. These are sent to the provider, all redacted (|slop-doc-privacy|):
-   - the relative path and the filetype;
+   - the relative path (basename outside the project) and filetype;
    - the kind and name of the item;
    - some context: the first `context_lines / 2` lines of the file (usually
      imports), up to `context_lines` lines before the item and
@@ -87,17 +96,24 @@ treesitter parser for the buffer.
    when that is the first line of the buffer). The native progress
    message shows it as well (the statusline, OSC 9;4 in the terminal) and
    can be cancelled from there. `:Slop doc cancel` also cancels. Starting a
-   new request in the same buffer cancels the running one, and so does
-   disabling the module.
-5. Answer. `<think>` blocks and the code fence around the answer are
-   removed (a fenced example inside the doc stays). Code that the model
+   new request in the same buffer, unloading the buffer or disabling Doc
+   cancels the running request.
+5. Answer. Leading `<think>` blocks and the wrapping fence are removed.
+   Literal tags and fenced examples inside the doc stay. Code that the model
    echoed around the comment is dropped (a line equal to or a prefix of one
    of the item's lines), and so are echoed tool directives. What is left
-   must be comment lines, or one docstring for Python. Anything else is
-   reported as an error and nothing is inserted. The raw answer is in
-   `:Slop log`. Empty lines between line comments become an empty comment
-   line (`---`, `//`). The lines are then re-indented to the item's
-   indentation (Python: the body's).
+   must be comment lines, or one docstring for Python. Doc rejects an
+   unclosed wrapper, invalid delimiters, PHP attributes, Rust inner docs
+   and C/C++ splices that could extend a line comment or end a block early.
+   If the provider reports a token limit, no preview opens, even when the
+   fragment looks complete. Raise `doc.max_tokens` for API
+   requests or shorten the requested comment. Empty lines between line
+   comments become an empty comment line (`---`, `//`). The lines are
+   re-indented to the item's indentation (Python: the body's).
+
+   `:Slop log` records the rejection reason. To include the parser language
+   and reply size in diagnostics, set `log = { level = "debug" }` at the
+   top level of `setup()`. Doc omits the raw answer even at debug level.
 6. Review. |slop-edit-diff| applies the lines as a preview. Keys
    (buffer-local, normal mode, see |slop-edit-workflow| step 4): `ga`
    accept the hunk, `gr` reject it, `gA` / `gR` all, `]h` / `[h` next /
@@ -107,11 +123,12 @@ treesitter parser for the buffer.
    It is not moved when it left the item meanwhile, outside Normal mode or
    in another buffer: a message then says where the review is, and `]h`
    jumps to it. The whole review is one undo step. An answer equal to the
-   existing comment changes nothing and says so. If
-   the lines being replaced changed while the request ran, the answer is
-   discarded with a warning (and the progress message reports it as
-   failed). Lines added above the item (or above its doc comment) are fine:
-   the target is tracked with an extmark.
+   existing comment changes nothing and says so. Doc tracks the item and
+   its comment as lines move. It discards the reply if the target or its
+   code changed, another doc appeared or a review now overlaps the item.
+
+   A preview changes the live buffer. `:write` and `:wa` save pending
+   changes too. If you reject them afterwards, write again to update disk.
 
 ==============================================================================
 3. KEYMAPS                                                  *slop-doc-keymaps*
@@ -140,6 +157,27 @@ under `doc.keymaps` to disable it.
 
 :Slop doc cancel                                            *:Slop-doc-cancel*
         Cancel the running request in the current buffer.
+
+:Slop doc check                                              *:Slop-doc-check*
+        Compare the enclosing function's parameters to its attached tags.
+        For example, after renaming `path` to `filename`, the message is
+        `missing: filename; stale: path`. A match reports the number of
+        parameters. Missing tags count as missing names, even if the
+        function has no doc. The command needs no provider credentials;
+        the shared `ai = false` switch disables the entire Doc module.
+
+        Supported tags, one per line after the comment leader:
+        - LuaLS `---@param name type`, `name?` and `...`; LDoc `@param`,
+          `@tparam type name`, `[opt]` modifiers and `@string`, `@number`,
+          `@int`, `@bool`, `@table`, `@tab`, `@func`, `@thread`.
+        - JavaScript, TypeScript and TSX JSDoc `@param`, `@arg` and
+          `@argument`, with optional `{type}`, `[name=default]` and rest
+          parameters. Property tags such as `options.size` are ignored.
+
+        The check compares names only. Order, types, descriptions and
+        return values are outside its scope. It ignores implicit Lua
+        `self` on `:` methods and TypeScript `this`. Other languages and
+        destructured parameters produce an explanatory warning.
 
 ==============================================================================
 5. CONFIGURATION                                             *slop-doc-config*
@@ -228,7 +266,11 @@ Kinds per language (abridged):
            own)
   rust     func: fn; class: struct, impl, trait, union, mod; type: enum, type
   c/cpp    func: definitions and prototypes; class: struct, union, class
-           with a body; type: enum, typedef, using alias, concept
+            with a body; type: enum, typedef, using alias, concept
+           Inside a C++ block, `Guard lock(mu);` and `Foo value(a * b);`
+           can also look like function prototypes. Without type information
+           Doc prefers the enclosing function for ambiguous local declarations.
+           Explicit `extern` declarations and class members stay eligible.
 
 ==============================================================================
 8. PRIVACY                                                  *slop-doc-privacy*
@@ -236,13 +278,15 @@ Kinds per language (abridged):
 Everything sent to the provider goes through |slop-secrets| first:
 - a buffer matching a secret glob (`.env*`, `*.pem`, `*.key`, ..., and the
   cloak rules) is refused: nothing is sent;
+- unsafe filenames and item names are omitted. The assembled prompt,
+  including metadata, styles and instructions, is checked for secrets;
 - secret spans in the context, the code and the existing doc are replaced by
   `<redacted>`, and the prompt tells the model never to guess them. An answer
   that contains `<redacted>` while the replaced lines did not is refused:
   it would overwrite the hidden value.
 Toggling the cloak display (`:Slop cloak toggle`) does not turn redaction
-off. Only the lines described in |slop-doc-flow| are sent, never the whole
-file.
+off. The prompt includes only the ranges described in |slop-doc-flow|.
+Those ranges may cover a short file. See |slop-ai-acp| for agent access.
 
 ==============================================================================
 9. LUA API                                                      *slop-doc-api*
@@ -262,11 +306,26 @@ doc.cancel({buf})                                          *slop-doc.cancel()*
 
 doc.is_running({buf})                                  *slop-doc.is_running()*
 
+doc.check({opts})                                           *slop-doc.check()*
+        Run |:Slop-doc-check| without a notification. Optional `buf` and
+        0-based `pos = {row, col}` work as in |slop-doc.generate()|.
+        Returns `{ ok, params, documented, missing, stale }`: `ok` is
+        true if both differences are empty. `params` and `missing` are
+        in signature order, `documented` and `stale` in tag order.
+        Returns `nil, err` for unsupported input or no function. Example: >lua
+            local result, err = require("slop").doc.check()
+            if result then
+              vim.print(result.missing, result.stale)
+            else
+              vim.notify(err)
+            end
+<
 doc.find({buf}, {pos}, {kind})                               *slop-doc.find()*
         The target `generate()` would use, without sending anything:
-        `{ kind, type, lang, filetype, name?, signature, rows, range,
-        indent, doc, docstring }`. `filetype` is the filetype of the item's
-        code (for embedded code that of its language, not the buffer's).
+        `{ buf, kind, type, lang, filetype, name?, signature, pos, rows,
+        range, indent, doc, docstring }`. For embedded code, `filetype`
+        is the filetype of the embedded language.
+        `pos` is the matched node's 0-based start position,
         `rows` are the item's 0-based rows (inclusive),
         `range` the 0-based rows `[s, e)` the comment replaces (`s == e`
         inserts) and `doc` the existing doc lines. Returns `nil, err` when

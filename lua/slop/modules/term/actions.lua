@@ -1,4 +1,4 @@
---- term module behaviour: one project-root shell terminal (float by default, split/vsplit on demand).
+--- term module behaviour: named shell sessions per project (float by default, split/vsplit on demand).
 --- Required lazily by modules/term/init.lua. The terminal primitive lives in core/term.lua.
 ---@class slop.term.actions
 local M = {}
@@ -7,9 +7,10 @@ local api = vim.api
 
 M.layouts = { "float", "split", "vsplit" }
 
-local state = {
-  term = nil, ---@type slop.Term?
-}
+-- Core owns the job lifetime. Keep its identity, never just a recyclable id or a shell name.
+local sessions = setmetatable({}, { __mode = "k" }) ---@type table<slop.Term, {root: string, name: string}>
+local selected = {} ---@type table<string, string>  project root -> session name
+local picker ---@type {handle?: slop.picker.Handle}?
 
 local function cfg()
   return require("slop.config").get("term")
@@ -54,14 +55,15 @@ end
 
 --- Working directory from config.
 ---@param cwd string|fun(): string
+---@param root? string
 ---@return string
-function M.resolve_cwd(cwd)
+function M.resolve_cwd(cwd, root)
   local computed = type(cwd) == "function"
   if computed then
     cwd = cwd()
   end
   if cwd == nil or cwd == "root" then
-    return require("slop.core.project").root()
+    return root or require("slop.core.project").root()
   elseif cwd == "cwd" then
     return vim.fn.getcwd()
   end
@@ -75,9 +77,29 @@ function M.resolve_cwd(cwd)
   return vim.fs.normalize(vim.fn.expand(cwd))
 end
 
+local function bind(t)
+  local key = cfg().keymaps.normal_mode
+  if key and api.nvim_buf_call(t.buf, function()
+    return vim.fn.maparg(key, "t") == ""
+  end) then
+    require("slop.core.keymaps").apply_buf("term", t.buf)
+  end
+end
+
+local function unbind(buf)
+  local maps = buf and api.nvim_buf_get_keymap(buf, "t") or api.nvim_get_keymap("t")
+  for _, map in ipairs(maps) do
+    if map.desc == "slop: terminal normal mode" and vim.keycode(map.rhs or "") == vim.keycode("<C-\\><C-n>") then
+      pcall(vim.keymap.del, "t", map.lhs, { buf = buf })
+    end
+  end
+end
+
 ---@param c table term config
+---@param root string
+---@param name string
 ---@return slop.term.Spec
-function M.term_spec(c)
+function M.term_spec(c, root, name)
   local f = c.float or {}
   local wo = {
     winhighlight = "Normal:SlopTermNormal,NormalFloat:SlopTermNormal,FloatBorder:SlopTermBorder,"
@@ -88,8 +110,10 @@ function M.term_spec(c)
   end
   return {
     cmd = M.shell_cmd(c.shell),
-    cwd = M.resolve_cwd(c.cwd),
+    cwd = M.resolve_cwd(c.cwd, root),
+    name = name ~= "default" and name or nil,
     owner = "term",
+    interactive_shell = true,
     layout = c.layout,
     float = {
       width = f.width,
@@ -108,45 +132,178 @@ function M.term_spec(c)
     hide_on_leave = c.hide_on_leave,
     close_on_exit = c.close_on_exit,
     on_open = function(t)
-      require("slop.core.keymaps").apply_buf("term", t.buf)
+      sessions[t] = { root = root, name = name }
+      if require("slop.core.registry").is_loaded("term") then
+        bind(t)
+      end
     end,
   }
 end
 
---- The module's terminal if it is alive.
----@return slop.Term?
-function M.current()
-  local t = state.term
-  if t and core().get(t.id) == t and t.buf and api.nvim_buf_is_valid(t.buf) then
-    return t
+-- A term:// buffer has no file root. Operate on the shell under the cursor there, even when another tab
+-- selected a different session or Neovim's cwd belongs to a different project.
+local function context()
+  local here = sessions[core().from_buf()]
+  if here then
+    return here.root, here.name
   end
-  state.term = nil
-  return nil
+  local root = require("slop.core.project").root()
+  return root, selected[root] or "default"
 end
 
---- The module's terminal, spawned (hidden) when needed.
----@return slop.Term?
-function M.ensure()
-  local t = M.current()
-  if t then
-    return t
+local function live(t)
+  return core().get(t.id) == t and t.buf and api.nvim_buf_is_loaded(t.buf)
+end
+
+local function find(root, name)
+  for t, session in pairs(sessions) do
+    if session.root == root and session.name == name and live(t) then
+      return t
+    end
   end
-  local spec = M.term_spec(cfg())
-  t = core().spawn(spec)
-  state.term = t
+end
+
+---@return slop.Term?
+function M.current()
+  return find(context())
+end
+
+--- A terminal whose job exited (kept by `close_on_exit`) is replaced by a
+--- fresh one, unless `keep_shown` and it is visible here (its output stays readable until it is hidden).
+---@param keep_shown? boolean
+---@param name? string
+---@return slop.Term?
+local function usable(keep_shown, name)
+  local root, current = context()
+  name = name or current
+  local t = find(root, name)
+  if t then
+    if t:is_running() or (keep_shown and t:is_visible()) then
+      return t
+    end
+    t:kill()
+  end
+  return core().spawn(M.term_spec(cfg(), root, name))
+end
+
+--- Running sessions in this project, including hidden ones.
+---@return {name: string, term: slop.Term, selected: boolean}[]
+function M.list()
+  local root, current = context()
+  local list = {}
+  for t, session in pairs(sessions) do
+    if session.root == root and live(t) and t:is_running() then
+      list[#list + 1] = { name = session.name, term = t, selected = session.name == current }
+    end
+  end
+  table.sort(list, function(a, b)
+    return a.name < b.name
+  end)
+  return list
+end
+
+local function cancel_picker()
+  local previous = picker
+  picker = nil
+  if previous and previous.handle then
+    previous.handle.close()
+  end
+end
+
+local function pick(root)
+  local items = M.list()
+  if #items == 0 then
+    log().notify("no running sessions in this project; start one with :Slop term use {name}")
+    return
+  end
+  -- The picker would otherwise close this float on WinLeave and return
+  -- to an arbitrary split, which can belong to a different project.
+  local here = core().from_buf()
+  if here and here.spec.hide_on_leave and here:layout_of(api.nvim_get_current_win()) == "float" then
+    here:hide()
+  end
+  local request = {}
+  picker = request
+  request.handle = require("slop.core.ui.picker").pick(items, {
+    prompt = "Terminal sessions",
+    format = function(item)
+      return (item.selected and "* " or "  ") .. item.name .. "  " .. item.term.cwd
+    end,
+    on_select = function(item)
+      if picker ~= request then
+        if item then
+          log().notify("terminal selection expired; run :Slop term use again", vim.log.levels.WARN)
+        end
+        return
+      end
+      picker = nil
+      if item then
+        if context() ~= root or find(root, item.name) ~= item.term or not item.term:is_running() then
+          log().notify("project or terminal changed; pick a session again", vim.log.levels.WARN)
+          return
+        end
+        M.use(item.name)
+      end
+    end,
+  })
+  return request.handle
+end
+
+--- Select a project session, creating it if needed. No name opens the running-session picker.
+---@param name? string
+---@return slop.Term|slop.picker.Handle|nil
+function M.use(name)
+  cancel_picker()
+  local root, current = context()
+  if name == nil then
+    return pick(root)
+  end
+  if type(name) ~= "string" or not name:match("^[%w_.-]+$") then
+    log().notify("session name must contain only letters, digits, dot, underscore or hyphen", vim.log.levels.WARN)
+    return nil
+  end
+  local previous = find(root, current)
+  local t = usable(true, name)
+  if not t then
+    return nil
+  end
+  if t:is_visible() then
+    t:focus()
+  elseif not t:show({ layout = cfg().layout }) then
+    return nil
+  end
+  selected[root] = name
+  if previous and previous ~= t and previous:is_visible() then
+    previous:hide()
+  end
   return t
 end
 
---- The module's terminal with a running shell: one whose job exited (kept by `close_on_exit`) is replaced by a
---- fresh one, unless `keep_shown` and it is visible here (its output stays readable until it is hidden).
----@param keep_shown? boolean
----@return slop.Term?
-local function usable(keep_shown)
-  local t = M.current()
-  if t and not t:is_running() and not (keep_shown and t:is_visible()) then
-    t:kill()
+function M.setup()
+  for t in pairs(sessions) do
+    if live(t) then
+      bind(t)
+    end
   end
-  return M.ensure()
+end
+
+function M.teardown()
+  cancel_picker()
+  unbind(nil) -- the global <Plug> of the string-valued terminal-mode mapping
+  local running = 0
+  for t in pairs(sessions) do
+    if live(t) then
+      unbind(t.buf)
+      core().cancel_pending(t)
+      core().hide(t, true) -- preserve the job and scrollback for re-enable
+      if t:is_running() then
+        running = running + 1
+      end
+    end
+  end
+  if running > 0 then
+    log().notify(("kept %d shell job(s) running; :Slop modules enable term to reconnect"):format(running))
+  end
 end
 
 ---@param layout? string
@@ -368,10 +525,18 @@ function M.expand(cmd)
         stop = SPECIAL[word] and e or nil
       end
       if stop then
+        local item = cmd:sub(i, stop)
+        local mods = stop + 1
         while cmd:find("^:[p8~.htreS]", stop + 1) do
           stop = stop + 2
         end
-        local ok, value = pcall(vim.fn.expand, cmd:sub(i, stop)) -- E194/E499 when there is nothing to expand to
+        -- A shell can start in a different directory and `cd` independently at any time. Resolve the file
+        -- before applying modifiers (especially :S); an explicit :t, :. or :~ still asks for that form.
+        local suffix = cmd:sub(mods, stop)
+        if (c == "%" or c == "#") and not suffix:match("^:p") then
+          item = item .. ":p"
+        end
+        local ok, value = pcall(vim.fn.expand, item .. suffix) -- E194/E499 when there is nothing to expand to
         if not ok or value == "" then
           return nil
         end
@@ -403,7 +568,6 @@ function M.kill()
   if t then
     t:kill()
   end
-  state.term = nil
 end
 
 return M

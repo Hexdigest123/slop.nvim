@@ -105,6 +105,40 @@ describe("cloak patterns", function()
     )
   end)
 
+  -- Instrument only synchronous scans in this test process. Always restore
+  -- the library, including when the scanner raises an error.
+  local function count_searches(line, fn, ...)
+    local original, counts, total = string.find, {}, 0
+    -- selene: allow(incorrect_standard_library_use)
+    string.find = function(text, pat, ...)
+      if text == line then
+        total = total + 1
+        counts[pat] = (counts[pat] or 0) + 1
+      end
+      return original(text, pat, ...)
+    end
+    local ok, result = pcall(fn, ...)
+    -- selene: allow(incorrect_standard_library_use)
+    string.find = original
+    assert(ok, result)
+    return result, counts, total
+  end
+
+  it("reuses deferred matches and misses, but retries ^ relative to the next start", function()
+    local pats = { { "XX" }, { "later=%w+" }, { "=%w+" } }
+    local line = ("a=one "):rep(400) .. "later=two"
+    local result, counts = count_searches(line, P.match_line, line, pats, true)
+    assert.equal(401, #result)
+    for i = 1, 400 do
+      assert.equal("one", line:sub(result[i].col + 1, result[i].end_col))
+    end
+    assert.equal("ater=two", line:sub(result[401].col + 1, result[401].end_col))
+    assert.equal(1, counts.XX)
+    assert.equal(2, counts["later=%w+"])
+    local anchored = { { file_pattern = "*", cloak_pattern = { "=x", "^xyz" } } }
+    assert.are.same({ { "x", "" }, { "yz", "" } }, spans(anchored, "a=xyz"))
+  end)
+
   it("terminates on single-char and empty matches (cloak.nvim infinite loop)", function()
     local r = { { file_pattern = "*", cloak_pattern = "=%S*" } }
     assert.are.same({ { "x", "" } }, spans(r, "A= B=x"))
@@ -175,6 +209,19 @@ describe("cloak patterns", function()
     assert.are.same({}, P.validate(P.builtin, "builtin"))
   end)
 
+  it("rejects single rules, sparse lists and malformed inner lists", function()
+    local rule = { file_pattern = "*.yaml", cloak_pattern = ":.+" }
+    assert.matches("list of rules", P.validate(rule, "patterns")[1])
+    assert.matches("list of rules", P.validate({ [2] = rule }, "patterns")[1])
+    for _, field in ipairs({ "file_pattern", "cloak_pattern" }) do
+      local r = vim.deepcopy(rule)
+      r[field] = { [1] = r[field], [3] = "lost" }
+      assert.matches(field, P.validate({ r }, "patterns")[1])
+    end
+    local valid = { { file_pattern = "*", cloak_pattern = { "(a=).+", replace = "%1" } } }
+    assert.are.same({}, P.validate(valid, "patterns"))
+  end)
+
   it("validate catches pattern errors that only show up when the matcher reaches them", function()
     -- string.find("", pat) accepts all of these; matching "API_KEY=x" etc. throws
     local bad = {
@@ -234,6 +281,7 @@ describe("cloak patterns", function()
       assert.are.same({}, apply("/p/http-client.env.json", '  "dev": {'))
       -- an escaped quote does not end the masked value
       assert.are.same({ 'has\\"quote"' }, apply("/p/http-client.private.env.json", '  "password": "has\\"quote",'))
+      assert.are.same({ [[a\"tail\\"]], "ok" }, apply("/p/http-client.env.json", [[{"x":"a\"tail\\","y":"ok"}]]))
     end)
 
     it(".npmrc / .netrc / aws credentials", function()
@@ -295,6 +343,9 @@ describe("cloak patterns", function()
         ['{"password": "q\\"", "user": "bob"}'] = { 'q\\""' },
         ['{"token": "l1\\nl2\\nl3\\nl4\\n", "user": "bob"}'] = { 'l1\\nl2\\nl3\\nl4\\n"' },
         ['{"token": "a\\"b\\"c\\"d\\"", "user": "bob"}'] = { 'a\\"b\\"c\\"d\\""' },
+        [ [[{"token":"a\"b\"c\"d\\","user":"bob"}]] ] = { [[a\"b\"c\"d\\"]] },
+        [ [[{"token":"abc\"still open\]] ] = { [[abc\"still open\]] },
+        ['{"user":"bob", "password":"partial'] = { "partial" },
         -- one character, and nothing to hide
         ['{"key": "k", "user": "bob"}'] = { 'k"' },
         ['{"password": "", "user": "bob"}'] = {},
@@ -304,6 +355,67 @@ describe("cloak patterns", function()
       for line, want in pairs(cases) do
         assert.are.same(want, apply("/p/api.http", line), line)
       end
+    end)
+
+    it("scans long HTTP bodies once per field, including mixed key names", function()
+      local fields, expected = {}, {}
+      for i = 1, 400 do
+        local value = ("a"):rep(32) .. i
+        fields[i] = ('"%s":"%s"'):format(i % 2 == 0 and "secret" or "password", value)
+        expected[i] = value .. '"'
+      end
+      local line = "{" .. table.concat(fields, ",") .. "}"
+      local result, _, n = count_searches(line, apply, "/p/api.http", line)
+      assert.are.same(expected, result)
+      assert.truthy(n <= 3 * #fields, n .. " searches")
+    end)
+
+    it("protects only credential assignments in shell configuration and scripts", function()
+      local values = {
+        ["export SOME_KEY_KEY=some-value-value"] = { "some-value-value" },
+        ['export "MY_KEY=x"'] = { "x" },
+        [ [[local 'PGPASSWORD=one two' "API_KEYS=abc" PATH=/bin]] ] = { "one two", "abc" },
+        [ [[declare -rx "TOKEN=one \" two" 'NORMAL=ok']] ] = { [[one \" two]] },
+        [ [[typeset -gx 'DB_PASS=one' "MY_KEY=two"; echo "KEY=sample"]] ] = { "one", "two" },
+        [ [[readonly "API_KEY=unfinished value]] ] = { "unfinished value" },
+        [ [[export "MY_KEY=first"suffix]] ] = { [[first"suffix]] },
+        [ [[export "PATH=/bin" "KEYBOARD=uk" "MONKEYS=two"]] ] = {},
+        [ [[API_KEYS[0]=abc API_KEYS[dev]+=xyz]] ] = { "abc", "xyz" },
+        [ [[API_KEYS+=(one "a ) b" 'three' four\ five) # public]] ] = { [[(one "a ) b" 'three' four\ five)]] },
+        [ [[declare -a COLORS=(red blue) PGPASSWORD=value]] ] = { "value" },
+        ["  export API_TOKEN = 'a # b'  # keep"] = { "a # b" },
+        [ [[DB_PASSWORD="a \" b" ; echo ok]] ] = { [[a \" b]] },
+        [ [[export TOKEN=$'abc\' def' # comment]] ] = { [[$'abc\' def']] },
+        ["export API_SECRET = abcde== # keep"] = { "abcde==" },
+        [ [[export EMPTY= SECRET=foo\ bar USER=public]] ] = { [[foo\ bar]] },
+        ["# export AWS_SECRET_ACCESS_KEY=demo123"] = { "demo123" },
+        ["local clientSecret='several words"] = { "several words" },
+        ['typeset -gx KEY="one" TOKEN=two; export USER=me'] = { "one", "two" },
+        ["export PATH=$HOME/bin:$PATH LANG=C KEYBOARD=us MONKEY=banana"] = {},
+        ["PWD=/tmp SSH_AUTH_SOCK=/tmp/socket EDITOR=nvim"] = {},
+        [ [[echo "export KEY=fake" # ordinary text]] ] = {},
+        [ [[PASSWORD=$(printf '%s' "synthetic input") # public]] ] = { [[$(printf '%s' "synthetic input")]] },
+      }
+      for line, expected in pairs(values) do
+        assert.are.same(expected, apply("/p/.zshrc", line), line)
+      end
+      for _, path in ipairs({
+        ".zshenv",
+        ".zprofile",
+        ".zlogin",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".kshrc",
+        "/etc/zsh/zshrc",
+        "/etc/bash.bashrc",
+        "run.sh",
+        "run.bash",
+        "run.zsh",
+      }) do
+        assert.are.same({ "value" }, apply(path, "export MY_CREDENTIALS=value"), path)
+      end
+      assert.are.same({}, apply("ordinary.txt", "export PASSWORD=visible"))
     end)
   end)
 end)

@@ -297,7 +297,7 @@ end
 local function ask(cmd)
   local mod = require("slop.core.registry").load("ask", { report = true })
   if mod then
-    mod.ask(cmd.args)
+    mod.ask(cmd.args, cmd)
   end
 end
 
@@ -313,7 +313,7 @@ local function install()
           ask_commands[alias] = slop
         end
       end
-      api.nvim_create_user_command("SlopAsk", ask, { nargs = "*", desc = "slop: ask about the project" })
+      api.nvim_create_user_command("SlopAsk", ask, { nargs = "*", range = true, desc = "slop: ask about the project" })
       ask_commands.SlopAsk = ask
     end
   elseif ask_commands.SlopAsk then
@@ -359,12 +359,15 @@ local function apply_keys(name, entry, km, ai)
     if (ai or not key.ai) and type(lhs) == "string" and lhs ~= "" then
       local rhs = plug(name, action)
       for _, mode in ipairs(modes(key.mode)) do
-        if vim.fn.maparg(lhs, mode) == "" and vim.fn.hasmapto(rhs, mode) == 0 then
+        local current = vim.fn.maparg(lhs, mode)
+        if current == "" and vim.fn.hasmapto(rhs, mode) == 0 then
           vim.keymap.set(mode, lhs, rhs, { remap = true, desc = key.desc })
           local set = vim.fn.maparg(lhs, mode, false, true)
           -- Remember the lhs as mapped: "<leader>" expands to the mapleader of now, and after a
           -- mapleader change the next sync must still find this map to move it.
           applied[#applied + 1] = { mode = mode, lhs = set.lhs or lhs, rhs = set.rhs or rhs }
+        elseif km[action] and current ~= "" and current ~= rhs then
+          require("slop.core.keymaps").warn_conflict(mode, lhs, rhs)
         end
       end
     end

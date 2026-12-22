@@ -63,6 +63,11 @@ diff you accept or reject hunk by hunk.
      `ga` accept the hunk under the cursor     `gr` reject it
      `gA` accept all hunks                     `gR` reject all
      `]h` / `[h` next / previous hunk          `<C-r>` refine
+   Use |:Slop-edit-reviews| to find pending reviews in other buffers.
+   `:write` and `:wa` save the applied preview, including pending hunks.
+   Slop warns before writing a buffer with unreviewed changes and lets
+   the write proceed. If you reject changes afterwards, write the buffer
+   again to put the restored text on disk.
    The whole review is one undo step: `u` after accepting restores the
    original text. Rejecting everything right away leaves the buffer exactly
    as it was (not even 'modified'). While the review is open, `u` takes back
@@ -86,12 +91,19 @@ diff you accept or reject hunk by hunk.
    `edit.keymaps.diff` if you use them during reviews.
 5. `<C-r>` (refine) asks for changes to the original region. With an API,
    slop resends the redacted conversation. With ACP it uses the same agent
-   session. The shown diff is withdrawn and the new answer is shown.
+   session. You can attach new `@file` references in the refine prompt.
+   If the model proposes a credential, you can ask it to remove it while
+   the proposal is unchanged. The follow-up omits the live preview and
+   redacts credentials in the conversation sent to the API.
+   The shown diff is withdrawn and the new answer is shown.
    Refine needs an active review and a buffer it can change:
    when the agent process is gone (it crashed, or its command changed in
    `ai.agents`), the buffer is not 'modifiable', or another change rewrote
    the review's lines beyond recognition (a formatter, a filter), refine
    says so and the shown diff stays for you to accept or reject.
+   The same applies if the source, project, provider or secrets policy
+   changed. Reconfiguring slop invalidates the conversation. Start a new
+   edit to use the current settings.
 
                                                           *slop-edit-tracking*
 The region is tracked while the request runs, so you can go on editing.
@@ -101,9 +113,13 @@ whatever you type from there. What you type into the region is.
 
 Conflict guard: if you change the region while the request is running, the
 answer is diffed against the current text, a warning line is shown and the
-diff is never applied automatically (even with `apply = "auto"`). If the
-region was deleted, or the buffer is no longer 'modifiable', the request
-fails and the answer goes to a scratch buffer instead. Replacing all of the
+diff is never accepted automatically (even with `apply = "auto"`). Refine
+keeps comparing against the original text sent to the model. A conflict
+still needs review on subsequent turns.
+
+If the region was deleted, the buffer was unloaded, reloaded or renamed,
+or 'modifiable' was turned off, the answer goes to a scratch buffer instead.
+Reopening the same file cannot revive a pending edit. Replacing all of the
 region's text at once (`cc` on a one-line region, a filter over the buffer)
 deletes it; a region whose very text is back in place, as after undo and
 redo, is found again.
@@ -111,12 +127,13 @@ redo, is found again.
                                                            *slop-edit-results*
 Results never interrupt you. The diff of an edit only changes the buffer.
 The windows of the other results (the float of `explain`, the buffer of
-`tests`, the raw answer of a failed request) open while you are in Normal
+`tests`, the recovery buffer for a failed edit) open while you are in Normal
 mode in a normal window; while you type, select, sit in a prompt or in the
 command-line window they wait until you are done, and a message tells you
-that the answer is ready. The raw answer of a failed request opens beside
-your window without taking the focus. When no window can be opened (no
-room), the message names the buffer (`:buffer N`).
+that the answer is ready. A failed request's answer opens beside your
+window in `slop://edit/output-{id}`, with detected secrets redacted. Your
+window keeps focus. If there is no room, the message names the buffer
+(`:buffer N`).
 
 ==============================================================================
 3. KEYMAPS                                                  *slop-edit-keymaps*
@@ -149,9 +166,9 @@ none of them (reviews are then driven through the Lua API of the diff,
     `:'<,'>Slop edit make this faster` works. An instruction that starts
     with the word `run`, `preset` or `agent` needs the explicit `run`
     (`:Slop edit run run the tests first`): those words are subcommands
-    with arguments. `list ...` and `cancel ...` are instructions unless
-    they are the subcommands below (`list` alone; `cancel`, `cancel all`,
-    `cancel {id}`).
+    with arguments. `list ...`, `reviews ...` and `cancel ...` are
+    instructions unless they are the subcommands below (`list` or `reviews`
+    alone; `cancel`, `cancel all`, `cancel {id}`).
 
 :[range]Slop edit preset [name]
     Run a preset (picker without a name).
@@ -159,13 +176,26 @@ none of them (reviews are then driven through the Lua API of the diff,
 :Slop edit agent [name]
     Switch new edits to a named ACP agent for this session (picker without
     a name). This overrides the configured provider for new edits.
+    An edit already opening a session keeps its original agent.
 
 :Slop edit cancel [all|{id}]
     Cancel the request under the cursor / the only one / pick one, or all,
     or the one with that id (`:Slop edit list` shows the ids).
 
 :Slop edit list
-    List running and in-review requests.
+    List running and in-review Edit requests.
+
+:Slop edit reviews                                        *:Slop-edit-reviews*
+    Pick a pending inline review in any buffer, including reviews from Doc
+    and REST. Each entry shows its review id, file, preview start line (`?`
+    if unknown) and pending hunk count. Protected paths are hidden. The
+    picker omits instructions, file contents and proposed text.
+
+    Select an entry to jump to its first remaining hunk in the current tab.
+    If the current split shows that buffer, it keeps focus.
+    If the review closed while you were picking, slop tells you and leaves
+    the other reviews alone. Navigation leaves all decisions to you.
+    Review ids are separate from the request ids in `:Slop edit list`.
 
 ==============================================================================
 5. PRESETS                                                  *slop-edit-presets*
@@ -208,12 +238,22 @@ Each request contains: the file path and filetype, the region (exactly once),
 `edit.surrounding` lines (default 50) before and after it, the project rules
 files and the files you mention. The instruction, preset text and follow-up
 instructions all pass through |slop-secrets| before reaching the agent.
+The project directory is fixed when the request starts. If there is no
+project marker, `:cd` and `:lcd` leave that request's context and relative
+`@file` references anchored to its original directory.
+
+In Git message buffers (`gitcommit`, `COMMIT_EDITMSG`, etc.) the implicit
+scope and surrounding context stop before Git's scissors line or the first
+`diff --git` header. Select only message lines: a selection touching the
+verbose diff is refused. It can contain changes to blocked files.
+During such an edit, slop also declines ACP reads and tool permissions
+that name the Git message file itself.
 
 Rules files: every existing file of `edit.rules_files` under the project root
 (default `.nvim/rules.md`, `AGENTS.md`, `CLAUDE.md`) is included.
 
-@file: `@path/to/file` in the instruction attaches that file (relative to the
-project root, absolute, or `~/...`; nothing else is expanded: `$NAME` and a
+@file: `@path/to/file` in the initial or refine prompt attaches that file
+(relative to the project root, absolute, or `~/...`; `$NAME` and a
 `~` elsewhere are part of the file name). The live buffer content is used
 when the file is loaded; files over 100 KiB are truncated; blocked files
 (|slop-secrets|) are
@@ -228,8 +268,9 @@ sent.
 ==============================================================================
 7. AGENTS AND THE PROTOCOL                                   *slop-edit-agents*
 
-Set a command in `ai.acp` or `edit.acp` (|slop-ai-acp|). For the agent
-picker, `ai.agents` also supports named entries. The shipped ones are: >lua
+Set a command in `ai.acp` or `edit.acp` (|slop-ai-acp|). The agent picker
+starts empty. To populate it, define named entries and select one with
+`:Slop edit agent` or `edit.agent`. For example: >lua
     ai = { agents = {
       vibe     = { cmd = { "vibe-acp" } },
       opencode = { cmd = { "opencode", "acp" } },
@@ -288,8 +329,12 @@ Replacement-text protocol:
   The decision uses everything the agent announced about the tool call (the
   kind and paths of its earlier `tool_call` updates, not just the permission
   request); a blocked path anywhere rejects it, whatever the tool kind.
+- An API token limit or ACP token/turn limit fails the request, even if a
+  complete block was received. An unterminated replacement with no complete
+  block also fails, even if it contains a code fence. Slop leaves the buffer
+  unchanged and shows any available partial answer in a scratch buffer.
 - Fallbacks when the agent ignores the protocol: the diff of a rejected edit
-  of this file, then the last fenced code block, else an error and the raw
+  of this file, then the last fenced code block, else an error and the redacted
   answer in a scratch buffer. A diff is used when it is a fragment that
   occurs exactly once in the region, or the whole file (its text before and
   after the region unchanged; for a region that reaches the first or the
@@ -327,7 +372,6 @@ slop; slop warns when it sees such an edit of the buffer's file.
 See |slop-ai-overrides| to choose an API or ACP. Other defaults: >lua
     edit = {
       enabled = true,
-      -- legacy fallback: agent = "vibe" when no provider is configured
       apply = "diff",         -- "diff": review | "auto": accept all at once
       context = "scope",      -- normal mode region: "scope" | "line"
       surrounding = 50,       -- context lines before/after the region
@@ -365,6 +409,19 @@ edit.cancel({target})                                      *slop-edit.cancel()*
 
 edit.requests()                                          *slop-edit.requests()*
     `{ id, buf, agent, state, instruction }[]` of running/in-review requests.
+
+edit.reviews()                                            *slop-edit.reviews()*
+    List pending reviews across all buffers, ordered by buffer and creation.
+    Each item has `id`, `buf`, `name` (display name) and `count` (pending
+    hunks). When known, `range` is the preview's 0-based, end-exclusive row
+    pair and `line` is its 1-based display line.
+
+edit.pick_review()                                    *slop-edit.pick_review()*
+    Open the picker from |:Slop-edit-reviews|.
+
+edit.jump_review({id})                                *slop-edit.jump_review()*
+    Jump to the first pending hunk of a review from `edit.reviews()`.
+    Return true on success, false if the review is gone or can't be opened.
 
 edit.presets()                                            *slop-edit.presets()*
     Effective presets.
@@ -412,6 +469,8 @@ These are shared with other modules (rest uses the diff for AI gen/fix).
       lines left no way to tell where it is (its hunks are still known:
       `:hunk_at(row)`).
   compute({old}, {new}) -> hunks (pure)   list({buf})   close_all({buf}?)
+  pending() -> `{ buf, range, handle, count }[]` across all buffers.
+      `range` can be nil. See |slop-edit.reviews()| for display-safe items.
   A review follows the changes made to its lines, also those that rewrite
   whole lines: a formatter on `:w`, `gc`, `:move`, a filter. A hunk such a
   change rewrote into other text is given up with a warning: it is kept as
@@ -430,10 +489,13 @@ These are shared with other modules (rest uses the diff for AI gen/fix).
                                                              *slop-edit-input*
 `require("slop.core.ui.input")`
   open({opts}) -> `{ buf, win, close(), text(), set_text() }`
-      {opts}: `on_submit(text)`, `on_cancel()`, `title`, `default`, `anchor`
+      {opts}: `on_submit(text, created_root)`, `on_cancel()`, `title`,
+      `default`, `anchor`
       (`{buf, row, end_row?, col?}`), `width`, `height`, `filetype`
       ("slopprompt"), `history` (key), `complete(lead, line)`, `triggers`
       (`{"#", "@"}`), `footer`. Exactly one of on_submit/on_cancel runs.
+      `created_root` is nil unless writing this prompt's history created a
+      project marker (e.g. `.nvim`); then it is the project root.
   history({key}) -> entries, newest first
       (stored in `<root>/.nvim/state/ui/input_history.json`).
 

@@ -235,7 +235,7 @@ describe("core.ui.diff", function()
       })
       break_undo()
       vim.cmd("silent undo")
-      vim.api.nvim_exec_autocmds("TextChanged", { buf = buf })
+      vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
       assert.equal("rejected", done)
       assert.same({ "a", "b" }, lines(buf))
       assert.same({}, diff.list(buf))
@@ -251,6 +251,84 @@ describe("core.ui.diff", function()
       assert.same({ "1", "2", "3", "4", "five" }, lines(buf))
       assert.is_true(h2:is_active())
       h2:accept_all()
+      assert.same({}, diff.list(buf))
+    end)
+
+    it("restores adjacent reviews in either application and rejection order, including EOF", function()
+      for _, tail in ipairs({ true, false }) do
+        for _, change in ipairs({ {}, { "X" }, { "X", "Y" } }) do
+          for _, reverse in ipairs({ true, false }) do
+            for _, reject_last in ipairs({ true, false }) do
+              local input = { "top", "A", "B", tail and "tail" or nil }
+              local buf = new_buf(input)
+              local a, b
+              if reverse then
+                b = diff.show(buf, { 2, 3 }, {})
+                a = diff.show(buf, { 1, 2 }, change)
+              else
+                a = diff.show(buf, { 1, 2 }, change)
+                b = diff.show(buf, { 1 + #change, 2 + #change }, {})
+              end
+              if reject_last then
+                a, b = b, a
+              end
+              assert.is_true(a:reject_all())
+              assert.is_true(b:reject_all())
+              assert.same(input, lines(buf), vim.inspect({ tail, change, reverse, reject_last }))
+              api.nvim_buf_delete(buf, { force = true })
+            end
+          end
+        end
+      end
+    end)
+
+    it("returns an adjacent deletion to its original position after undoing an EOF review", function()
+      local buf = new_buf({ "a", "b", "c" })
+      api.nvim_set_current_buf(buf)
+      local first = diff.show(buf, { 1, 2 }, {})
+      local second = diff.show(buf, { 1, 2 }, {})
+      assert.same({ "a" }, lines(buf))
+      vim.cmd("silent undo")
+      api.nvim_exec_autocmds("TextChanged", { buffer = buf })
+      assert.is_false(second:is_active())
+      assert.same({ "a", "c" }, lines(buf))
+      assert.same({ 1, 1 }, first:range())
+      assert.is_true(first:reject_all())
+      assert.same({ "a", "b", "c" }, lines(buf))
+    end)
+
+    it("lists pending reviews without text and warns on write only while pending", function()
+      local buf = new_buf({ "original" })
+      local path = h.tmpdir("pending") .. "/saved.txt"
+      api.nvim_buf_set_name(buf, path)
+      local hd = diff.show(buf, { 0, 1 }, { "proposed" })
+      local item
+      for _, entry in ipairs(diff.pending()) do
+        if entry.buf == buf then
+          item = entry
+        end
+      end
+      assert.equal(hd, item.handle)
+      assert.same({ 0, 1 }, item.range)
+      assert.equal(1, item.count)
+      local function save()
+        api.nvim_buf_call(buf, function()
+          vim.cmd("silent write")
+        end)
+      end
+      save()
+      local function warnings()
+        return vim.tbl_filter(function(entry)
+          return entry.msg:find("unreviewed changes", 1, true) ~= nil
+        end, require("slop.core.log").entries())
+      end
+      assert.equal(1, #warnings())
+      assert.is_true(hd:reject_all())
+      assert.same({ "original" }, lines(buf))
+      assert.same({ "proposed" }, vim.fn.readfile(path))
+      save()
+      assert.equal(1, #warnings())
+      assert.same({ "original" }, vim.fn.readfile(path))
       assert.same({}, diff.list(buf))
     end)
 
@@ -282,7 +360,7 @@ describe("core.ui.diff", function()
         end,
       })
       local function changed()
-        api.nvim_exec_autocmds("TextChanged", { buf = buf })
+        api.nvim_exec_autocmds("TextChanged", { buffer = buf })
       end
       break_undo()
       api.nvim_buf_set_lines(buf, 6, 7, false, { "TAIL" }) -- the user edits while reviewing
@@ -678,7 +756,7 @@ describe("core.ui.diff", function()
 
   describe("undo", function()
     local function changed(buf)
-      api.nvim_exec_autocmds("TextChanged", { buf = buf })
+      api.nvim_exec_autocmds("TextChanged", { buffer = buf })
     end
 
     it("u after rejecting hunks brings them back, the last one first; then it withdraws the preview", function()
@@ -1140,10 +1218,10 @@ describe("core.ui.diff", function()
       assert.same({}, notes)
       -- the rewrite undone: the region is the one it was
       vim.cmd("silent undo")
-      api.nvim_exec_autocmds("TextChanged", { buf = buf })
+      api.nvim_exec_autocmds("TextChanged", { buffer = buf })
       assert.same({ 1, 6 }, hd:range())
       vim.cmd("silent redo")
-      api.nvim_exec_autocmds("TextChanged", { buf = buf })
+      api.nvim_exec_autocmds("TextChanged", { buffer = buf })
       assert.is_nil(hd:range())
       api.nvim_win_set_cursor(0, { 5, 0 })
       h.feed("gr")
@@ -1202,11 +1280,11 @@ describe("core.ui.diff", function()
         assert.same({ 2, 5 }, hd:range())
         vim.cmd("silent undo")
         if between == "TextChanged" then
-          api.nvim_exec_autocmds("TextChanged", { buf = buf })
+          api.nvim_exec_autocmds("TextChanged", { buffer = buf })
           assert.same({ 0, 3 }, hd:range())
         end
         vim.cmd("silent redo")
-        api.nvim_exec_autocmds("TextChanged", { buf = buf })
+        api.nvim_exec_autocmds("TextChanged", { buffer = buf })
         assert.same({ 2, 5 }, hd:range(), between)
         for row = 0, 6 do
           assert.equal(row >= 2 and row <= 4, hd:hunk_at(row) ~= nil, between .. ", row " .. row)
@@ -1259,7 +1337,7 @@ describe("core.ui.diff", function()
       end
       diff._states = states
       vim.cmd("silent undo " .. before)
-      api.nvim_exec_autocmds("TextChanged", { buf = buf })
+      api.nvim_exec_autocmds("TextChanged", { buffer = buf })
       assert.same({ "o1", "n1", "n2", "o4", "o5", "o6", "tail" }, lines(buf))
       assert.is_nil(hd:hunk_at(0))
       assert.equal(hd:hunks()[1], hd:hunk_at(1))
@@ -1307,18 +1385,18 @@ describe("core.ui.diff", function()
       break_undo(buf2)
       assert.equal("accepted", hd2:hunks()[1].state)
       vim.cmd("silent undo")
-      api.nvim_exec_autocmds("TextChanged", { buf = buf2 })
+      api.nvim_exec_autocmds("TextChanged", { buffer = buf2 })
       assert.equal("pending", hd2:hunks()[1].state)
       assert.equal(hd2:hunks()[1], hd2:hunk_at(1))
       -- redo of the rewrite: given up again (it would cover all the rewritten rows otherwise), and back with `u`
       vim.cmd("silent redo")
-      api.nvim_exec_autocmds("TextChanged", { buf = buf2 })
+      api.nvim_exec_autocmds("TextChanged", { buffer = buf2 })
       assert.equal("accepted", hd2:hunks()[1].state)
       for row = 0, 4 do
         assert.is_nil(hd2:hunk_at(row), "row " .. row)
       end
       vim.cmd("silent undo")
-      api.nvim_exec_autocmds("TextChanged", { buf = buf2 })
+      api.nvim_exec_autocmds("TextChanged", { buffer = buf2 })
       assert.equal(hd2:hunks()[1], hd2:hunk_at(1))
       assert.is_true(hd2:reject_all())
       assert.same(orig, lines(buf2))
@@ -1408,7 +1486,8 @@ describe("core.ui.diff", function()
       assert.same({}, diff.list(buf))
       assert.same({}, decor(buf))
       assert.equal("", vim.fn.maparg("gR", "n"))
-      assert.matches("reloaded", notes[1] or "")
+      assert.matches("unreviewed changes", notes[1] or "")
+      assert.matches("reloaded", notes[2] or "")
       vim.cmd("bwipeout!")
     end)
   end)
@@ -1483,14 +1562,15 @@ describe("core.ui.diff", function()
       assert.equal(buf, api.nvim_get_current_buf())
       assert.same({ 7, 0 }, api.nvim_win_get_cursor(0))
       hd4:close()
-      _G.slop_test_jump = function()
-        _G.slop_test_handle = diff.show(buf, { 19, 20 }, { "NEW 20" }, { jump = true })
-      end
+      local review
+      api.nvim_buf_create_user_command(buf, "SlopTestJump", function()
+        review = diff.show(buf, { 19, 20 }, { "NEW 20" }, { jump = true })
+      end, {})
       api.nvim_win_set_cursor(0, { 2, 0 })
-      h.feed("i<Cmd>lua _G.slop_test_jump()<CR>typed<Esc>")
+      h.feed("i<Cmd>SlopTestJump<CR>typed<Esc>")
+      api.nvim_buf_del_user_command(buf, "SlopTestJump")
       assert.equal("typedline 2", lines(buf)[2])
-      _G.slop_test_handle:close()
-      _G.slop_test_jump, _G.slop_test_handle = nil, nil
+      review:close()
     end)
   end)
 end)

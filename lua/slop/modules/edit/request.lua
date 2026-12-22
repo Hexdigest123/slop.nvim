@@ -5,6 +5,7 @@ local M = {}
 local api = vim.api
 local util = require("slop.core.util")
 local ui = require("slop.modules.edit.ui")
+local context = require("slop.modules.edit.context")
 
 local function log()
   return require("slop.core.log").scope("edit")
@@ -22,6 +23,7 @@ local next_id = 0
 ---@field preset? slop.edit.Preset
 ---@field agent string
 ---@field backend slop.ai.Backend
+---@field resolve fun(): slop.ai.Backend
 ---@field cfg table                        edit module config
 
 ---@class slop.edit.Request
@@ -34,6 +36,7 @@ local next_id = 0
 ---@field sink "diff"|"float"|"scratch"
 ---@field agent string
 ---@field backend slop.ai.Backend
+---@field resolve fun(): slop.ai.Backend
 ---@field messages? slop.ai.ChatMessage[]
 ---@field handle? slop.http.Handle
 ---@field cfg table
@@ -56,6 +59,13 @@ local next_id = 0
 ---@field private _busy boolean
 ---@field private _warned_write boolean
 ---@field private _ctx slop.edit.ReplaceCtx
+---@field private _source table            source identity when the request started
+---@field private _root string             context directory, including the original cwd fallback
+---@field private _proposal? string[]      exact preview rows, independent of the original conflict baseline
+---@field private _route table             resolved destination, including named configurations
+---@field private _generation integer      secrets policy used for the conversation
+---@field private _embedded boolean
+---@field private _limit? integer          first row of a verbose Git diff
 ---@field private _preview_eof boolean     the review previews deleting the region at the end of the buffer
 local Request = {}
 Request.__index = Request
@@ -77,13 +87,14 @@ end
 --- such as PEM blocks only match with their surrounding lines).
 ---@param buf integer
 ---@param r slop.Range
+---@param limit? integer
 ---@return boolean
-function M.region_has_secrets(buf, r)
+function M.region_has_secrets(buf, r, limit)
   local secrets = require("slop.core.secrets")
   if secrets.is_cloaked(buf, r) then
     return true
   end
-  local all = api.nvim_buf_get_lines(buf, 0, -1, false)
+  local all = api.nvim_buf_get_lines(buf, 0, limit or -1, false)
   local red = secrets.redact_lines(buf, all, 0)
   for row = r[1], r[3] do
     if red[row + 1] ~= all[row + 1] then
@@ -91,6 +102,76 @@ function M.region_has_secrets(buf, r)
     end
   end
   return false
+end
+
+local function source(buf)
+  local path = require("slop.core.secrets").effective_path(buf)
+  local name = api.nvim_buf_get_name(buf)
+  -- A marker belongs to the source file. The cwd fallback can change with the current window.
+  local absolute = path:sub(1, 1) == "/" or path:match("^%a:[/\\]")
+  return {
+    name = name,
+    message = require("slop.services.ai.context").git_message(buf) and name or nil,
+    path = path,
+    target = vim.uv.fs_realpath(path) or path,
+    marker = absolute and require("slop.core.project").find_root(path) or nil,
+  }
+end
+
+local function destination(route)
+  local ai = require("slop.services.ai")
+  local named = type(route.api) == "string" and ai.provider(route.api)
+    or (route.agent and not route.acp and ai.agent(route.agent))
+  return { route = route, named = named }
+end
+
+local function region_error(buf, r, limit, proposal)
+  -- Nvim accepts negative indices relative to EOF; Edit ranges are absolute. Validate
+  -- the same coordinates that the secrets and Git boundary checks see.
+  if
+    r[1] < 0
+    or r[3] < r[1]
+    or r[3] >= api.nvim_buf_line_count(buf)
+    or r[2] < 0
+    or r[4] < 0
+    or (r[1] == r[3] and r[2] > r[4])
+    or r[2] > #get_line(buf, r[1])
+    or r[4] > #get_line(buf, r[3])
+  then
+    return "the region is outside the current buffer"
+  end
+  if limit and r[3] >= limit then
+    return "select only the Git message, above the scissors or verbose diff"
+  end
+  if M.region_has_secrets(buf, r, limit) then
+    -- Refine sends the redacted conversation and instruction. A credential in the model's
+    -- own proposal can be removed this way. Never extend this exception to a user edit.
+    if proposal and vim.deep_equal(proposal, api.nvim_buf_get_lines(buf, r[1], r[3] + 1, true)) then
+      return nil
+    end
+    return "the region contains secrets: refusing to send it (the replacement would destroy them)"
+  end
+end
+
+-- A follow-up replays the original prompt (including attachments) or continues its ACP session.
+-- A policy change can invalidate that entire conversation, even when today's buffer looks safe.
+function Request:_policy_error()
+  local secrets = require("slop.core.secrets")
+  if not util.buf_valid(self.buf) then
+    return "the source buffer was closed"
+  elseif secrets.is_blocked(self.buf) then
+    return "this buffer is blocked by the secrets policy: nothing is sent"
+  elseif not vim.deep_equal(self._source, source(self.buf)) then
+    return "the source file or project changed; start a new edit"
+  end
+  -- Changing the agent for new edits must not retarget or cancel a session already opening.
+  -- Check its original provider settings on startup; check the current route on refinement.
+  local initial = self.state == "starting" and self.backend
+  if
+    self._generation ~= secrets.generation() or not vim.deep_equal(self._route, destination(initial or self.resolve()))
+  then
+    return "the configuration, provider or secrets policy changed; start a new edit"
+  end
 end
 
 --- The review keys for core.ui.diff from config `keymaps.diff`: a table of keys, or `false` for no key at all (the
@@ -120,6 +201,7 @@ function M.new(o)
     sink = o.preset and o.preset.sink or "diff",
     agent = o.agent,
     backend = o.backend,
+    resolve = o.resolve,
     cfg = o.cfg,
     state = "new",
     status = "starting",
@@ -191,23 +273,30 @@ function Request:region()
   return ui.range(self.track)
 end
 
---- Remember the region and its text (and the file around it, for whole-file diffs of rejected edits), then track
---- it.
+--- Track the current range separately from the original text sent to the model.
+---@param r slop.Range
+function Request:_track(r)
+  ui.untrack(self.track)
+  self.range = r
+  self.track = ui.track(self.buf, r, self.linewise, { hl = "SlopEditRegion" })
+end
+
+--- Remember the first prompt's region and its surroundings for whole-file ACP diffs.
 ---@param r slop.Range
 function Request:_snapshot(r)
   local buf = self.buf
-  ui.untrack(self.track)
-  self.track = nil
-  self.range = r
+  self:_track(r)
   self.old_lines = util.range_text(buf, r)
   local lc = api.nvim_buf_line_count(buf)
   self._ctx = {
     path = vim.fs.normalize(api.nvim_buf_get_name(buf), { expand_env = false }),
     old_text = table.concat(self.old_lines, "\n"),
-    file_before = table.concat(api.nvim_buf_get_text(buf, 0, 0, r[1], r[2], {}), "\n"),
-    file_after = table.concat(api.nvim_buf_get_text(buf, r[3], r[4], lc - 1, #get_line(buf, lc - 1), {}), "\n"),
   }
-  self.track = ui.track(buf, r, self.linewise, { hl = "SlopEditRegion" })
+  if not self._limit or self._limit == lc then
+    self._ctx.file_before = table.concat(api.nvim_buf_get_text(buf, 0, 0, r[1], r[2], {}), "\n")
+    local after = api.nvim_buf_get_text(buf, r[3], r[4], lc - 1, #get_line(buf, lc - 1), {})
+    self._ctx.file_after = table.concat(after, "\n")
+  end
 end
 
 --- The agent took a while to start or to open the session, and the buffer may have changed since start(): the
@@ -215,19 +304,18 @@ end
 ---@return string? err  why nothing can be sent anymore
 function Request:_resync()
   local buf = self.buf
-  if not util.buf_valid(buf) then
-    return "the buffer was closed before the request could be sent"
+  local unsafe = self:_policy_error()
+  if unsafe then
+    return unsafe
   end
   local r = self:region()
   if not r then
     return "the region was deleted before the request could be sent"
   end
-  local secrets = require("slop.core.secrets")
-  if secrets.is_blocked(buf) then
-    return "this buffer is blocked by the secrets policy: nothing is sent"
-  end
-  if M.region_has_secrets(buf, r) then
-    return "the region contains secrets: refusing to send it (the replacement would destroy them)"
+  self._limit = context.git_limit(buf)
+  unsafe = region_error(buf, r, self._limit)
+  if unsafe then
+    return unsafe
   end
   self:_snapshot(r)
   return nil
@@ -235,6 +323,7 @@ end
 
 ---@param status string
 function Request:_set_status(status)
+  status = short(status, 100) -- tool titles may contain command output, including line breaks
   if status == self.status then
     return
   end
@@ -249,17 +338,17 @@ end
 ---@return table[] blocks
 function Request:_build_prompt(embedded)
   local secrets = require("slop.core.secrets")
-  local context = require("slop.modules.edit.context")
   local prompt = require("slop.modules.edit.prompt")
   local buf, r = self.buf, self.range
-  local root = context.root(buf)
+  self._embedded = embedded
+  local root = self._root
   local path = vim.fs.normalize(api.nvim_buf_get_name(buf), { expand_env = false })
   local rel = path
   if path ~= "" and vim.startswith(path, root .. "/") then
     rel = path:sub(#root + 2)
   end
   local n = tonumber(self.cfg.surrounding) or 50
-  local lc = api.nvim_buf_line_count(buf)
+  local lc = self._limit or api.nvim_buf_line_count(buf)
   local b0 = math.max(0, r[1] - n)
   local before = secrets.redact_lines(buf, api.nvim_buf_get_lines(buf, b0, r[1], false), b0)
   local after =
@@ -276,16 +365,8 @@ function Request:_build_prompt(embedded)
   end
   local region = vim.split((secrets.redact_text(table.concat(self.old_lines, "\n"), buf)), "\n", { plain = true })
 
-  local files = {}
-  for _, m in ipairs(context.mentions(self.instruction)) do
-    local fc, err = context.file(m, root)
-    if fc then
-      files[#files + 1] = fc
-    else
-      log().warn("@%s not attached: %s", m, err or "?")
-    end
-  end
-  local rules = context.rules(root, self.cfg.rules_files or {})
+  local files = context.attachments(self.instruction, root, self._source.message)
+  local rules = context.rules(root, self.cfg.rules_files or {}, self._source.message)
   local diags = (self.preset and self.preset.diagnostics) and context.diagnostics(buf, r[1], r[3]) or nil
   local blocks = prompt.build({
     sink = self.sink,
@@ -328,13 +409,20 @@ function Request:start()
   if secrets.is_blocked(buf) then
     return false, "this buffer is blocked by the secrets policy: nothing is sent"
   end
-  if M.region_has_secrets(buf, r) then
-    return false, "the region contains secrets: refusing to send it (the replacement would destroy them)"
+  self._limit = context.git_limit(buf)
+  local unsafe = region_error(buf, r, self._limit)
+  if unsafe then
+    return false, unsafe
   end
   if self.sink == "diff" and not vim.bo[buf].modifiable then
     return false, "buffer is not modifiable"
   end
+  self._source = source(buf)
+  self._root = context.root(buf)
+  self._generation = secrets.generation()
+  self._route = vim.deepcopy(destination(self.backend))
   self:_snapshot(r)
+  local tick = api.nvim_buf_get_changedtick(buf)
   self.state = "starting"
   M.active[self.id] = self
   self:_progress_start()
@@ -344,6 +432,14 @@ function Request:start()
   end
 
   if self.backend.provider == "api" then
+    -- SlopEditStart handlers can change the source before an API request, too.
+    if not util.buf_valid(buf) or tick ~= api.nvim_buf_get_changedtick(buf) then
+      local gone = self:_resync()
+      if gone then
+        self:_fail(gone)
+        return false, gone
+      end
+    end
     self.messages = {}
     local ok, blocks = pcall(self._build_prompt, self, false)
     if not ok then
@@ -356,7 +452,17 @@ function Request:start()
   local acp = require("slop.services.ai.acp")
   local client = acp.client({ agent = self.backend.agent, config = self.backend.acp })
   self:_set_status(client.state == "ready" and "opening session" or "starting agent")
-  client:new_session({ cwd = require("slop.modules.edit.context").root(buf) }, function(session, err)
+  local opts = { cwd = self._root }
+  if self._source.message then
+    -- A read starting in the middle of the staged diff has no scissors or file header to detect.
+    opts.read_text_file = function(params, policy)
+      if context.is_message(params.path, self._root, self._source.message) then
+        return nil, "use the Git message supplied in the prompt"
+      end
+      return acp.read_text_file(params, policy)
+    end
+  end
+  client:new_session(opts, function(session, err)
     if self.state ~= "starting" then
       if session then
         session:close()
@@ -387,6 +493,11 @@ end
 
 ---@param blocks table[]
 function Request:_send(blocks)
+  local unsafe = self:_policy_error()
+  if unsafe then
+    self:_fail(unsafe)
+    return
+  end
   self.state = "running"
   self.message = ""
   self.diffs = {}
@@ -403,6 +514,7 @@ function Request:_send(blocks)
     table.insert(self.messages, { role = "user", content = blocks[1].text })
     local ok, handle = pcall(require("slop.core.registry").service("ai").chat, {
       source = "edit",
+      progress_id = self._progress and self._progress.id,
       provider = self.backend.api,
       messages = vim.list_slice(self.messages),
       max_tokens = 4096,
@@ -491,6 +603,14 @@ function Request:_on_permission(req, respond)
   -- own view already; merging ours too is harmless)
   local tc = type(req.toolCall) == "table" and req.toolCall or {}
   tc = acp.merge_tool_call(tc.toolCallId ~= nil and self.tools[tc.toolCallId] or nil, tc)
+  if self._source.message then
+    for _, path in ipairs(acp.tool_paths(tc)) do
+      if context.is_message(path, self._root, self._source.message) then
+        policy = { allow = {} }
+        break
+      end
+    end
+  end
   local id, verdict, reason = acp.decide(vim.tbl_extend("force", {}, req, { toolCall = tc }), policy)
   if verdict == "reject" then
     for _, c in ipairs(type(tc.content) == "table" and tc.content or {}) do
@@ -511,6 +631,15 @@ function Request:_on_done(stop, err)
     return
   end
   if err then
+    -- The API service withholds incomplete replacements from the success path. Keep the
+    -- fragment out of error inspection, logs and conversation history.
+    if self.messages and type(err) == "table" and err.kind == "truncated" then
+      if type(err.partial) == "string" then
+        self.message = err.partial
+      end
+      self:_fail(type(err.message) == "string" and err.message or "the API answer was truncated", true)
+      return
+    end
     -- (an agent's error object is not always well-formed: `message` may be missing or no string)
     local msg = type(err) == "table" and type(err.message) == "string" and err.message or vim.inspect(err)
     if type(err) == "table" and type(err.stderr) == "string" and err.stderr ~= "" then
@@ -528,8 +657,9 @@ function Request:_on_done(stop, err)
     self:_fail("the agent refused the request", true)
     return
   end
-  if stop == "max_tokens" or stop == "max_turn_requests" then
-    log().warn("the agent stopped early (%s); the answer may be incomplete", stop)
+  if stop == "max_tokens" or stop == "max_turn_requests" or stop == "length" then
+    self:_fail(("the answer was truncated (%s)"):format(stop), true)
+    return
   end
   self:_complete()
 end
@@ -599,6 +729,9 @@ function Request:_complete()
   local buf = self.buf
   local r = util.buf_valid(buf) and self:region() or nil
   local readable, current = pcall(function()
+    if r and self.linewise then
+      return api.nvim_buf_get_lines(buf, r[1], r[3] + 1, true)
+    end
     return r and util.range_text(buf, r)
   end)
   if not r or not readable then
@@ -607,6 +740,11 @@ function Request:_complete()
   end
   if not vim.bo[buf].modifiable then
     self:_fail("the buffer is not modifiable anymore; the answer is in a scratch buffer", true)
+    return
+  end
+  local limit = context.git_limit(buf)
+  if (limit and r[3] >= limit) or not vim.deep_equal(self._source, source(buf)) or secrets.is_blocked(buf) then
+    self:_fail("the source changed or is now blocked; the answer is in a scratch buffer", true)
     return
   end
   local conflict = not vim.deep_equal(current, self.old_lines)
@@ -624,6 +762,7 @@ function Request:_complete()
   -- for refine: where the region is now, and whether the preview deletes it at the end of the buffer (the diff
   -- reports that empty preview on the line above it)
   self.range = r
+  self._proposal = new_full
   self._preview_eof = #new_full == 0 and r[1] > 0 and r[3] == api.nvim_buf_line_count(buf) - 1
   local diff = require("slop.core.ui.diff")
   self.diff = diff.show(buf, { r[1], r[3] + 1 }, new_full, {
@@ -686,6 +825,16 @@ function Request:_can_refine()
     )
     return false
   end
+  local unsafe = self:_policy_error()
+  if not unsafe and rows[2] > rows[1] then
+    local last = rows[2] - 1
+    local range = { rows[1], 0, last, #get_line(self.buf, last) }
+    unsafe = region_error(self.buf, range, context.git_limit(self.buf), self._proposal)
+  end
+  if unsafe then
+    log().notify("refine: " .. unsafe, vim.log.levels.WARN)
+    return false
+  end
   return true
 end
 
@@ -699,7 +848,19 @@ function Request:refine_prompt()
     title = ("Refine · %s"):format(self.agent),
     anchor = r and { buf = self.buf, row = r[1], end_row = math.max(r[1], r[2] - 1) } or nil,
     history = "edit",
-    on_submit = function(text)
+    triggers = { "@" },
+    footer = "<C-s> submit · <Esc> cancel · @file",
+    complete = function(lead)
+      return context.complete(lead, {}, self._root)
+    end,
+    on_submit = function(text, created_root)
+      -- Writing prompt history can make the original cwd a marked project
+      -- when project.dir itself is a root marker. Keep all other checks.
+      if created_root == self._root and not self._source.marker and util.buf_valid(self.buf) then
+        if source(self.buf).marker == created_root then
+          self._source.marker = created_root
+        end
+      end
       self:refine(text)
     end,
   })
@@ -717,6 +878,14 @@ function Request:refine(text)
     return false
   end
   local buf = self.buf
+  local built, blocks = pcall(function()
+    local files = context.attachments(text, self._root, self._source.message)
+    return require("slop.modules.edit.prompt").refine(text, self.sink, buf, files, self._embedded)
+  end)
+  if not built then
+    log().notify("refine: building the prompt failed: " .. tostring(blocks), vim.log.levels.ERROR)
+    return false
+  end
   local lc = api.nvim_buf_line_count(buf)
   self._refining = true
   -- (reject_all answers false and the reason when the buffer could not be changed; pcall for whatever else fails)
@@ -732,6 +901,7 @@ function Request:refine(text)
     return false
   end
   self.diff = nil
+  self._proposal = nil
   -- the restored region ends where the preview ended, moved by the lines the reject brought back (this also covers
   -- hunks accepted before the refine and lines typed into the preview)
   local srow = (self._preview_eof and hr[2] > hr[1]) and hr[2] or hr[1]
@@ -750,12 +920,13 @@ function Request:refine(text)
       range[4] = math.max(range[4], scol)
     end
   end
-  self:_snapshot(range)
+  -- The follow-up asks about the original text. Keep that conflict baseline even when
+  -- rejecting the preview restored changes the user made during the previous turn.
+  self:_track(range)
   self.instruction = self.instruction .. " (refined: " .. text .. ")"
   self.started = vim.uv.now()
   M.active[self.id] = self
   self:_progress_start()
-  local blocks = require("slop.modules.edit.prompt").refine(text, self.sink, buf)
   self:_send(blocks)
   return true
 end
@@ -799,7 +970,10 @@ function Request:_fail(msg, show_raw)
     end
     if show_raw and vim.trim(self.message) ~= "" then
       -- (shown beside, without taking the focus: the failure arrives while the user does something else)
-      ui.show_scratch("edit/output-" .. self.id, vim.split(self.message, "\n", { plain = true }), "markdown")
+      local path = self._source.path
+      local safe = require("slop.core.secrets").redact_text(self.message, path)
+      local lines = vim.split(safe, "\n", { plain = true })
+      ui.show_scratch("edit/output-" .. self.id, lines, "markdown", { secret_path = path })
     end
   end)
   if not ok then

@@ -150,6 +150,7 @@ describe("complete.postprocess", function()
       { "the same end again (a line break first)", "\nend", { before = "  return 1", next_lines = { "end" } }, "" },
       { "the same end again (on the cursor line)", "end", { before = "  ", next_lines = { "  end" } }, "" },
       { "an end closing a one-liner", "end", { before = "    if x then y() ", next_lines = { "  end" } }, "end" },
+      { "inline end before outer end)", "end", { before = "if ok then run() ", next_lines = { "end)" } }, "end" },
       {
         "tabs and spaces of the same width",
         "x()\n\t}",
@@ -160,6 +161,88 @@ describe("complete.postprocess", function()
     for _, c in ipairs(cases) do
       assert.equal(c[4], pp.process(c[2], ctx(c[3])), c[1])
     end
+  end)
+
+  it("keeps compound closers and the bodies of dedented clauses, then stops at unrelated code", function()
+    local cases = {
+      { "useEffect(() => {", "\n  run();\n}, []);" },
+      { "  ", "run();\n}, [value]);" },
+      { "", "}, []);" },
+      { "try {", "\n  act();\n} catch (err) {\n  report(err);\n} finally {\n  clean();\n}" },
+      { "", "} catch (err) {\n  report(err);\n}" },
+      { "}", "\ncatch (err) {\n  report(err);\n}" },
+      { "    ", "work()\nexcept ValueError:\n    recover()\nfinally:\n    clean()" },
+      { "    ", "inside()\nelif retry:\n    retry_now()\nelse:\n    quit()" },
+      { "  ", "run()\nelseif ready then\n  start()\nelse\n  wait()\nend" },
+      { "", "if (x) {\n  a();\n} else if (y) {\n  b();\n}" },
+      { "if [ -f a ]; then", "\n  x\nelif [ -f b ]; then\n  y\nelse\n  z\nfi" },
+      { "if ($a) {", "\n    x();\n} elseif ($b) {\n    y();\n} else {\n    z();\n}" },
+      { "if a", "\n  x\nelsif b\n  y\nelse\n  z\nend" },
+      { "begin", "\n  x\nrescue Foo => e\n  y\nensure\n  z\nend" },
+      { "", "rescue\n  recover\nensure\n  finish\nend" },
+      { "if a:", "\n    x()\nelse:  # fallback\n    y()" },
+    }
+    for _, case in ipairs(cases) do
+      local c = ctx({ before = case[1] })
+      local raw = case[2] .. "\nunrelated()"
+      assert.equal(case[2], pp.process(raw, c), raw)
+      assert.equal(case[2], pp.preview(pp.partial(raw, c), c), raw)
+      assert.same({ case[2], true }, { pp.partial(raw .. "\n", c) }, raw)
+    end
+    assert.equal("}, []);", pp.process("}, []);", ctx({ next_lines = { "}" } })))
+    assert.equal("run();\n}, []);", pp.process("run();\n}, []);", ctx({ before = "  ", next_lines = { "}" } })))
+    assert.equal("run();", pp.process("run();\n}, []);", ctx({ before = "  ", next_lines = { "}, []);" } })))
+    assert.equal("return x", pp.process("return x\nelsewhere()", ctx({ before = "  " })))
+    assert.equal("return x", pp.process("return x\nrescue_queue()", ctx({ before = "  " })))
+    assert.equal("return x", pp.process("return x\nrescue()", ctx({ before = "  " })))
+  end)
+
+  it("stops before existing clauses and trims a bare closer only in the direction the document supplies", function()
+    local cases = {
+      -- before, document suffix, reply, expected insertion
+      { "  ", { "", "else", "  b()", "end" }, "x()\nelse\n  y()\nend", "x()" },
+      { "  ", { "  more()", "else", "  b()", "end" }, "x()\nelse\n  y()\nend", "x()" },
+      { "    ", { "except ValueError:", "    b()" }, "a()\nexcept ValueError:\n    c()", "a()" },
+      { "    ", { "else:  # existing" }, "a()\nelse:\n    b()", "a()" },
+      { "  ", { "} catch (e) {" }, "a();\n} catch (err) {\n  b();\n}", "a();" },
+      { "  ", { "} else {" }, "a();\n} else {\n  b();\n}", "a();" },
+      { "", { "} else {" }, "} else {\n  b();\n}", "" },
+      { "  ", { "} else {" }, "a();\n}", "a();" },
+      { "  ", { "} else { // fallback" }, "a();\n}", "a();" },
+      { "  ", { "}," }, "a: 1,\n}", "a: 1," },
+      { "  ", { "});" }, "a();\n}", "a();" },
+      { "", { "}," }, "}", "" },
+      { "  ", { "end)" }, "a()\nend", "a()" },
+      { "  ", { "endpoint()" }, "a()\nend", "a()\nend" },
+      { "  ", { "}" }, "a();\n} else {\n  b();\n}", "a();\n} else {\n  b();" },
+      { "  ", { "end" }, "x()\nelse\n  y()\nend", "x()\nelse\n  y()" },
+      { "  ", { "} else {" }, "if (x) {\n    a();\n  }", "if (x) {\n    a();\n  }" },
+      { "  ", { "else" }, "if x then\n    a()\n  else\n    b()\n  end", "if x then\n    a()\n  else\n    b()\n  end" },
+    }
+    for _, case in ipairs(cases) do
+      local c = ctx({ before = case[1], next_lines = case[2] })
+      assert.equal(case[4], pp.process(case[3], c), vim.inspect(case))
+      local raw, stopped = pp.partial(case[3] .. "\nunrelated()\n", c)
+      assert.is_true(stopped, vim.inspect(case))
+      assert.equal(case[4], pp.preview(raw, c), vim.inspect(case))
+    end
+  end)
+
+  it("normalizes a chat preamble only for a single-line insertion with a suffix", function()
+    local c = ctx({ before = "count(a", after = ")", chat = true, multiline = false })
+    assert.same({ "", false }, { pp.partial("\n", c) })
+    assert.same({ ", b", false }, { pp.partial("\r\n, b", c) })
+    assert.same({ ", b)", true }, { pp.partial("\n, b)\nmore", c) })
+    assert.equal(", b", pp.process("\n, b)\nmore", c))
+    assert.equal(", b", pp.preview("\r\n, b)", c))
+    assert.equal(" + x", pp.process("\n + x", c))
+    assert.equal("", pp.process("\n\nunrelated", c))
+    c.chat = false
+    assert.equal("", pp.process("\n, b", c))
+    c.chat, c.after = true, ""
+    assert.equal("", pp.process("\n, b", c))
+    c.multiline = true
+    assert.equal("\n    body()", pp.process("\n    body()", c))
   end)
 
   it("preview: the streamed text is shown as it would be if the reply ended there", function()

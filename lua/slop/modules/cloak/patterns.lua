@@ -17,6 +17,7 @@
 --- Fail closed: validate() checks the pattern syntax statically, and a pattern that throws anyway counts the
 --- whole line as secret (screen and AI) instead of matching nothing.
 local M = {}
+local builtin = require("slop.modules.cloak.builtin")
 
 ---@class slop.cloak.Pattern
 ---@field [1] string     Lua pattern
@@ -24,7 +25,7 @@ local M = {}
 
 ---@class slop.cloak.Rule
 ---@field file_patterns string[]
----@field patterns slop.cloak.Pattern[]
+---@field patterns slop.cloak.Pattern[]|function  builtin scanners also handle unfinished and continued strings
 ---@field block boolean
 ---@field source string   "patterns" | "builtin" | add_rules() name
 ---@field index integer
@@ -35,50 +36,11 @@ local M = {}
 ---@field end_col integer  exclusive
 ---@field prefix string    text drawn over the start of the region ("" = only mask chars)
 
---- Case-insensitive Lua pattern for a lowercase word: "key" -> "[Kk][Ee][Yy]".
----@param word string
----@return string
-local function ci(word)
-  return (word:gsub("%a", function(c)
-    return "[" .. c:upper() .. c .. "]"
-  end))
-end
-
---- Parts of names that mark a value as secret in .http/.rest files (header names are case-insensitive).
-local HTTP_WORDS = { "auth", "token", "key", "secret", "passw", "pwd", "cookie", "session" }
-
----@return string[]
-local function http_patterns()
-  -- Authorization-style headers keep their scheme visible ("Bearer ****"); first in the list so it wins ties
-  local pats = { "^(%s*[%w%-]*" .. ci("authorization") .. "[%w%-]*:%s*%a+%s+)%S.*" }
-  -- a JSON string body: plain characters around its escapes (\" \\ \n), up to its own closing quote
-  local plain, esc = '[^"\\]*', "\\."
-  for _, word in ipairs(HTTP_WORDS) do
-    local w = ci(word)
-    local json = '("[%w_%-%.]*' .. w .. '[%w_%-%.]*"%s*:%s*")' -- "json": "
-    vim.list_extend(pats, {
-      "^(%s*[%w%-]*" .. w .. "[%w%-]*:%s*).+", -- header
-      "^(%s*@[%w_%-%.]*" .. w .. "[%w_%-%.]*%s*=%s*).+", -- @variable = value
-      "(%f[%w_][%w_%-%.]*" .. w .. '[%w_%-%.]*=)[^&%s#"]+', -- ?query= / form body
-      -- "json": "value": the value ends at ITS closing quote, so the fields after it on a one-line body stay.
-      -- One pattern per number of escapes (exactly one of them matches a value: the longest match wins ties,
-      -- and a lazy `.-[^\\]"` would run on to the next field after `""` or `"a"`)
-      json .. '[^"\\]+"',
-      json .. plain .. esc .. plain .. '"',
-      json .. plain .. esc .. plain .. esc .. plain .. '"',
-      json .. plain .. esc .. plain .. esc .. plain .. '\\.-[^\\]"', -- three or more
-    })
-  end
-  return pats
-end
-
 --- Extra rules shipped by slop (`builtin_patterns = true`), on top of the user's/cloak.nvim `patterns`.
 M.builtin = {
   {
     file_pattern = { "http-client.env.json", "http-client.private.env.json", "*.private.env.json" },
-    -- a value with an escaped quote ("a\"b") is matched up to its real end by the longer first pattern
-    cloak_pattern = { '("%s*:%s*")[^"]*\\".*[^\\]"', '("%s*:%s*")[^"]+' },
-    replace = "%1",
+    cloak_pattern = builtin.env_json,
   },
   {
     file_pattern = { ".npmrc", ".yarnrc", ".yarnrc.yml" },
@@ -101,7 +63,18 @@ M.builtin = {
     block = true,
   },
   { file_pattern = { ".nvim/state/**" }, cloak_pattern = "^(%s*)%S.*", replace = "%1", block = true },
-  { file_pattern = { "*.http", "*.rest" }, cloak_pattern = http_patterns(), replace = "%1" },
+  { file_pattern = { "*.http", "*.rest" }, cloak_pattern = builtin.http },
+  {
+    file_pattern = {
+      "*.{sh,bash,zsh,ksh,zsh-theme}",
+      ".{zshrc,zshenv,zprofile,zlogin,zlogout}",
+      ".{bashrc,bash_profile,bash_login,bash_logout,bash_aliases}",
+      ".{profile,shrc,ashrc,kshrc,mkshrc}",
+      ".{zshrc,zshenv,zprofile,bashrc,bash_profile,profile}.*",
+      "{zshrc,zshenv,zprofile,zlogin,zlogout,bashrc,bash.bashrc,profile}",
+    },
+    cloak_pattern = builtin.shell,
+  },
 }
 
 ---@param v any
@@ -122,7 +95,11 @@ function M.normalize(rules, source)
   for i, r in ipairs(rules or {}) do
     local pats = {}
     local cp = r.cloak_pattern
-    if type(cp) == "string" then
+    if rules == M.builtin and type(cp) == "function" then
+      pats = cp
+    elseif r.file_pattern == ".env*" and cp == "=.+" then
+      pats = builtin.dotenv -- the default assignment rule, including quoted continuations
+    elseif type(cp) == "string" then
       pats[1] = { cp, replace = r.replace }
     elseif type(cp) == "table" then
       local outer = cp.replace
@@ -255,7 +232,7 @@ end
 ---@return string[]
 function M.validate(rules, prefix)
   local errs = {}
-  if type(rules) ~= "table" then
+  if type(rules) ~= "table" or not vim.islist(rules) then
     return { ("%s: expected a list of rules, got %s"):format(prefix, type(rules)) }
   end
   local function check_pat(path, pat)
@@ -278,7 +255,7 @@ function M.validate(rules, prefix)
       errs[#errs + 1] = p .. ": expected table, got " .. type(r)
     else
       local fp = r.file_pattern
-      local fp_ok = type(fp) == "string" or (type(fp) == "table" and #fp > 0)
+      local fp_ok = type(fp) == "string" or (type(fp) == "table" and vim.islist(fp) and #fp > 0)
       for _, f in ipairs(type(fp) == "table" and fp or {}) do
         fp_ok = fp_ok and type(f) == "string"
       end
@@ -298,6 +275,11 @@ function M.validate(rules, prefix)
       if type(cp) == "string" then
         check_pat(p .. ".cloak_pattern", cp)
       elseif type(cp) == "table" then
+        local list = vim.tbl_extend("force", {}, cp)
+        list.replace = nil
+        if not vim.islist(list) or (#list == 0 and not r.block) then
+          errs[#errs + 1] = p .. ".cloak_pattern: expected a list of Lua patterns"
+        end
         for j, inner in ipairs(cp) do
           local ip = ("%s.cloak_pattern[%d]"):format(p, j)
           if type(inner) == "table" then
@@ -306,7 +288,7 @@ function M.validate(rules, prefix)
             check_pat(ip, inner)
           end
         end
-      else
+      elseif not (rules == M.builtin and type(cp) == "function") then
         errs[#errs + 1] = p .. ".cloak_pattern: expected string|table, got " .. type(cp)
       end
       if r.block ~= nil and type(r.block) ~= "boolean" then
@@ -334,20 +316,31 @@ function M.rule_matches(rule, path)
   return false
 end
 
+local function excluded(path, exclude)
+  local match_glob = require("slop.core.secrets").match_glob
+  for _, g in ipairs(exclude or {}) do
+    if match_glob(g, path) then
+      return true
+    end
+  end
+  return false
+end
+
+--- The private-key detector is always active for AI. Its display follows the builtin and exclude options.
+function M.private_keys(buf, path, cfg)
+  if cfg and cfg.builtin_patterns ~= false and not excluded(path, cfg.exclude) then
+    return require("slop.core.secrets").private_key_rows(buf)
+  end
+end
+
 --- Rules applying to `path` (minus `exclude` globs).
 ---@param rules slop.cloak.Rule[]
 ---@param path string
 ---@param exclude? string[]
 ---@return slop.cloak.Rule[]
 function M.rules_for(rules, path, exclude)
-  if not path or path == "" then
+  if not path or path == "" or excluded(path, exclude) then
     return {}
-  end
-  local match_glob = require("slop.core.secrets").match_glob
-  for _, g in ipairs(exclude or {}) do
-    if match_glob(g, path) then
-      return {}
-    end
   end
   local out = {}
   for _, r in ipairs(rules) do
@@ -358,18 +351,90 @@ function M.rules_for(rules, path, exclude)
   return out
 end
 
+---@return "shell"|"dotenv"|nil
+function M.multiline(rules)
+  for _, r in ipairs(rules) do
+    if r.patterns == builtin.shell then
+      return "shell"
+    elseif r.patterns == builtin.dotenv then
+      return "dotenv"
+    end
+  end
+end
+
+-- A viewport, a selection or an AI context window may start inside a quoted value. Cache only the open
+-- delimiters at line boundaries; the text and all rendered spans still come from the requested lines.
+local prefixes = {}
+
+function M.forget(buf)
+  if buf then
+    prefixes[buf] = nil
+  else
+    prefixes = {}
+  end
+end
+
+--- Earlier line boundaries are unaffected by the edit. Discard the rest lazily as they are rescanned.
+function M.changed(buf, tick, first)
+  local cached = prefixes[buf]
+  if cached and tick and cached.tick == tick - 1 then
+    cached.tick = tick
+    for _, scan in ipairs({ builtin.shell, builtin.dotenv }) do
+      local states = cached[scan]
+      if states then
+        states.upto = math.min(states.upto, first)
+      end
+    end
+  end
+end
+
+local function before(buf, row, scan)
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local cached = prefixes[buf]
+  if not cached or cached.tick ~= tick then
+    cached = { tick = tick }
+    prefixes[buf] = cached
+  end
+  local states = cached[scan] or { upto = 0 }
+  cached[scan] = states
+  if states.upto < row then
+    local carry = states[states.upto]
+    for _, line in ipairs(vim.api.nvim_buf_get_lines(buf, states.upto, row, false)) do
+      if carry or line:find("\\\r?$") or (line:find("=", 1, true) and line:find("[\"'`$(]")) then
+        local _, pending = scan(line, carry)
+        carry = pending
+      end
+      states.upto = states.upto + 1
+      states[states.upto] = carry
+    end
+  end
+  return states[row]
+end
+
 --- Matches of one rule's patterns in one line (cloak.nvim algorithm, terminating).
 ---@param line string
----@param pats slop.cloak.Pattern[]
+---@param pats slop.cloak.Pattern[]|function
 ---@param try_all boolean
+---@param carry? table|string  state of a continuing shell or dotenv assignment
 ---@return {col: integer, end_col: integer, prefix: string}[]
-function M.match_line(line, pats, try_all)
+---@return table|string|nil carry
+function M.match_line(line, pats, try_all, carry)
+  if type(pats) == "function" then
+    return pats(line, carry)
+  end
   local out = {}
+  local next_match = {}
   local start = 1
   while start <= #line do
     local first, last, best, groups
-    for _, p in ipairs(pats) do
-      local res = { line:find(p[1], start) }
+    for i, p in ipairs(pats) do
+      -- A later match (or no match) is still valid until the search passes it. Lua's ^ is relative
+      -- to `start`, so an anchored miss has to be retried at the next position.
+      local res = next_match[i]
+      if not res or (res[1] and res[1] < start) or p[1]:sub(1, 1) == "^" then
+        res = { line:find(p[1], start) }
+        next_match[i] = res
+      end
       local f, l = res[1], res[2]
       if f and (not first or f < first or (f == first and l > last)) then
         first, last, best, groups = f, l, p, #res > 2
@@ -430,18 +495,27 @@ end
 ---@param lines string[]
 ---@param first_row? integer
 ---@param opts? {try_all_patterns?: boolean}
+---@param buf? integer  source buffer for quoted continuations
+---@param keys? table<integer, slop.secrets.Span[]>  private-key bodies (display)
 ---@return slop.cloak.Span[]
-function M.compute(rules, lines, first_row, opts)
+function M.compute(rules, lines, first_row, opts, buf, keys)
   first_row = first_row or 0
   local try_all = not (opts and opts.try_all_patterns == false)
   local out = {}
-  if #rules == 0 then
+  if #rules == 0 and not keys then
     return out
   end
+  local carry = {}
   for i, line in ipairs(lines) do
-    local row_spans = {}
+    local row = first_row + i - 1
+    local row_spans = keys and keys[row] and vim.list_slice(keys[row]) or {}
     for _, r in ipairs(rules) do
-      local ok, res = pcall(M.match_line, line, r.patterns, try_all)
+      local scan = r.patterns
+      if i == 1 and buf and first_row > 0 and (scan == builtin.shell or scan == builtin.dotenv) then
+        carry[r] = before(buf, first_row, scan)
+      end
+      local ok, res, pending = pcall(M.match_line, line, scan, try_all, carry[r])
+      carry[r] = pending
       if not ok then
         -- fail closed: where the secret is cannot be known, so the whole line counts as secret
         report(r, res)
@@ -458,7 +532,7 @@ function M.compute(rules, lines, first_row, opts)
         if last and s.col < last.end_col then
           last.end_col = math.max(last.end_col, s.end_col)
         else
-          last = { row = first_row + i - 1, col = s.col, end_col = s.end_col, prefix = s.prefix }
+          last = { row = row, col = s.col, end_col = s.end_col, prefix = s.prefix or "" }
           out[#out + 1] = last
         end
       end

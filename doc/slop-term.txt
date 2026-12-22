@@ -1,4 +1,4 @@
-*slop-term.txt*  Toggled terminal (float, split, vsplit) for slop.nvim
+*slop-term.txt*  Project terminal sessions (float, split, vsplit) for slop.nvim
 
 ==============================================================================
 CONTENTS                                                   *slop-term-contents*
@@ -14,7 +14,12 @@ CONTENTS                                                   *slop-term-contents*
 ==============================================================================
 1. INTRODUCTION                                               *slop-term-intro*
 
-The `term` module replaces toggleterm.nvim with one shell terminal:
+Press `<leader>\` to open the `default` shell for the current project. Use
+|:Slop-term-use| to switch between independent shells, for example to leave a
+server running while you run tests. Each session has its own job, working
+directory and terminal scrollback.
+
+Defaults:
 
 - a floating `'shell'` terminal at the project root (|slop-project| root of the
   current buffer when it is first started),
@@ -50,10 +55,34 @@ Toggle rules:
 - Toggle with a layout (`split`/`vsplit` keys, `:Slop term toggle split`): show
   it there; when it is visible in another layout it is MOVED (same job); when it
   is already shown there it is hidden.
-- After sending, a float gets focus; a split keeps focus in your buffer.
+- Hiding and reopening a terminal keeps your position in scrollback.
+  Sending reveals the latest output and follows new lines. A newly opened
+  float gets focus; a split keeps focus in your buffer.
 
 ==============================================================================
 3. COMMANDS                                                *slop-term-commands*
+
+:Slop term use [name]                                           *:Slop-term-use*
+        Select and focus {name}, starting a shell if needed. Switching hides
+        the previous session in this tab and leaves its job running. Names
+        are case-sensitive and use letters, digits, `.`, `_` or `-`.
+        `default` selects the original shell. Examples: >vim
+          :Slop term use server
+          :Slop term use tests
+          :Slop term use default
+<
+        Without a name, pick from this project's running sessions, including
+        hidden ones. `*` marks the selection. The directory shown is the
+        starting directory. Cancelling leaves the selection unchanged.
+        To choose again, open a fresh list; a resumed picker is stale.
+        If the list is empty, the command explains how to start a session.
+
+        Each |slop-project| root has its own names and selection, shared by
+        its tabs. This applies even with a custom `cwd`. From a source buffer,
+        all terminal keys and commands target that project's selection.
+        From a session's own terminal buffer they target that shell, even if
+        another tab selected a different one. Sessions last until the job
+        exits, you kill it, or Neovim quits.
 
 :Slop term [toggle] [{layout}]                               *:Slop-term-toggle*
         Toggle the terminal; {layout} is `float`, `split` or `vsplit` (default
@@ -69,10 +98,21 @@ Toggle rules:
         expanded, and `\%` / `\#` give the character itself; everything else
         (blanks, quotes, backslashes, `$VAR`) is sent as typed.
 
+        `%`, `#` and `#n` use absolute paths before modifiers because the
+        shell can start in a different directory or change directory later.
+        Use `:S` for shell quoting, e.g. `:Slop term exec sh %:S`. Explicit
+        `:t` and `:.` still request a basename or a path relative to Neovim's
+        directory; the shell interprets those relative to its own directory.
+
 :Slop term kill                                                *:Slop-term-kill*
-        Stop the shell, close its windows and wipe its buffer (the buffer
-        goes as soon as the shell has exited). The next toggle starts a new
-        one.
+        Stop only the selected shell, close its windows in every tab and
+        wipe its buffer once the job exits. The next toggle starts a new
+        shell under the same name.
+
+`:Slop modules disable term` or `setup({ term = false })` hides all session
+windows, cancels queued sends and removes terminal mappings. Running jobs
+and scrollback survive. Re-enable the module and toggle to reconnect. Use
+|:Slop-term-kill| before disabling if a job should stop.
 
 ==============================================================================
 4. CONFIGURATION                                             *slop-term-config*
@@ -86,7 +126,7 @@ Defaults: >lua
         width = function() return vim.o.columns - 20 end,
         height = function() return vim.o.lines - 10 end,
         min_width = 20, min_height = 5,
-        title = true,              -- true = " <shell> ", a string, or false
+        title = true,              -- session name, a custom string or false
         title_pos = "center",
         border = false,            -- false = ui.border (default "rounded")
         winblend = 0,
@@ -113,6 +153,9 @@ in (0, 1] is a fraction of the editor, a number > 1 is cells, a function
 gets its size when it first opens and keeps it ('winfixheight' /
 'winfixwidth'); hidden and shown again, it has the size it was left with.
 
+With `float.title = true`, the title is the session name, or the shell name
+for `default`.
+
 `shell`: a string is a program, or a program and its arguments, like the
 default 'shell' (e.g. `set shell=zsh\ -l`); a program path may contain spaces
 (quote it when arguments follow: `'"/opt/my tools/zsh" -l'`).
@@ -132,27 +175,46 @@ mode cannot be entered in it again (there, Neovim wipes the buffer of an
 exited job on the next key press). Hiding it and toggling again, or sending
 text to it, starts a new shell in its place.
 
-A split or vsplit that has become the last window of its tab page is not
-closed when the terminal is hidden or its shell exits: the window stays and
-shows another buffer, as a normal window.
+When a split or vsplit is the last regular window of its tab, hiding it,
+killing the job or exiting the shell leaves an editable window in that tab.
+This also applies to background tabs.
 
 ==============================================================================
 5. LUA API                                                      *slop-term-api*
 
 `local term = require("slop").term`
 
+term.use([name])                                              *slop-term.use()*
+        Select or start a session and return its |slop-term-core| object.
+        Omit the name to open the picker (returns a handle when available).
+term.list()                                                  *slop-term.list()*
+        Running sessions in this project, sorted by name. Each entry has
+        `name`, `term` (the core object) and `selected` (boolean).
 term.toggle({layout})                                        *slop-term.toggle()*
         Toggle (see |slop-term-keymaps|). Returns the |slop-term-core| object.
 term.show({layout}) / term.hide()                              *slop-term.show()*
 term.send({data}, {opts})                                      *slop-term.send()*
         {data}: string or lines. {opts}: `submit` (default true, appends
-        <CR>), `paste` (`"auto"` default: paste multi-line text, `true`:
-        always paste, `false`: type the lines), `dedent` (default true: strip
-        common indent). A paste goes through Neovim's terminal paste, so the
-        program gets bracketed-paste markers only when it enabled bracketed
-        paste (shells do; `cat` or a plain REPL get just the text). The
-        text arrives as it is, tabs included: 'termpastefilter' (which
-        removes every TAB by default) is not applied to it.
+        <CR>), `paste` (`"auto"` default: paste multiline or tabbed text,
+        `true`: always paste, `false`: type the lines), `dedent` (strip
+        common indent by default). Use `dedent = false` to keep leading
+        indentation.
+        Neovim supplies bracketed-paste markers when the program enables
+        them. Pasting preserves tabs even with `HT` in 'termpastefilter'.
+
+        Returns true if accepted for delivery. While waiting for bracketed
+        paste, input queues in order for up to 750 ms without blocking
+        Neovim. Exit, kill and disable discard pending input. A timeout
+        warns and drops unsafe input and the sends queued behind it. Plain
+        shells and REPLs that have produced output can receive submitted
+        lines without tabs, even if a parent shell used bracketed paste.
+        Use `paste = false` to deliberately type submitted input.
+
+        `submit = false` leaves the text for you to review before pressing
+        Enter. Multiline or tabbed input in this mode requires bracketed
+        paste; `paste = false` is refused. For example: >lua
+          term.send({ "pwd", "ls" }, { submit = false })
+<
 term.send_selection()                                *slop-term.send_selection()*
         Send the visual selection (charwise, linewise or blockwise; a block
         made with `$` sends every line to its end, like |y|), or the last
@@ -197,6 +259,12 @@ arguments (e.g. `set shell=zsh\ -l`). There is one window "slot" per layout
 per tabpage. Other functions: `show`, `hide`, `toggle`, `focus`, `send`,
 `kill`, `get(id|name)`, `list({hidden?, owner?})`, `last()`, `from_buf(buf)`,
 `encode(data, opts)`.
+
+The core registry is global. Use |slop-term.list()| for project sessions:
+two projects can have jobs with the same name. `interactive_shell = true`
+in a core spec enables the module's extra checks for shell input. A plain
+program such as `cat` can receive submitted text, including tabs, without
+bracketed-paste markers.
 
 `show()` returns nil (and reports why) when the window cannot be opened, e.g.
 |E36| for a split on a full screen. `kill()` stops the job and closes its

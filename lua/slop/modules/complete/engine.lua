@@ -9,6 +9,7 @@
 local M = {}
 
 local api = vim.api
+local sources = require("slop.services.ai.context.sources")
 
 ---@class slop.complete.Request
 ---@field id integer
@@ -19,6 +20,8 @@ local api = vim.api
 ---@field after string
 ---@field items string[]
 ---@field index integer
+---@field selected? string                  full candidate, independent of its position among matching remainders
+---@field total? integer                    count of candidates still matching
 ---@field raw string                       streamed text of the first candidate, cut where generation may stop
 ---@field text string                      the same as it is shown: processed like a finished candidate
 ---@field loading boolean
@@ -29,6 +32,8 @@ local api = vim.api
 ---@field pctx slop.complete.PPContext
 ---@field keys {prefix: string, suffix: string}
 ---@field ctx? slop.ai.Context
+---@field report table                     private source identities, separate from the redacted context
+---@field cacheable boolean
 ---@field handles slop.http.Handle[]
 ---@field on_items? fun(items: string[])
 ---@field no_render? boolean
@@ -39,9 +44,10 @@ local api = vim.api
 M.auto = true -- global auto-trigger switch (toggle)
 M.cfg = nil ---@type table?
 
-local states = {} ---@type table<integer, {debounce: slop.util.Debounced, req?: slop.complete.Request, suppress_tick?: integer}>
+local states = {} ---@type table<integer, {debounce: slop.util.Debounced, req?: slop.complete.Request, suppress_tick?: integer, sources?: table}>
 local seq = 0
 local cache ---@type slop.complete.Cache?
+local route ---@type slop.ai.Backend?
 local notified = {} ---@type table<string, number>
 
 local function util()
@@ -73,7 +79,39 @@ local function cfg()
 end
 
 local function backend()
-  return require("slop.services.ai.backend").resolve("complete", cfg())
+  return route or require("slop.services.ai.backend").resolve("complete", cfg())
+end
+
+function M.configured()
+  return backend().provider ~= nil
+end
+
+--- Health must inspect the same configuration as dispatch, even if the
+--- provider name now points elsewhere after a rejected setup().
+function M.health_provider()
+  if not route or not require("slop.config").ai_enabled() then
+    return
+  end
+  if not route.provider then
+    return vim.health.info("AI provider: undefined. Configure complete or shared AI in |slop-ai|.")
+  end
+  if route.provider == "acp" then
+    if not route.acp then
+      vim.health.error(("agent `%s` is not configured in ai.agents"):format(route.agent))
+      return
+    end
+    return require("slop.services.ai.backend").health("complete", { provider_override = "acp", acp = route.acp })
+  end
+  local ai = require("slop.services.ai")
+  local provider, path = route.api, route.path
+  if route.api_name then
+    if ai.provider(route.api_name) == route.api then
+      provider = route.api_name
+    else
+      path = "ai.providers." .. route.api_name
+    end
+  end
+  return ai.health_provider(provider, { module = "complete", path = path })
 end
 
 local function get_cache()
@@ -117,6 +155,7 @@ function M.configure(c)
   -- An old request must not repopulate the cache after it has been cleared.
   for buf, st in pairs(states) do
     M.reset(buf)
+    st.sources = nil
     st.debounce:close()
     st.debounce = util().debounce(function()
       M.auto_trigger(buf)
@@ -124,6 +163,13 @@ function M.configure(c)
   end
   M.clear_cache()
   M.cfg = c
+  route = require("slop.services.ai.backend").snapshot("complete", c)
+  -- Do not keep copies of edits and yanks until completion has a destination.
+  if route.provider then
+    require("slop.services.ai.context").track("complete")
+  elseif package.loaded["slop.services.ai.context"] then
+    require("slop.services.ai.context").untrack("complete")
+  end
 end
 
 --- Is the visible ghost in `buf` ours?
@@ -196,15 +242,15 @@ end
 ---@return boolean ok, string? reason
 function M.allowed(buf, manual)
   local c = cfg()
-  if not util().buf_valid(buf) then
-    return false, "invalid buffer"
-  end
-  -- setup() run again with `enabled = false` leaves the module loaded (no teardown): it must not send anything
   if not require("slop.config").enabled("complete") then
     return false, "module disabled"
   end
-  if vim.b[buf].completion == false then
-    return false, "vim.b.completion = false"
+  if not M.configured() then
+    return false, require("slop.services.ai.backend").missing
+  end
+  local allowed, why = sources.allowed(buf, c)
+  if not allowed then
+    return false, why
   end
   if not manual then
     if not M.auto then
@@ -214,33 +260,10 @@ function M.allowed(buf, manual)
       return false, "disabled for this buffer"
     end
   end
-  if vim.tbl_contains(c.exclude.buftypes, vim.bo[buf].buftype) then
-    return false, "buftype " .. vim.bo[buf].buftype
-  end
-  if not vim.bo[buf].modifiable then
-    return false, "not modifiable"
-  end
-  local ft = vim.bo[buf].filetype
-  if not (vim.tbl_contains(c.filetypes, "*") or vim.tbl_contains(c.filetypes, ft)) then
-    return false, "filetype not enabled"
-  end
-  if vim.tbl_contains(c.exclude.filetypes, ft) then
-    return false, "filetype excluded"
-  end
-  if api.nvim_buf_line_count(buf) > c.exclude.max_lines then
-    return false, "too many lines"
-  end
-  local name = api.nvim_buf_get_name(buf)
-  if name ~= "" and vim.fn.getfsize(name) > c.exclude.max_filesize then
-    return false, "file too large"
-  end
-  if require("slop.core.secrets").is_blocked(buf) then
-    return false, "blocked by secrets rules"
-  end
   if not manual and type(c.condition) == "function" then
     local ok, res = pcall(c.condition, buf)
-    if ok and res == false then
-      return false, "condition() returned false"
+    if not ok or not res then
+      return false, ok and "condition() returned false" or "condition() failed"
     end
   end
   if foreign_ghost(buf) then
@@ -351,15 +374,19 @@ end
 --- Candidates still matching what was typed, as remainders after the typed text.
 ---@param req slop.complete.Request
 ---@param typed string
----@return string[]
+---@return string[], integer? selected
 local function remaining(req, typed)
   local out = {}
+  local selected
   for _, it in ipairs(req.items) do
     if #it > #typed and it:sub(1, #typed) == typed then
       out[#out + 1] = it:sub(#typed + 1)
+      if it == req.selected then
+        selected = #out
+      end
     end
   end
-  return out
+  return out, selected
 end
 
 local function throttled_notify(key, msg, level)
@@ -402,8 +429,19 @@ function M.request(buf, req, first, on_more)
     temperature = math.min(1, 0.4 + 0.2 * math.max(0, #req.items - 1))
   end
   local stream = first and c.stream and not req.no_render
-  local label = backend().label
+  local destination = backend()
+  local label = destination.label
   events().emit("complete", "RequestStarted", { buf = buf, provider = label, id = req.id, n = #req.items + 1 })
+  if not current(buf, req) then
+    return -- a handler disabled completion or changed the provider
+  end
+  -- Alternatives reuse a prompt. Any contributing buffer may have been
+  -- renamed, excluded or disabled in the meantime, even in a User handler.
+  if not sources.valid(req.report, buf, c) or (not req.manual and vim.b[buf].slop_complete == false) then
+    M.reset(buf)
+    return
+  end
+  states[buf].sources = req.report
   local t0 = vim.uv.hrtime()
   req.t0 = t0
   local handle
@@ -438,10 +476,13 @@ function M.request(buf, req, first, on_more)
       if not current(buf, req) then
         return
       end
-      if stopped then
+      if stopped and (not err or err.kind == "cancelled") then
         items, err = { req.raw }, nil
       end
       if err and err.kind == "cancelled" then
+        -- A cancellation from the shared AI service (or the agent itself)
+        -- still owns the request. Settle the cmp callback and progress event.
+        M.reset(buf)
         return
       end
       local ms = (vim.uv.hrtime() - t0) / 1e6
@@ -452,6 +493,12 @@ function M.request(buf, req, first, on_more)
         req.fetching = false
       end
       if err then
+        -- A timeout can still yield a useful partial preview. The whole
+        -- candidate list is cached together, including after a later <C-n>.
+        req.cacheable = false
+        if req.no_render then
+          items = {} -- cmp would reuse a failed answer on the next manual invocation
+        end
         report_error(err)
       end
       local added = 0
@@ -476,8 +523,8 @@ function M.request(buf, req, first, on_more)
       if not current(buf, req) then
         return -- a handler changed the provider or dismissed the suggestion
       end
-      if c.cache and #req.items > 0 then
-        get_cache():put(req.keys.prefix, req.keys.suffix, req.items)
+      if req.cacheable and #req.items > 0 then
+        get_cache():put(req.keys.prefix, req.keys.suffix, req.items, req.report)
       end
       if on_more then
         on_more(added)
@@ -491,7 +538,7 @@ function M.request(buf, req, first, on_more)
         req.pending_next = nil
         M.fetch_more(buf, function(n)
           if n > 0 then
-            req.index = #req.items
+            req.index, req.selected = #req.items, nil
           end
         end)
       elseif (first or added > 0) and #req.items > 0 and #req.items < c.candidates and not req.no_render then
@@ -499,7 +546,7 @@ function M.request(buf, req, first, on_more)
       end
       M.render(buf)
     end,
-  })
+  }, destination)
   req.handles[#req.handles + 1] = handle
 end
 
@@ -580,8 +627,8 @@ function M.trigger(buf, opts)
   if multiline == "auto" then
     multiline = not after:match("%S")
   end
-  local route = backend()
-  local p = type(route.api) == "string" and require("slop.services.ai").provider(route.api) or route.api
+  local destination = backend()
+  local p = destination.api
   seq = seq + 1
   ---@type slop.complete.Request
   local req = {
@@ -604,6 +651,8 @@ function M.trigger(buf, opts)
     manual = opts.manual == true,
     on_items = opts.on_items,
     no_render = opts.no_render,
+    report = sources.new(buf),
+    cacheable = c.cache,
     keys = cache_keys(buf, row, col),
     pctx = {
       before = before,
@@ -613,13 +662,20 @@ function M.trigger(buf, opts)
       max_lines = c.max_lines,
       expandtab = vim.bo[buf].expandtab,
       tabstop = vim.bo[buf].tabstop,
-      chat = route.provider == "acp" or (p ~= nil and p.kind == "chat"),
+      chat = destination.provider == "acp" or (type(p) == "table" and p.kind == "chat"),
     },
   }
   st.req = req
   st.suppress_tick = nil
-  local hit = c.cache and get_cache():get(req.keys.prefix, req.keys.suffix) or nil
+  local hit, report
+  if c.cache then
+    hit, report = get_cache():get(req.keys.prefix, req.keys.suffix)
+    if hit and not sources.valid(report, buf, c) then
+      hit = nil
+    end
+  end
   if hit then
+    st.sources = report
     req.items = hit
     req.loading = false
     if req.on_items then
@@ -634,6 +690,8 @@ function M.trigger(buf, opts)
   end
   local cctx = c.context
   local ctx = require("slop.services.ai.context").fim(buf, row, col, {
+    complete = c,
+    report = req.report,
     scope = cctx.scope,
     neighbors = cctx.neighbors,
     recent_edits = cctx.recent_edits,
@@ -651,6 +709,10 @@ function M.trigger(buf, opts)
   req.ctx = ctx -- (also after a cache hit: the next key fetches alternatives with it)
   if not hit then
     M.request(buf, req, true)
+  elseif not vim.deep_equal(report, req.report) then
+    -- A new alternative would mix candidates from two different source
+    -- lists. Preserve the original cache entry and its provenance.
+    req.cacheable = false
   end
   return true
 end
@@ -674,7 +736,7 @@ end
 --- Schedule a debounced auto request for `buf`.
 ---@param buf integer
 function M.schedule(buf)
-  if not M.auto or cfg().frontend == "cmp" then
+  if not M.auto or cfg().frontend == "cmp" or not M.configured() then
     return
   end
   state(buf).debounce()
@@ -708,15 +770,17 @@ function M.render(buf)
   end
   local text, counter
   if #req.items > 0 then
-    local cands = remaining(req, typed)
+    local cands, selected = remaining(req, typed)
     if #cands == 0 then
       -- everything typed / accepted (or diverged): start over from here
       M.reset(buf)
       M.schedule(buf)
       return
     end
-    req.index = math.max(1, math.min(req.index, #cands))
+    req.index = selected or math.max(1, math.min(req.index, #cands))
     text = cands[req.index]
+    req.selected = typed .. text
+    req.total = #cands
     counter = { req.index, #cands }
   elseif req.text ~= "" then
     local partial = req.text
@@ -768,6 +832,12 @@ function M.sync(buf)
     if typed ~= nil then
       if typed ~= "" then
         st.debounce:cancel()
+        if st.req.no_render and st.req.loading then
+          -- The menu requested an insertion at the old cursor. It cannot
+          -- match typed-through text until its first result has arrived.
+          M.reset(buf)
+          return
+        end
       end
       M.render(buf)
       return
@@ -869,11 +939,13 @@ function M.cycle(dir)
   end
   local typed = M.typed(buf, req) or ""
   local n = #remaining(req, typed)
+  req.selected = nil -- an explicit cycle picks by position; subsequent typing follows that choice
   if dir > 0 then
     if req.index < n then
       req.index = req.index + 1
     elseif
       M.fetch_more(buf, function(added)
+        req.selected = nil
         if added > 0 then
           req.index = #remaining(req, M.typed(buf, req) or "")
         else
@@ -944,10 +1016,8 @@ function M.status(buf)
   if not req then
     return { state = "idle", provider = provider }
   end
-  if req.loading or req.fetching then
-    return { state = "loading", provider = provider, index = req.index, total = #req.items }
-  end
-  return { state = M.visible(buf) and "shown" or "idle", index = req.index, total = #req.items, provider = provider }
+  local status = (req.loading or req.fetching) and "loading" or M.visible(buf) and "shown" or "idle"
+  return { state = status, index = req.index, total = req.total or #req.items, provider = provider }
 end
 
 --- Clear the prefix cache.
@@ -957,6 +1027,24 @@ function M.clear_cache()
   end
 end
 
+--- The last request or cache hit in this buffer. InsertLeave clears the
+--- ghost, but leaves this text-free report available in Normal mode.
+function M.sources(buf)
+  buf = (buf == nil or buf == 0) and api.nvim_get_current_buf() or buf
+  local st = states[buf]
+  if not st or not st.sources then
+    return {}
+  end
+  -- The auto condition can depend on Insert mode. A read-only query in
+  -- Normal mode must not re-run the user's request callback.
+  local policy = vim.tbl_extend("force", cfg(), { condition = false })
+  if not sources.valid(st.sources, buf, policy) then
+    st.sources = nil
+    return {}
+  end
+  return sources.describe(st.sources)
+end
+
 --- Reset everything (tests / teardown).
 function M.teardown()
   for buf in pairs(states) do
@@ -964,6 +1052,7 @@ function M.teardown()
   end
   states = {}
   M.cfg = nil
+  route = nil
   cache = nil
   notified = {}
   unwatch_cmp()
@@ -1037,10 +1126,12 @@ function M.attach()
       local config = require("slop.config")
       local ok, c = pcall(config.get, "complete")
       -- an invalid config was reported by config.get(); applying it would throw on every keystroke
-      if ok and c and c.enabled and #config.errors("complete") == 0 then
+      if ok and c and c.enabled and #config.errors("complete") == 0 and #config.errors("ai") == 0 then
         M.configure(c)
         if c.frontend ~= "virtualtext" then
           require("slop.modules.complete.cmp").ensure() -- (the source is only registered for a cmp frontend)
+        elseif package.loaded["slop.modules.complete.cmp"] then
+          require("slop.modules.complete.cmp").unregister()
         end
         -- changed keys are mapped right away too (the registry applies keymaps only when a module loads)
         local skip = {}
@@ -1048,6 +1139,14 @@ function M.attach()
           skip[name] = true -- (plugin/slop.lua maps these)
         end
         require("slop.core.keymaps").refresh("complete", require("slop.modules.complete"), c, { skip_lhs = skip })
+      else
+        -- Retain the last good settings and destination, but no stale
+        -- prompt, cache entry or source name from the previous policy.
+        for buf, st in pairs(states) do
+          M.reset(buf)
+          st.sources = nil
+        end
+        M.clear_cache()
       end
     end,
   })

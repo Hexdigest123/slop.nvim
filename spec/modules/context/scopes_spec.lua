@@ -85,6 +85,48 @@ describe("context scopes", function()
     assert.are.same({ { 8, 8 } }, rows(assert(S.candidates(b, 10, 2))))
   end)
 
+  it("uses the preceding UTF-8 character at an exclusive end of line, including an unbraced C branch", function()
+    local b = buf_with({ "void f(int x) {", "  if (x)", "    return;", "}" }, "c")
+    assert.same({ { 0, 0 }, { 1, 1 } }, rows(S.candidates(b, 2, #"    return;")))
+    assert.same({ { 0, 0 } }, rows(S.candidates(b, 3, 1)))
+    local line = "    return café"
+    vim.opt.rtp:append(vim.fn.expand("~/.local/share/nvim/site"))
+    if not vim.treesitter.language.add("python") then
+      return pending("no python parser installed")
+    end
+    b = buf_with({ "def f():", "    café = 1", line, "", "other = 1" }, "python")
+    assert.same({ { 0, 0 } }, rows(S.candidates(b, 2, #line)))
+    assert.same({}, rows(S.candidates(b, 3, 0)), "an empty line doesn't look back into the previous line")
+    assert.same({}, rows(S.candidates(b, 4, 0)))
+  end)
+
+  it("markdown's preamble is not a heading; real headings and injections keep their scopes", function()
+    local b = buf_with({ "", "", "", "# Heading", "First", "Second" }, "markdown")
+    assert.same({}, rows(S.candidates(b, 2, 0)))
+    assert.same({ { 3, 3 } }, rows(S.candidates(b, 5, 0)))
+    b = buf_with({
+      "Introduction",
+      "",
+      "More prose",
+      "",
+      "```lua",
+      "function f()",
+      "  return 1",
+      "end",
+      "```",
+      "",
+      "# Header",
+      "## Nested",
+      "",
+      "body",
+    }, "markdown")
+    assert.same({}, rows(S.candidates(b, 2, 0)))
+    assert.same({ { 5, 5 } }, rows(S.candidates(b, 6, 2)))
+    assert.same({ { 10, 10 }, { 11, 11 } }, rows(S.candidates(b, 13, 0)))
+    b = buf_with({ "Title", "=====", "", "body" }, "markdown")
+    assert.same({ { 0, 0 } }, rows(S.candidates(b, 3, 0)))
+  end)
+
   it("walks injected trees (lua inside a markdown fence)", function()
     local b = buf_with({
       "# Title", --0

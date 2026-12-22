@@ -80,6 +80,50 @@ describe("core.ui.spinner", function()
     assert.equal("failed", seen[#seen].status)
   end)
 
+  it("only dispatches cancellation to a live owner, and leaves final status to that owner", function()
+    local calls = 0
+    local p = spinner.progress({
+      source = "edit",
+      on_cancel = function()
+        calls = calls + 1
+      end,
+    })
+    local plain = spinner.progress()
+    assert.is_true(spinner.can_cancel(p.id, "edit"))
+    assert.is_false(spinner.can_cancel(p.id, "rest"))
+    assert.is_false(spinner.cancel(plain.id))
+    assert.is_true(spinner.cancel(p.id))
+    assert.is_false(p:is_done())
+    p:finish("cancel", "confirmed")
+    assert.is_false(spinner.cancel(p.id))
+    assert.is_false(spinner.is_active(p.id))
+    assert.equal(1, calls)
+    plain:finish()
+  end)
+
+  it("fits standalone echoes, including title, percentage and multiline tool text, into one line", function()
+    local seen = {}
+    vim.api.nvim_create_autocmd("Progress", {
+      pattern = "tools",
+      callback = function(ev)
+        seen[#seen + 1] = ev.data
+      end,
+    })
+    local wide = string.rep("界", 8000)
+    local p = spinner.progress({ source = "tools", title = "tool\n" .. wide, message = "run\r\n\ttool " .. wide })
+    p:update("reading\n" .. wide, 50)
+    p:finish("success", "done\n" .. wide)
+    assert.equal(3, #seen)
+    for _, d in ipairs(seen) do
+      local line = d.title .. ": " .. (d.percent and d.percent > 0 and "100% " or "") .. table.concat(d.text)
+      assert.falsy(line:find("%c"))
+      assert.matches("…$", line)
+      assert.is_true(vim.fn.strdisplaywidth(line) <= vim.v.echospace, line)
+    end
+    assert.matches("^run tool ", seen[1].text[1])
+    assert.equal("é…", spinner.truncate("é中文", 2))
+  end)
+
   it("progress percent is kept by message-only updates, rounded down and clamped", function()
     local seen = {}
     vim.api.nvim_create_autocmd("Progress", {
@@ -128,7 +172,9 @@ describe("core.ui.spinner", function()
     assert.is_true(vim.wait(1000, function()
       return #seen >= 3
     end))
-    assert.same({ "running:0", "running:50", "failed:50" }, seen)
+    -- 0.12 reports an omitted percentage as 0; 0.13 leaves it unset.
+    assert.truthy(seen[1] == "running:0" or seen[1] == "running:nil")
+    assert.same({ "running:50", "failed:50" }, vim.list_slice(seen, 2))
   end)
 
   it("only finish() writes to the message history", function()

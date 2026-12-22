@@ -24,7 +24,7 @@ M.METHODS = {
 
 ---@class slop.rest.Meta
 ---@field depends string[]
----@field prompt {name: string, desc: string?}[]
+---@field prompt {name: string, desc: string?, private: boolean?}[]
 ---@field no_cookie_jar? boolean
 ---@field no_redirect? boolean
 ---@field timeout? integer                ms
@@ -126,13 +126,8 @@ local function handler(line)
   return line:match("^%s*>>!?%s+%S") ~= nil or line:match("^%s*>%s+%S") ~= nil
 end
 
-local function header(line)
-  local name, value = line:match("^([%w!#$%%&'*+%.^_`|~%-]+)%s*:%s*(.-)%s*$")
-  if name and not name:match("^https?$") then
-    return name, value
-  end
-  return nil
-end
+-- Parse exactly the header names that Cloak can inspect.
+local header = require("slop.core.secrets").http_header
 
 local function new_request(start, title)
   return {
@@ -203,10 +198,14 @@ function M.parse(lines, file)
       for dep in value:gmatch("[^,%s]+") do
         b.meta.depends[#b.meta.depends + 1] = dep
       end
-    elseif name == "prompt" then
+    elseif name == "prompt" or name == "prompt-secret" then
       local var, desc = value:match("^(%S+)%s*(.*)$")
       if var then
-        b.meta.prompt[#b.meta.prompt + 1] = { name = var, desc = desc ~= "" and desc or nil }
+        b.meta.prompt[#b.meta.prompt + 1] = {
+          name = var,
+          desc = desc ~= "" and desc or nil,
+          private = name == "prompt-secret" or nil,
+        }
       end
     elseif name == "no-cookie-jar" then
       b.meta.no_cookie_jar = true

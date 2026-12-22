@@ -424,10 +424,7 @@ describe("services.ai.acp", function()
         dir .. "/.pypirc",
         "[pypi]\nusername = __token__\npassword = pypi-AgEIcHlw\n# old: hunter2\n# was hunter2\n"
       )
-      h.write(
-        dir .. "/secrets.yaml",
-        "db:\n  password: hunter2\n  hosts:\n    - 10.0.0.1\nnote: |\n  free hunter2\n"
-      )
+      h.write(dir .. "/secrets.yaml", "db:\n  password: hunter2\n  hosts:\n    - 10.0.0.1\nnote: |\n  free hunter2\n")
       vim.cmd.cd(dir)
       mock.setup({}, { secrets = { agent_reads = "allow" } })
       local function read(name)

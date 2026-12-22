@@ -15,9 +15,10 @@ local cache = {} ---@type table<string, {data: table, version: string}>  root ->
 local unwritable = {} ---@type table<string, boolean>  roots already reported as not writable
 
 ---@param root string
----@return string
+---@return string?
 local function read_path(root)
-  return require("slop.core.project").dir({ root = root }, "state", "rest", "history.json")
+  -- project.file applies project.checked_dir({root = root}) plus checks on state/, rest/ and the leaf.
+  return require("slop.core.project").file("state/rest/history.json", { root = root })
 end
 
 --- "mtime:size" of a file ("" when there is none).
@@ -28,21 +29,6 @@ local function version(path)
   return st and ("%d:%d:%d"):format(st.mtime.sec, st.mtime.nsec, st.size) or ""
 end
 
---- The path below `root` that is a symbolic link among the folders holding the state (`.nvim/state`,
---- `.nvim/state/rest`), if any: a cloned repository may ship them as links into the user's own directories.
----@param root string
----@return string?
-local function linked_dir(root)
-  local project = require("slop.core.project")
-  for _, dir in ipairs({ project.dir({ root = root }, "state"), project.dir({ root = root }, "state", "rest") }) do
-    local st = uv.fs_lstat(dir)
-    if st and st.type == "link" then
-      return dir
-    end
-  end
-  return nil
-end
-
 --- `<root>/.nvim/state/rest/<name>` (the directory is created, private: 0700). nil when it cannot be used
 --- (unwritable root, e.g. cwd "/" or a read-only checkout, or a state folder that is a symbolic link; reported
 --- once): requests still run, but history and the cookie jar are not kept.
@@ -50,13 +36,7 @@ end
 ---@param name string
 ---@return string?
 function M.state_file(root, name)
-  local link = linked_dir(root)
-  local ok, path
-  if link then
-    ok, path = false, link .. " is a symbolic link"
-  else
-    ok, path = pcall(require("slop.core.project").state, "rest", name, { root = root })
-  end
+  local ok, path = pcall(require("slop.core.project").state, "rest", name, { root = root })
   if not ok then
     if not unwritable[root] then
       unwritable[root] = true
@@ -70,14 +50,25 @@ function M.state_file(root, name)
   return path
 end
 
+--- Never import the legacy shared cookies.txt into an identity. Env names can contain path separators.
+function M.cookie_name(env)
+  return "cookies-" .. (env and vim.fn.sha256(env) or "none") .. ".txt"
+end
+
+--- Read/clear only a regular jar, without creating any state or following links.
+function M.cookie_file(root, env)
+  return require("slop.core.project").file("state/rest/" .. M.cookie_name(env), { root = root })
+end
+
 --- The cookie jar of `root` for curl's -b/-c, or nil (see state_file()). curl opens the jar for writing BEFORE it
 --- writes the new one beside it: through a symbolic link that truncates the link's target (and chmod follows links
 --- too). A jar that is a link is therefore removed first (the link, not its target), and anything else that is not
 --- a regular file is not used.
 ---@param root string
+---@param env? string|false
 ---@return string?
-function M.cookie_jar(root)
-  local path = M.state_file(root, "cookies.txt")
+function M.cookie_jar(root, env)
+  local path = M.state_file(root, M.cookie_name(env))
   if not path then
     return nil
   end
@@ -109,13 +100,13 @@ end
 ---@return {recent: string[], env: string|false|nil, last: table?}
 function M.load(root)
   local path = read_path(root)
-  local v = version(path)
+  local v = path and version(path) or ""
   local c = cache[root]
   -- (no file: what this session has in memory, e.g. below an unwritable root)
-  if c and (c.version == v or v == "") then
+  if c and c.version == v then
     return c.data
   end
-  local data = require("slop.core.project").read_json(path)
+  local data = path and require("slop.core.project").read_json(path)
   if type(data) ~= "table" or vim.islist(data) and #data > 0 then
     data = {}
   end

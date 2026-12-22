@@ -58,11 +58,19 @@ return {
     },
   },
 
+  color = {
+    events = { "BufReadPost", "BufNewFile", "StdinReadPost", "InsertEnter", "TextChanged" },
+    cmd = true,
+    keys = {
+      toggle = { mode = "n", lhs = false, desc = "slop: toggle color highlights" },
+    },
+  },
+
   ask = {
     ai = true,
     cmd = true,
     keys = {
-      ask = { mode = "n", lhs = "<leader>aq", desc = "slop: ask about the project" },
+      ask = { mode = { "n", "x" }, lhs = "<leader>aq", desc = "slop: ask about the project or selection" },
     },
   },
 

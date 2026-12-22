@@ -41,6 +41,7 @@ end
 ---@field mark? integer
 ---@field head? integer
 ---@field tail? integer
+---@field status_id? integer
 ---@field at? slop.Range                   where range() saw the region last
 ---@field hl? string                       highlight group of the region while it is tracked
 ---@field dim? integer                     the extmark that draws it (kept on range())
@@ -179,6 +180,10 @@ end
 ---@return slop.Range?
 local function revive(t, r)
   local lc = api.nvim_buf_line_count(t.buf)
+  -- A deleted line collapses to the start of its neighbour, even when both lines were identical.
+  if r[1] == r[3] and r[2] == r[4] then
+    return nil
+  end
   if t.linewise and r[1] <= lc - 1 then
     if r[4] == 0 and r[3] > r[1] then
       r[3] = r[3] - 1
@@ -188,7 +193,14 @@ local function revive(t, r)
   end
   for _, c in ipairs({ r, t.at or false }) do
     local ok, text = pcall(function()
-      return c and c[3] <= lc - 1 and util.range_text(t.buf, c)
+      if not c or c[1] < r[1] or c[3] > r[3] or c[3] >= lc then
+        return nil
+      end
+      -- t.at's old end column could match just a prefix of a longer replacement.
+      if t.linewise then
+        return api.nvim_buf_get_lines(t.buf, c[1], c[3] + 1, true)
+      end
+      return util.range_text(t.buf, c)
     end)
     if ok and text and vim.deep_equal(text, t.lines) then
       local found = { c[1], c[2], c[3], c[4] }
@@ -200,6 +212,30 @@ local function revive(t, r)
   return nil
 end
 
+-- A re-opened buffer can have the same number AND the same extmark ids. Drop all tracking (also
+-- pending prompts and status lines) while the marks still belong to this load of the buffer.
+local tracked = {} ---@type table<integer, table<slop.edit.Track, true>>
+
+local function watch(buf)
+  if not tracked[buf] then
+    local tracks = {}
+    local function invalidate()
+      for t in pairs(tracks) do
+        M.untrack(t)
+      end
+    end
+    assert(api.nvim_buf_attach(buf, false, {
+      on_reload = invalidate,
+      on_detach = function()
+        invalidate()
+        tracked[buf] = nil
+      end,
+    }))
+    tracked[buf] = tracks
+  end
+  return tracked[buf]
+end
+
 --- Track `range` of `buf` through edits. `opts.hl` dims it (the highlight follows range()).
 ---@param buf integer
 ---@param range slop.Range
@@ -208,7 +244,9 @@ end
 ---@return slop.edit.Track
 function M.track(buf, range, linewise, opts)
   opts = opts or {}
+  buf = buf == 0 and api.nvim_get_current_buf() or buf
   local lines = util.range_text(buf, range)
+  local tracks = watch(buf)
   ---@type slop.edit.Track
   local t = {
     buf = buf,
@@ -220,6 +258,7 @@ function M.track(buf, range, linewise, opts)
     hl = opts.hl,
   }
   place(t, range)
+  tracks[t] = true
   return t
 end
 
@@ -250,7 +289,12 @@ end
 --- Stop tracking (removes the marks).
 ---@param t slop.edit.Track?
 function M.untrack(t)
-  if t then
+  if t and t.mark then
+    tracked[t.buf][t] = nil
+    if t.status_id then
+      pcall(api.nvim_buf_del_extmark, t.buf, ns_status(), t.status_id)
+      t.status_id = nil
+    end
     unplace(t)
   end
 end
@@ -331,6 +375,7 @@ function M.render_status(v, frame)
   })
   if ok then
     v.status_id = id
+    v.track.status_id = id
   end
 end
 
@@ -338,9 +383,6 @@ end
 ---@param v {buf: integer, track: slop.edit.Track?, status_id: integer?}
 function M.clear(v)
   M.untrack(v.track)
-  if api.nvim_buf_is_valid(v.buf) and v.status_id then
-    pcall(api.nvim_buf_del_extmark, v.buf, ns_status(), v.status_id)
-  end
   v.track, v.status_id = nil, nil
 end
 
@@ -358,8 +400,11 @@ function M.flash_error(buf, row, msg)
     virt_lines_above = row > 0,
   })
   if ok then
+    local tracks = watch(buf)
     vim.defer_fn(function()
-      pcall(api.nvim_buf_del_extmark, buf, ns_status(), id)
+      if tracks == tracked[buf] then
+        pcall(api.nvim_buf_del_extmark, buf, ns_status(), id)
+      end
     end, 5000)
   end
 end

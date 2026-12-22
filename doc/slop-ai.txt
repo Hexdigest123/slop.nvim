@@ -1,8 +1,47 @@
 *slop-ai.txt*  Configure AI features                                *slop-ai*
 
-The same options work for `ask`, `edit`, `complete`, `commit`, `doc` and the
-`gen` and `fix` actions of `rest`. Put them under `ai` once. To use different
-models for different tasks, see |slop-ai-overrides|.
+Slop starts with no AI provider, model, endpoint or agent selected. A key
+in your environment or an executable on your PATH does not activate AI.
+Automatic completion and commit generation stay idle. Local actions such
+as `:Slop doc check` and `:Slop commit preview` still work.
+
+Run `:Slop health` to see which settings are undefined. Press CTRL-] on a
+help link to jump to the relevant example:
+
+  |slop-ai-lazyvim|    Install and configure Slop with LazyVim
+  |slop-ai-api|        Use an HTTP endpoint and a model
+  |slop-ai-acp|        Run an Agent Client Protocol command
+  |slop-ai-overrides|  Choose a provider for one module or use named entries
+  |slop-ai-off|        Remove AI commands and shortcuts
+
+==============================================================================
+LAZYVIM SETUP                                                 *slop-ai-lazyvim*
+
+Create `~/.config/nvim/lua/plugins/slop.lua`. This example configures Ask
+alone. Use a model available to your account and set `ANTHROPIC_API_KEY`
+in the environment where you launch Neovim. >lua
+    return {
+      "hexdigest123/slop.nvim",
+      lazy = false,
+      main = "slop",
+      opts = {
+        ask = {
+          provider = "api",
+          api = { service = "anthropic", model = "claude-sonnet-4-6" },
+        },
+        term = { layout = "split" },
+        commit = { auto = false },
+      },
+    }
+<
+Run `:Lazy sync`, restart Neovim and check the Ask section in `:Slop health`.
+Try `:Slop ask preview Where is the entry point?` in a project file.
+
+To share the same settings, rename `ask` to `ai` in the example. This
+configures Ask, Edit, Complete, Commit, Doc and REST's `gen` and `fix`
+actions. With a shared provider, Complete can send requests as you type.
+Use `complete = false` in `opts` to disable completion. For an agent,
+replace the API settings with a command from |slop-ai-acp|.
 
 ==============================================================================
 TURN AI OFF                                                       *slop-ai-off*
@@ -59,6 +98,9 @@ OpenAI-compatible server without authentication: >lua
 `api_key` defaults to the environment variable `<SERVICE>_API_KEY`. A
 string is a variable NAME, e.g. `api_key = "WORK_API_KEY"`. Never put the
 key itself there. A function may return the key (cached for five minutes).
+Failed function lookups are cached for one minute so a broken external
+helper does not block every keystroke. Reconfiguring creates a fresh cache
+entry. Health checks never run the helper.
 The `api` block also accepts `headers`, `params`, `timeout`, `max_tokens`,
 `format`, `stream` and other HTTP options in |slop-complete-providers|.
 
@@ -122,10 +164,21 @@ A module's `provider` overrides `ai.provider`. Omit the local `api` or
 whole shared block, including credentials. `kind` defaults to "chat". Only
 `complete.api` can set `kind = "fim"`.
 
+Supplying just one inline `api` or `acp` block selects that transport.
+If you supply both, set `provider` explicitly. With only a module-level
+configuration, the shared provider remains undefined.
+
 Completion runs as you type. With chat models and ACP, slop prompts for the
 missing text; each ACP request opens a session. Consider the latency and
 cost. For manual completion (<M-\>) use: >lua
     complete = { condition = function() return false end, timeout = 30000 }
+<
+That condition also excludes other buffers from completion context. To
+keep eligible neighboring files while triggering only by hand, use: >lua
+    complete = {
+      condition = function(buf) return buf ~= vim.api.nvim_get_current_buf() end,
+      timeout = 30000,
+    }
 <
 `complete = false` disables completion. `commit = { auto = false }` limits
 commit messages to explicit requests. HTTP generation parameters (token
@@ -134,11 +187,39 @@ own generation settings.
 
 Existing configurations ~
 
-Without a shared choice, Edit uses the named ACP agent `vibe`; the other
-modules use the named API `chat` (`fim` for Complete). The shipped APIs use
-Mistral's `codestral-latest`, deprecated after December 31, 2026.
-Existing `ai.providers` and `ai.agents` tables still work. An explicit
-module provider name chooses that API, e.g. `complete = { provider = "fim" }`.
+If you used a built-in `chat`, `fim` or `vibe` entry, supply a complete
+configuration now. Named providers and agents start empty. Registering a
+name makes it available for explicit selection, for example: >lua
+    require("slop").setup({
+      ai = {
+        providers = {
+          local_chat = {
+            kind = "chat", service = "ollama", model = "qwen2.5-coder:7b",
+            url = "http://localhost:11434/v1/chat/completions",
+            api_key = false,
+          },
+        },
+        agents = { work = { cmd = { "opencode", "acp" } } },
+      },
+      ask = { provider = "local_chat" },
+      edit = { agent = "work" },
+    })
+<
+The other modules remain unconfigured. For native FIM, set `kind = "fim"`,
+`url`, `service` and `model` as in the earlier completion example.
+
+An API chat response that stops at a token limit is reported as an error
+before the partial answer can replace your text. For an output limit,
+increase `api.max_tokens` or ask for a smaller change. For a full context
+window, reduce the input or requested change. Slop also refuses partial
+chat replies marked as filtered, refused or otherwise incomplete. A
+custom adapter should return the text and a normal stop reason (`stop`,
+`end_turn`, `stop_sequence`, `eos` or `eos_token`), or omit the reason
+when the server does not supply one.
+
+An existing `ai.providers.fim` entry with its own URL and no `kind` keeps
+the native FIM request format. Set `kind = "chat"` for a chat endpoint.
+Select that entry with `complete = { provider = "fim" }`.
 `edit.agent`, preset agents and `:Slop edit agent` select named ACP agents.
 `rest.ai.backend` and its `provider` / `agent` options are still accepted.
 

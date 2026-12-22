@@ -3,6 +3,7 @@
 local M = {}
 
 local api = vim.api
+local review = require("slop.modules.doc.review")
 
 ---@class slop.doc.Job
 ---@field buf integer
@@ -10,7 +11,9 @@ local api = vim.api
 ---@field mark integer                region of the doc range (tracks edits while in flight)
 ---@field item integer                region of the item's rows (is the cursor still in it when the answer comes?)
 ---@field old string[]                lines of the doc range when the request started
----@field next_line string            line right after the doc range (the item / body line)
+---@field code string[]               full source snapshot, including directives and Python docstrings
+---@field label string                redacted display label
+---@field unload? integer             buffer lifetime guard
 ---@field handle? slop.http.Handle
 ---@field spinner? slop.Spinner
 ---@field progress? slop.Progress
@@ -30,10 +33,6 @@ local function ns()
   return require("slop.core.util").ns("doc")
 end
 
-local function line(buf, row)
-  return api.nvim_buf_get_lines(buf, row, row + 1, false)[1]
-end
-
 ---@param buf? integer
 ---@return integer
 local function bufnr(buf)
@@ -47,6 +46,10 @@ end
 local function finish(job, status, msg)
   if jobs[job.buf] == job then
     jobs[job.buf] = nil
+  end
+  if job.unload then
+    pcall(api.nvim_del_autocmd, job.unload)
+    job.unload = nil
   end
   if job.spinner then
     job.spinner:stop()
@@ -83,18 +86,6 @@ local function draw(job, frame)
   end
 end
 
---- Label for messages: "function `name`" or the item's first line.
----@param t slop.doc.Target
----@return string
-local function label(t)
-  local kinds = { func = "function", class = "class", type = "type" }
-  if t.name then
-    return ("%s `%s`"):format(kinds[t.kind] or t.kind, t.name)
-  end
-  local sig = t.signature
-  return #sig > 40 and (sig:sub(1, 40) .. "…") or sig
-end
-
 --- May the cursor be moved onto the review? Only when that cannot get in the way: the current window shows the
 --- buffer, Normal mode with nothing pending (not Insert / Visual / operator-pending, no count typed), and the cursor
 --- still is in the item (or on its doc), where it was when the comment was asked for.
@@ -116,7 +107,7 @@ local function at_item(job, s, e)
   if it then
     first, last = math.min(first, it[1]), math.max(last, it[4] > 0 and it[3] or it[3] - 1)
   end
-  return row >= first - 1 and row <= last
+  return row >= first and row <= last
 end
 
 --- Apply a parsed answer: re-check the tracked region, then open the inline diff.
@@ -126,18 +117,14 @@ end
 ---@return string? note  for the progress message, instead of "done"
 local function apply(job, lines)
   local buf = job.buf
-  local r = require("slop.core.util").mark_range(buf, ns(), job.mark)
-  if not r then
-    log().notify("the buffer changed while waiting; doc comment discarded", vim.log.levels.WARN)
+  local util = require("slop.core.util")
+  local r = util.mark_range(buf, ns(), job.mark)
+  local current, why = review.current(job, r, util.mark_range(buf, ns(), job.item))
+  if not current then
+    log().notify((why or "the target changed while waiting") .. "; doc comment discarded", vim.log.levels.WARN)
     return false
   end
   local s, e = r[1], r[3]
-  local cur = api.nvim_buf_get_lines(buf, s, e, false)
-  if not vim.deep_equal(cur, job.old) or (line(buf, e) or "") ~= job.next_line then
-    log().notify("the target changed while waiting; doc comment discarded", vim.log.levels.WARN)
-    return false
-  end
-  local diff = require("slop.core.ui.diff")
   -- The review keys (ga / gr / gA / gR) only act on the review; anywhere else they keep their meaning, so from
   -- the item's body, where the cursor usually is, `gR` started Virtual Replace mode and `gr` replaced a character.
   -- The cursor goes to the comment (with a jumplist entry: `` comes back).
@@ -145,23 +132,26 @@ local function apply(job, lines)
   if jump then
     pcall(vim.cmd, "normal! m'")
   end
-  local ok, handle = pcall(diff.show, buf, { s, e }, lines, { title = "slop doc: " .. label(job.target), jump = jump })
+  local ok, handle = pcall(review.show, job.target, { s, e }, lines, { title = "slop doc: " .. job.label, jump = jump })
   if not ok then
     log().notify("diff preview failed: " .. tostring(handle), vim.log.levels.ERROR)
     return false
   end
   if type(handle) == "table" and type(handle.is_active) == "function" and not handle:is_active() then
-    log().notify(("the doc comment of %s is up to date"):format(label(job.target)), vim.log.levels.INFO)
+    log().notify(("the doc comment of %s is up to date"):format(job.label), vim.log.levels.INFO)
     return true, "unchanged"
   end
   if not jump then
     -- the cursor is elsewhere (another buffer, another function, Insert mode): say where the review is and how
     -- to get onto it, the keys do nothing from here
-    local key = (diff.default_keymaps or {}).next
-    local where = vim.fn.bufwinid(buf) == -1 and ("in " .. vim.fn.bufname(buf)) or ("at line " .. (s + 1))
+    local key = (require("slop.core.ui.diff").default_keymaps or {}).next
+    local where = "at line " .. (s + 1)
+    if vim.fn.bufwinid(buf) == -1 then
+      where = "in " .. require("slop.core.secrets").redact_text(vim.fn.bufname(buf), buf)
+    end
     log().notify(
       ("doc comment of %s ready for review %s%s"):format(
-        label(job.target),
+        job.label,
         where,
         (key and api.nvim_get_current_buf() == buf) and (" (%s jumps to it)"):format(key) or ""
       ),
@@ -182,11 +172,17 @@ end
 function M.generate(kind, opts)
   opts = opts or {}
   local buf = bufnr(opts.buf)
-  if type(buf) ~= "number" or not api.nvim_buf_is_valid(buf) then
+  local util = require("slop.core.util")
+  if not util.buf_valid(buf) then
     log().notify(("invalid buffer %s"):format(tostring(buf)), vim.log.levels.WARN)
     return false
   end
   local c = cfg()
+  local backend = require("slop.services.ai.backend")
+  if not backend.resolve("doc", c).provider then
+    log().notify(backend.missing, vim.log.levels.WARN)
+    return false
+  end
   local secrets = require("slop.core.secrets")
   if secrets.is_blocked(buf) then
     log().notify("this file is blocked by core.secrets; refusing to send it", vim.log.levels.ERROR)
@@ -196,7 +192,7 @@ function M.generate(kind, opts)
     log().notify("the buffer is not modifiable: a doc comment could not be inserted", vim.log.levels.WARN)
     return false
   end
-  local target, terr = require("slop.modules.doc.target").find(buf, opts.pos, kind)
+  local target, terr = review.prepare(buf, opts.pos, kind)
   if not target then
     log().notify(terr or "nothing to document here", vim.log.levels.WARN)
     return false
@@ -214,7 +210,7 @@ function M.generate(kind, opts)
   M.cancel(buf)
 
   local system = prompt.system(target, prompt.style(ft, c.styles, cs), c.instructions)
-  local user = prompt.message(target, { context_lines = c.context_lines, max_chars = c.max_chars })
+  local user, name = prompt.message(target, { context_lines = c.context_lines, max_chars = c.max_chars })
   local code = api.nvim_buf_get_lines(buf, target.rows[1], target.rows[2] + 1, false)
   local s, e = target.range[1], target.range[2]
   ---@type slop.doc.Job
@@ -223,12 +219,26 @@ function M.generate(kind, opts)
     target = target,
     -- right gravity at the start too: a line opened right above the doc range (or above the item when there is no
     -- doc) moves it down instead of becoming part of it
-    mark = require("slop.core.util").region_mark(buf, ns(), { s, 0, e, 0 }, { right_gravity = true }),
-    item = require("slop.core.util").region_mark(buf, ns(), { target.rows[1], 0, target.rows[2] + 1, 0 }),
-    old = api.nvim_buf_get_lines(buf, s, e, false),
-    next_line = line(buf, e) or "",
+    mark = util.region_mark(buf, ns(), { s, 0, e, 0 }, { right_gravity = true }),
+    item = util.region_mark(buf, ns(), { target.rows[1], 0, target.rows[2] + 1, 0 }, {
+      right_gravity = true,
+      end_right_gravity = false,
+    }),
+    old = target.doc,
+    code = code,
+    label = (target.kind == "func" and "function" or target.kind) .. (name and (" `" .. name .. "`") or ""),
   }
   jobs[buf] = job
+  job.unload = api.nvim_create_autocmd({ "BufUnload", "BufWipeout" }, {
+    group = util.augroup("doc.requests"),
+    buffer = buf,
+    once = true,
+    callback = function()
+      if jobs[buf] == job then
+        M.cancel(buf)
+      end
+    end,
+  })
 
   local spinner = require("slop.core.ui.spinner")
   job.spinner = spinner.new({
@@ -241,7 +251,7 @@ function M.generate(kind, opts)
   job.spinner:start()
   job.progress = spinner.progress({
     title = "slop doc",
-    message = "documenting " .. label(target) .. "…",
+    message = "documenting " .. job.label .. "…",
     on_cancel = function()
       if jobs[buf] == job then
         M.cancel(buf)
@@ -252,6 +262,7 @@ function M.generate(kind, opts)
   local ok, err = pcall(function()
     job.handle = require("slop.services.ai.backend").request("doc", c, {
       buf = buf,
+      progress_id = job.progress and job.progress.id,
       system = system,
       messages = { { role = "user", content = user } },
       max_tokens = c.max_tokens,
@@ -267,18 +278,23 @@ function M.generate(kind, opts)
           if type(aerr) == "table" and aerr.kind == "cancelled" then
             return
           end
-          local msg = type(aerr) == "table" and (aerr.message or vim.inspect(aerr)) or tostring(aerr)
-          log().notify("AI request failed: " .. msg, vim.log.levels.ERROR)
+          -- Even a syntactically valid comment may be a partial answer (timeout or token limit).
+          local msg = type(aerr) == "table" and (aerr.message or aerr.kind or "unknown error") or aerr
+          log().notify("AI request failed: " .. secrets.redact_text(tostring(msg), buf), vim.log.levels.ERROR)
           return
         end
-        if not api.nvim_buf_is_valid(buf) then
+        if not util.buf_valid(buf) then
           return finish(job, "cancel", "buffer closed")
         end
         local lines, perr = prompt.parse(text or "", target, code, syntax)
         if not lines then
           finish(job, "failed", "failed")
-          log().debug("rejected answer:\n%s", text or "")
-          log().notify(perr .. "; nothing inserted (see :Slop log)", vim.log.levels.ERROR)
+          log().debug("rejected %s answer (%d bytes)", target.lang, #(text or ""))
+          local hint = target.docstring and "one triple-quoted docstring" or "a complete standalone comment"
+          log().notify(
+            perr .. "; nothing inserted. Request " .. hint .. " only (see :help slop-doc-flow)",
+            vim.log.levels.ERROR
+          )
           return
         end
         -- the existing doc was sent redacted: writing the placeholder back would destroy the real value

@@ -60,6 +60,8 @@ describe("rest ai (pure helpers)", function()
     assert.truthy(out:find("X-Api-Key: {{API_KEY}}", 1, true))
     assert.truthy(out:find('"name": "ann"', 1, true))
     assert.truthy(out:find('"accessToken": "{{t}}"', 1, true))
+    assert.equal("X.Auth : <redacted>", ai.mask_text("X.Auth : example"))
+    assert.equal("// X_TOKEN: <redacted>", ai.mask_text("// X_TOKEN: example"))
   end)
 
   it("sensitive(): short words only as a whole part of the name", function()
@@ -112,6 +114,15 @@ describe("rest ai (pure helpers)", function()
     assert.are.same({ "GET /a" }, ai.extract("```\nGET /a\n```"))
     assert.are.same({ "GET /x" }, ai.extract("<slop:http>\nGET /x\n</slop:http>"))
     assert.are.same({ "GET /plain" }, ai.extract("\nGET /plain\n\n"))
+    assert.are.same({}, ai.extract("```http\nGET /incomplete"))
+    assert.are.same({}, ai.extract("Here is a request:\n```http\nGET /incomplete"))
+    assert.are.same({}, ai.extract("Here is a request: ```http\nGET /incomplete"))
+    assert.are.same(ai.extract(ANSWER), ai.extract(ANSWER .. "\nRun with ```:Slop rest run listUsers```."))
+    assert.are.same({}, ai.extract("Here:\n```http title=login\nPOST /incomplete"))
+    assert.are.same({}, ai.extract(ANSWER .. "\n```rest\nPOST /missing"))
+    assert.are.same({}, ai.extract("Here:\n````http\nGET /incomplete\n```"))
+    assert.are.same({ "GET /ready" }, ai.extract("Here:\n  ```http\nGET /ready\n  ```\n"))
+    assert.are.same({}, ai.extract("<slop:http>\nGET /incomplete"))
   end)
 
   it("mask_text() masks numbers, and every value inside an array or object, of sensitive JSON keys", function()
@@ -148,8 +159,8 @@ describe("rest ai (pure helpers)", function()
 
   it("mask_text() masks XML elements, quoted pairs, indented name: value lines and multipart fields", function()
     local text = table.concat({
-      "<login><user>ann</user><wsse:Password Type=\"t\">hunter2-xml</wsse:Password><token>{{t}}</token></login>",
-      'Set-Cookie-Like: a=1; password="hunter2-q"; token=\'tok-q\'',
+      '<login><user>ann</user><wsse:Password Type="t">hunter2-xml</wsse:Password><token>{{t}}</token></login>',
+      "Set-Cookie-Like: a=1; password=\"hunter2-q\"; token='tok-q'",
       "auth:",
       "  password: hunter2-yaml",
       "  user: ann",
@@ -271,6 +282,7 @@ describe("rest ai gen/fix", function()
     root = h.tmpdir("airoot")
     vim.fn.mkdir(root .. "/.git", "p")
     vim.cmd.cd(root)
+    vim.g.slop = { ai = h.mock_api() }
     h.source_plugin()
     require("slop").setup({})
     chat_reqs, diff_calls, answer = {}, {}, ANSWER
@@ -429,6 +441,22 @@ describe("rest ai gen/fix", function()
     assert.are.same({ "I cannot do that." }, vim.api.nvim_buf_get_lines(b, 0, -1, false))
   end)
 
+  it("never previews a truncated generation after an introduction without a stop reason", function()
+    local path = root .. "/incomplete.http"
+    h.write(path, "GET https://one.test/existing\n")
+    vim.cmd.edit(path)
+    local buf = vim.api.nvim_get_current_buf()
+    answer = "Here are the requests:\n```http\n### One\nGET https://one.test/\n### Two\nPOST https://one.test/tw"
+    require("slop").rest.gen({ mode = "desc", text = "list actions" })
+    assert.is_true(vim.wait(1000, function()
+      return vim.iter(notes):any(function(n)
+        return n.msg:find("raw output shown", 1, true) ~= nil
+      end)
+    end))
+    assert.equal(0, #diff_calls)
+    assert.same({ "GET https://one.test/existing" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+  end)
+
   it("fix replaces the failed request block, response context masked", function()
     local f = root .. "/f.http"
     h.write(f, '@b = http://x\n\n### Create\n# @name create\nPOST {{b}}/items\n\n{"a": 1,}\n\n### Other\nGET /o\n')
@@ -526,7 +554,11 @@ describe("rest ai gen/fix", function()
       vim.schedule(function()
         cb({ status = 400, headers = { { "X-Echo", r.headers[2][2] } }, body = "invalid: " .. r.url })
       end)
-      return { is_active = function() return false end }
+      return {
+        is_active = function()
+          return false
+        end,
+      }
     end
     local api = require("slop.modules.rest.api")
     api.run(api.request_at_cursor(), { show = false })
@@ -681,6 +713,95 @@ describe("rest ai gen/fix", function()
     end))
   end)
 
+  it("fix masks compact and spaced arrays of objects on both sides, then restores the request", function()
+    local file = root .. "/array.http"
+    local body = '{"credentials":[{"value":"request-only"}],"tokens":[ {"value":"another-value"} ]}'
+    h.write(file, "### login\nPOST https://one.test/login\n\n" .. body)
+    vim.cmd.edit(file)
+    local rest = require("slop.modules.rest.api")
+    rest._state.failed[root] = {
+      req = rest.request_at_cursor(),
+      res = {
+        status = 400,
+        headers = {},
+        body = '{"tokens":[{"value":"response-only"}],"credentials":[ {"value":"last-value"} ]}',
+      },
+    }
+    echo_ai(function(block)
+      return (block:gsub("/login", "/login/v2"))
+    end)
+    require("slop").rest.fix()
+    wait_diff()
+    local msg = chat_reqs[1].messages[1].content
+    for _, value in ipairs({ "request-only", "another-value", "response-only", "last-value" }) do
+      assert.falsy(msg:find(value, 1, true))
+    end
+    assert.equal(4, select(2, msg:gsub("<redacted>", "")))
+    assert.equal(body, diff_calls[1].lines[4])
+  end)
+
+  it("fix masks raw request secrets echoed as a JSON string and keeps the originals for review", function()
+    local path = root .. "/echo-string.http"
+    local body = vim.json.encode({
+      password = 'escaped-marker"quote\\backslash',
+      tokens = { { value = "array-marker" } },
+      passphrase = "phrase-marker",
+      totp = "654321",
+      user = "visible",
+    })
+    h.write(path, "### login\nPOST https://one.test/login\n\n" .. body .. "\n")
+    vim.cmd.edit(path)
+    local api = require("slop.modules.rest.api")
+    api._state.failed[root] = {
+      req = api.request_at_cursor(),
+      res = {
+        status = 422,
+        headers = { { "X-Echo", "phrase-marker" } },
+        body = vim.json.encode({ data = body, echo = "array-marker", ok = false }),
+      },
+    }
+    echo_ai(function(block)
+      return (block:gsub("/login", "/other"))
+    end)
+    require("slop").rest.fix()
+    wait_diff()
+    local msg = chat_reqs[1].messages[1].content
+    assert.matches("Response body:.*visible", msg)
+    for _, v in ipairs({ "escaped-marker", "backslash", "array-marker", "phrase-marker", "654321" }) do
+      assert.falsy(msg:find(v, 1, true), v .. " in " .. msg)
+    end
+    assert.equal(body, diff_calls[1].lines[4])
+  end)
+
+  it("fix masks escaped slashes and bearer values quoted without their authorization scheme", function()
+    local path = root .. "/variant.http"
+    local auth = "Authorization: bEaReR isolated-marker"
+    local body = '{"password":"slash-marker/ab+cd"}'
+    h.write(path, "### login\nPOST https://one.test/login\n" .. auth .. "\n\n" .. body .. "\n")
+    vim.cmd.edit(path)
+    local api = require("slop.modules.rest.api")
+    api._state.failed[root] = {
+      req = api.request_at_cursor(),
+      res = {
+        status = 422,
+        headers = { { "X-Message", "token isolated-marker invalid" } },
+        body = [[{"data":"{\"password\":\"slash-marker\/ab+cd\"}","message":"invalid token isolated-marker"}]],
+      },
+    }
+    echo_ai(function(block)
+      return (block:gsub("/login", "/other"))
+    end)
+    require("slop").rest.fix()
+    wait_diff()
+    local msg = chat_reqs[1].messages[1].content
+    assert.matches("invalid token <redacted>", msg)
+    for _, value in ipairs({ "isolated-marker", "slash-marker", "ab+cd" }) do
+      assert.falsy(msg:find(value, 1, true), msg)
+    end
+    assert.equal(auth, diff_calls[1].lines[3])
+    assert.equal(body, diff_calls[1].lines[5])
+  end)
+
   it("fix: the block sent for an ordinary login request keeps its lines and fields", function()
     local f = root .. "/login.http"
     local body = {
@@ -712,7 +833,7 @@ describe("rest ai gen/fix", function()
 
   it("fix under the cursor works from the request's latest run, not from a failure it recovered from", function()
     local f = root .. "/again.http"
-    h.write(f, "### Order\n# @name order\nPOST http://x/orders\n\n{\"qty\": 2}\n")
+    h.write(f, '### Order\n# @name order\nPOST http://x/orders\n\n{"qty": 2}\n')
     vim.cmd.edit(f)
     vim.api.nvim_win_set_cursor(0, { 3, 0 })
     local S = require("slop.modules.rest.api")._state
@@ -720,7 +841,7 @@ describe("rest ai gen/fix", function()
     local old = { status = 400, reason = "Bad Request", headers = {}, body = "qty must be a number" }
     S.failed[root] = { req = req, res = old }
     S.results[root] = { req = req, res = { status = 201, reason = "Created", headers = {}, body = '{"id": 7}' } }
-    answer = "```http\n### Order\n# @name order\nPOST http://x/orders\n\n{\"qty\": 3}\n```"
+    answer = '```http\n### Order\n# @name order\nPOST http://x/orders\n\n{"qty": 3}\n```'
     require("slop").rest.fix()
     wait_diff()
     local msg = chat_reqs[1].messages[1].content
@@ -778,6 +899,218 @@ describe("rest ai gen/fix", function()
       assert(pending, "no AI request was made")()
     end
   end
+
+  it("fix leaves an edited block intact and offers the answer separately", function()
+    local pending = slow_ai()
+    local path = root .. "/change.http"
+    fail_create(path)
+    vim.cmd.edit(path)
+    vim.api.nvim_win_set_cursor(0, { 5, 0 })
+    require("slop").rest.fix()
+    vim.api.nvim_buf_set_lines(0, 6, 7, false, { '{"user":"new text"}' })
+    pending()
+    assert.equal(0, #diff_calls)
+    assert.equal('{"user":"new text"}', vim.fn.getline(7))
+    assert.truthy(require("slop.core.ui.scratch").find("rest/ai-output"))
+  end)
+
+  it("dropping AI cancels pending generation while HTTP stays available", function()
+    local path = root .. "/alive.http"
+    h.write(path, "GET https://one.test/items\n")
+    vim.cmd.edit(path)
+    local late, cancelled
+    require("slop.core.registry").service = function()
+      return {
+        chat = function(req)
+          late = req.on_done
+          return {
+            cancel = function()
+              cancelled = true
+            end,
+          }
+        end,
+      }
+    end
+    local slop = require("slop")
+    slop.rest.gen({ mode = "desc", text = "list" })
+    slop.setup({ ai = false })
+    assert.is_true(cancelled)
+    assert.matches("GET", slop.rest.plan()[1])
+    slop.setup({})
+    late(ANSWER)
+    assert.equal(0, #diff_calls)
+  end)
+
+  it("reports Gen and Fix cancellations as INFO and cancel progress, preserving both drafts", function()
+    local path = root .. "/draft.http"
+    fail_create(path)
+    vim.cmd.edit(path)
+    vim.api.nvim_win_set_cursor(0, { 5, 0 })
+    local spinner = require("slop.core.ui.spinner")
+    local start = spinner.progress
+    local statuses, ids = {}, {}
+    spinner.progress = function(opts)
+      local p = start(opts)
+      local finish = p.finish
+      function p:finish(status, msg)
+        statuses[#statuses + 1] = status
+        finish(self, status, msg)
+      end
+      return p
+    end
+    local pending, cancels = {}, 0
+    require("slop.core.registry").service = function()
+      return {
+        chat = function(req)
+          ids[#ids + 1] = req.progress_id
+          pending[#pending + 1] = req.on_done
+          return {
+            cancel = function()
+              cancels = cancels + 1
+              vim.schedule(function()
+                req.on_done(nil, { kind = "cancelled", message = "aborted" })
+              end)
+            end,
+          }
+        end,
+      }
+    end
+    local rest = require("slop").rest
+    rest.gen({ mode = "desc", text = "list" })
+    rest.fix()
+    vim.api.nvim_buf_set_lines(0, 6, 7, false, { '{"draft":"still here"}' })
+    local draft = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+    notes = {}
+    assert.is_true(spinner.cancel(ids[1]))
+    assert.is_false(spinner.cancel(ids[1]))
+    assert.equal(1, cancels)
+    assert.is_true(vim.wait(1000, function()
+      return #statuses == 1
+    end))
+    assert.is_true(spinner.is_active(ids[2]))
+    pending[2](ANSWER, { kind = "cancelled", message = "stopped by user" })
+    assert.same({ "cancel", "cancel" }, statuses)
+    assert.is_false(spinner.is_active(ids[2]))
+    assert.equal(2, #notes)
+    for _, n in ipairs(notes) do
+      assert.equal(vim.log.levels.INFO, n.level)
+      assert.matches("cancelled", n.msg)
+    end
+    pending[1](ANSWER)
+    pending[2](ANSWER)
+    assert.same(draft, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+    assert.is_true(vim.bo.modified)
+    assert.equal(0, #diff_calls)
+    local ns = require("slop.core.util").ns("rest.fix")
+    assert.same({}, vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {}))
+  end)
+
+  it("disabling cancels AI jobs and pending previews, and ignores old replies after re-enable", function()
+    require("slop.core.ui.scratch").delete("rest/ai-output")
+    local callbacks, cancelled = {}, 0
+    require("slop.core.registry").service = function()
+      return {
+        chat = function(req)
+          callbacks[#callbacks + 1] = req.on_done
+          return {
+            cancel = function()
+              cancelled = cancelled + 1
+            end,
+          }
+        end,
+      }
+    end
+    local path = root .. "/late.http"
+    fail_create(path)
+    vim.cmd.edit(path)
+    vim.api.nvim_win_set_cursor(0, { 5, 0 })
+    local rest = require("slop").rest
+    rest.fix()
+    rest.gen({ mode = "desc", text = "list" })
+    local get_mode = vim.api.nvim_get_mode
+    vim.api.nvim_get_mode = function()
+      return { mode = "i" }
+    end
+    local ok, err = pcall(callbacks[2], ANSWER)
+    vim.api.nvim_get_mode = get_mode
+    assert(ok, err)
+    vim.cmd("Slop modules disable rest")
+    assert.equal(1, cancelled)
+    local ns = require("slop.core.util").ns("rest.fix")
+    assert.same({}, vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {}))
+    vim.cmd("Slop modules enable rest")
+    callbacks[1](ANSWER)
+    vim.api.nvim_exec_autocmds("ModeChanged", { pattern = "i:n" })
+    local flushed = false
+    vim.schedule(function()
+      flushed = true
+    end)
+    assert.is_true(vim.wait(1000, function()
+      return flushed
+    end))
+    assert.equal(0, #diff_calls)
+    assert.is_nil(require("slop.core.ui.scratch").find("rest/ai-output"))
+  end)
+
+  it("reports a capped Anthropic OpenAPI generation, correlates progress and never reviews a partial block", function()
+    local file = root .. "/openapi.yaml"
+    h.write(file, "openapi: 3.0.0\npaths:\n" .. ("  /items:\n    get: {}\n"):rep(300))
+    vim.cmd.edit(file)
+    local slop = require("slop")
+    slop.setup({
+      rest = {
+        api = { service = "anthropic", url = "http://127.0.0.1:1", model = "capped", api_key = false, max_tokens = 20 },
+      },
+    })
+    local real = require("slop.services.ai")
+    require("slop.core.registry").service = function()
+      return real
+    end
+    local progress, sent
+    local spinner = require("slop.core.ui.spinner")
+    local start = spinner.progress
+    spinner.progress = function(opts)
+      progress = start(opts)
+      return progress
+    end
+    local backend = require("slop.services.ai.backend")
+    local request = backend.request
+    backend.request = function(task, cfg, req)
+      sent = req
+      return request(task, cfg, req)
+    end
+    local limit
+    require("slop.core.http").request = function(r)
+      limit = r.body.max_tokens
+      vim.schedule(function()
+        r.on_done({
+          status = 200,
+          json = function()
+            return {
+              stop_reason = "max_tokens",
+              content = { { type = "text", text = "```http\n### List\nGET /items\n### Incomplete\nPOST /" } },
+            }
+          end,
+        })
+      end)
+      return { cancel = function() end }
+    end
+    slop.rest.gen()
+    assert.is_true(
+      vim.wait(1000, function()
+        return vim.iter(notes):any(function(n)
+          return n.msg:find("max_tokens", 1, true) ~= nil
+        end)
+      end),
+      vim.inspect(notes)
+    )
+    assert.equal(20, limit)
+    assert.equal("rest", sent.source)
+    assert.equal(progress.id, sent.progress_id)
+    assert.is_true(progress:is_done())
+    assert.equal(0, #diff_calls)
+    assert.equal(-1, vim.fn.bufnr(root .. "/requests.http"))
+  end)
 
   it("gen: an answer that arrives after the user moved on does not take their window", function()
     local answer_now = slow_ai()
@@ -898,7 +1231,7 @@ describe("rest ai with the real core.ui.diff", function()
     vim.fn.mkdir(root .. "/.git", "p")
     vim.cmd.cd(root)
     h.source_plugin()
-    require("slop").setup({})
+    require("slop").setup({ ai = h.mock_api() })
     require("slop.core.registry").service = function()
       return {
         chat = function(req)

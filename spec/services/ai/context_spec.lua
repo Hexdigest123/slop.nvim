@@ -210,6 +210,27 @@ describe("services.ai.context", function()
       assert.equal("", c2.parts.scope)
     end)
 
+    it("redacts each enclosing signature at its own row below a private key", function()
+      local lines = {
+        "local key = [[-----BEGIN PRIVATE KEY-----",
+        pem_body(1),
+        pem_body(2),
+        "-----END PRIVATE KEY-----]]",
+        "local function outer(x)",
+        "  local function inner(SECRET9, y)",
+      }
+      for i = 1, 150 do
+        lines[#lines + 1] = ("    local v%d = %d"):format(i, i)
+      end
+      vim.list_extend(lines, { "    ", "  end", "end" })
+      local b = file_buf(h.tmpdir("sc-key") .. "/test.lua", lines, "lua")
+      local c = ctx.fim(b, #lines - 3, 4, { budget = 1500, neighbors = false, recent_edits = false, ring = false })
+      assert.matches("outer%(x%)", c.parts.scope)
+      assert.matches("inner%(<redacted>, y%)", c.parts.scope)
+      assert.falsy(c.prompt:find("keyBODY", 1, true))
+      assert.falsy(c.prompt:find("SECRET9", 1, true))
+    end)
+
     it("includes diagnostics near the cursor", function()
       local b = file_buf(h.tmpdir("dg") .. "/d.lua", { "local x = y", "" }, "lua")
       local ns = api.nvim_create_namespace("test.diag")
@@ -239,6 +260,42 @@ describe("services.ai.context", function()
       assert.matches("%-%- Compare this snippet from [^\n]*other%.lua:\n%-%- local function compute_total", c.prompt)
       assert.falsy(c.prompt:find(".env.lua", 1, true))
       assert.falsy(c.prompt:find("hello world banana", 1, true) and not c.prompt:find("unrelated", 1, true))
+    end)
+
+    it("keeps shell export values out of the cursor context, edit history and neighboring requests", function()
+      local edits = require("slop.services.ai.context.edits")
+      local dir = h.tmpdir("shell-context")
+      vim.fn.mkdir(dir .. "/.git", "p")
+      local code = {
+        "export PATH=/bin",
+        "export SOME_KEY_KEY=some-value-value",
+        "export API_TOKEN='first-fragment",
+        "second-fragment'",
+        "echo ready",
+      }
+      local b = file_buf(dir .. "/.zshrc", code, "zsh")
+      local function safe(text)
+        for _, token in ipairs({ "some-value", "value-value", "first-fragment", "second-fragment", "new-value" }) do
+          assert.falsy(text:find(token, 1, true), token)
+        end
+      end
+      local local_ctx = ctx.fim(b, 1, #"export SOME_KEY_KEY=some-value", {})
+      assert.matches("export PATH=/bin", local_ctx.prompt)
+      assert.matches("SOME_KEY_KEY=<redacted>", local_ctx.prompt)
+      safe(local_ctx.prompt .. local_ctx.suffix)
+      edits.snapshot(b, true)
+      api.nvim_buf_set_lines(b, 1, 2, false, { "export SOME_KEY_KEY=new-value" })
+      edits.flush(b)
+      edits.ring_add(b, 0, api.nvim_buf_get_lines(b, 0, -1, false))
+      for _, change in ipairs(edits.events()) do
+        safe(change.diff)
+      end
+      for _, entry in ipairs(edits.ring()) do
+        safe(table.concat(entry.lines, "\n"))
+      end
+      local other = file_buf(dir .. "/startup.zsh", { "export PATH=/bin", "echo ready", "" }, "zsh")
+      local remote_ctx = ctx.fim(other, 2, 0, {})
+      safe(remote_ctx.prompt .. remote_ctx.suffix)
     end)
 
     it("recent edits are recorded as diffs and rendered with copilot's wording", function()
@@ -306,6 +363,7 @@ describe("services.ai.context", function()
     end)
 
     it("recent edits: a private key pasted into an ordinary file is redacted in the diff", function()
+      require("slop").setup({ cloak = { disable_completion = false } })
       local edits = require("slop.services.ai.context.edits")
       local dir = h.tmpdir("pemed")
       local o = file_buf(dir .. "/fixtures.lua", { "local M = {}", "", "return M" }, "lua")
@@ -322,6 +380,7 @@ describe("services.ai.context", function()
     end)
 
     it("a change inside a key is redacted in both snapshots, before the diff loses its markers", function()
+      require("slop").setup({ cloak = { disable_completion = false } })
       local edits = require("slop.services.ai.context.edits")
       local dir = h.tmpdir()
       local o = file_buf(dir .. "/fixtures.lua", pem(32), "lua")
@@ -345,10 +404,12 @@ describe("services.ai.context", function()
       local cookie = file_buf(jar, { "# Netscape HTTP Cookie File", "# Example", "example.test\tid\tcookie-value" })
       assert.is_true(slop.cloak.status(cookie).cloaked)
       local env = { "{", '  "dev": {', '    "token" : "private-value"', "  }", "}" }
-      file_buf(dir .. "/http-client.private.env.json", env)
+      local private = file_buf(dir .. "/http-client.private.env.json", env)
       local b = file_buf(dir .. "/main.lua", { "local data = " }, "lua")
       local prompt = ctx.fim(b, 0, 13).prompt
-      assert.matches("<redacted>", prompt)
+      assert.is_false(vim.b[private].completion)
+      assert.falsy(prompt:find("http-client.private.env.json", 1, true))
+      assert.matches("<redacted>", table.concat(secrets.redact_lines(private, env), "\n"))
       assert.falsy(prompt:find("private-value", 1, true))
       assert.falsy(prompt:find("cookie-value", 1, true))
       slop.setup({ project = { dir = ".local[1]" } })
@@ -357,7 +418,99 @@ describe("services.ai.context", function()
       ctx.untrack("complete")
     end)
 
+    it("applies the same live source exclusions to neighbours, recent edits and the ring", function()
+      local edits = require("slop.services.ai.context.edits")
+      local dir = h.tmpdir("projects")
+      vim.fn.mkdir(dir .. "/one/.git", "p")
+      vim.fn.mkdir(dir .. "/two/.git", "p")
+      vim.fn.mkdir(dir .. "/one/nested/.git", "p")
+      local function donor(name, marker)
+        local b = file_buf(dir .. "/" .. name, { "shared_symbol()", "old_" .. marker, "common_code()" }, "typescript")
+        edits.snapshot(b)
+        api.nvim_buf_set_lines(b, 1, 2, false, { "new_" .. marker })
+        edits.flush(b)
+        edits.ring_add(b, 0, api.nvim_buf_get_lines(b, 0, -1, false))
+        return b
+      end
+      donor("one/lib/same.ts", "SAME")
+      donor("two/other.ts", "OTHER")
+      donor("one/nested/sub.ts", "NESTED")
+      local off = donor("one/off.ts", "TOGGLE")
+      local cloak = donor("one/masked.ts", "MASKED")
+      local ignored = donor("one/ignored.ts", "EXCLUDED")
+      local denied = donor("one/denied.ts", "CONDITION")
+      local big = donor("one/big.ts", "LARGE")
+      -- All sources were captured before the exclusions took effect.
+      assert.equal(8, #edits.events())
+      assert.equal(8, #edits.ring())
+      vim.b[off].slop_complete = false
+      vim.b[cloak].completion = false
+      vim.bo[ignored].filetype = "typescriptreact" -- same family for neighbour matching
+      api.nvim_buf_set_lines(big, -1, -1, false, { "now too large" })
+      require("slop").setup({
+        complete = {
+          exclude = { filetypes = { "typescriptreact" }, max_lines = 3 },
+          condition = function(b)
+            return b ~= denied
+          end,
+        },
+      })
+      local b = file_buf(dir .. "/one/main.ts", { "shared_symbol()", "" }, "typescript")
+      for _, kind in ipairs({ "neighbors", "recent_edits", "ring" }) do
+        local opts = { neighbors = false, recent_edits = false, ring = false, budget = 64000 }
+        opts[kind] = true
+        local prompt = ctx.fim(b, 1, 0, opts).prompt
+        assert.matches("new_SAME", prompt, kind .. ": " .. prompt)
+        for _, tag in ipairs({ "OTHER", "NESTED", "TOGGLE", "MASKED", "EXCLUDED", "CONDITION", "LARGE" }) do
+          assert.falsy(prompt:find(tag, 1, true), kind .. ": " .. prompt)
+        end
+      end
+    end)
+
+    it("without markers only siblings contribute, including when a link points outside", function()
+      local dir = h.tmpdir("siblings")
+      file_buf(dir .. "/one/same.lua", { "shared_symbol('sibling')" }, "lua")
+      file_buf(dir .. "/two/outside.lua", { "shared_symbol('other_directory')" }, "lua")
+      h.write(dir .. "/two/target.lua", "shared_symbol('linked_file')\n")
+      assert(vim.uv.fs_symlink(dir .. "/two/target.lua", dir .. "/one/alias.lua"))
+      vim.cmd.edit(vim.fn.fnameescape(dir .. "/one/alias.lua"))
+      vim.bo.filetype = "lua"
+      local b = file_buf(dir .. "/one/main.lua", { "shared_symbol()" }, "lua")
+      local prompt = ctx.fim(b, 0, 15).prompt
+      assert.matches("sibling", prompt)
+      assert.falsy(prompt:find("other_directory", 1, true))
+      assert.falsy(prompt:find("linked_file", 1, true))
+      vim.cmd.enew()
+      vim.bo.filetype = "lua"
+      api.nvim_set_current_line("shared_symbol()")
+      assert.equal("", ctx.fim(0, 0, 15).parts.neighbors)
+    end)
+
+    it("rebaselines on effective path changes and redacts both sides under the attached path", function()
+      local dir = h.tmpdir("effective")
+      local slop = require("slop")
+      slop.setup({ cloak = { disable_completion = false } })
+      local b = file_buf(dir .. "/preview.txt", { "Authorization: Bearer old_token" })
+      local edits = require("slop.services.ai.context.edits")
+      edits.snapshot(b)
+      slop.cloak.attach(b, dir .. "/preview.http")
+      api.nvim_set_current_line("Authorization: Bearer next_token")
+      edits.flush(b)
+      assert.equal(0, #edits.events())
+      api.nvim_set_current_line("Authorization: Bearer latest_token")
+      edits.flush(b)
+      local target = file_buf(dir .. "/main.lua", { "return " }, "lua")
+      local prompt = ctx.fim(target, 0, 7).prompt
+      assert.matches("preview%.http", prompt)
+      assert.matches("%-Authorization: Bearer <redacted>", prompt)
+      assert.matches("%+Authorization: Bearer <redacted>", prompt)
+      assert.falsy(prompt:find("_token", 1, true))
+      slop.cloak.attach(b, dir .. "/changed.txt")
+      assert.equal("", ctx.fim(target, 0, 7).parts.edits)
+    end)
+
     it("neighbour snippets that start inside a PEM block of another buffer stay redacted", function()
+      require("slop").setup({ cloak = { disable_completion = false } })
       local dir = h.tmpdir("pemnb")
       local lines = vim.list_extend({ "local t = require('testing')", "", "local KEY = [[" }, pem(25))
       lines[#lines + 1] = "]]"
@@ -383,6 +536,7 @@ describe("services.ai.context", function()
     end)
 
     it("ring chunks captured inside a PEM block (a yank, the chunk around the cursor) are redacted", function()
+      require("slop").setup({ cloak = { disable_completion = false } })
       local edits = require("slop.services.ai.context.edits")
       ctx.track()
       local dir = h.tmpdir("pemrg")
@@ -569,10 +723,11 @@ describe("services.ai.context", function()
       local ok, first = pcall(ctx.files, dir)
       local first_ms = (vim.uv.hrtime() - t0) / 1e6
       local all = {}
-      local complete = ok and vim.wait(20000, function()
-        all = ctx.files(dir)
-        return #all == n
-      end, 10)
+      local complete = ok
+        and vim.wait(20000, function()
+          all = ctx.files(dir)
+          return #all == n
+        end, 10)
       -- a refresh of the complete list: the stale one is returned at once, the new one must not arrive in one go
       local worst, last = 0, vim.uv.hrtime()
       local timer = assert(vim.uv.new_timer())
@@ -619,7 +774,7 @@ describe("services.ai.context", function()
       api.nvim_buf_set_lines(0, 0, -1, false, { "unsaved" })
       assert.equal("unsaved", ctx.file("routes/$SLOP_TEST_ID.tsx", { root = dir }).text)
       -- latin1 bytes from disk would make the request invalid UTF-8
-      h.write(dir .. "/latin1.txt", "caf\xe9 cr\xe8me\n")
+      h.write(dir .. "/latin1.txt", "caf\233 cr\232me\n")
       assert.equal("café crème\n", ctx.file("latin1.txt", { root = dir }).text)
       h.write(dir .. "/utf8.txt", "café ✓ 中文 🙂\n")
       assert.equal("café ✓ 中文 🙂\n", ctx.file("utf8.txt", { root = dir }).text)
@@ -750,7 +905,8 @@ describe("services.ai.context", function()
         "cfg.port = 8080",
         "return cfg",
       }
-      local b = file_buf(h.tmpdir("yank") .. "/cfg.lua", lines, "lua")
+      local dir = h.tmpdir("yank")
+      local b = file_buf(dir .. "/cfg.lua", lines, "lua")
       local col = lines[2]:find("abc123", 1, true) - 1
       local whole = { 'cfg.token = "<redacted>"', lines[3], lines[4] }
       -- character-wise and block-wise, both from the middle of the secret: the rule needs its first characters
@@ -762,7 +918,7 @@ describe("services.ai.context", function()
         assert.equal(1, #edits.ring(), keys)
         assert.are.same(whole, edits.ring()[1].lines, keys)
       end
-      local other = file_buf(h.tmpdir("yank2") .. "/main.lua", { "local x = 1", "" }, "lua")
+      local other = file_buf(dir .. "/main.lua", { "local x = 1", "" }, "lua")
       assert.falsy(ctx.fim(other, 1, 0, { neighbors = false, recent_edits = false }).prompt:find("abc123", 1, true))
       -- deleted (or changed) text is not offered back
       vim.cmd("silent buffer " .. b)
@@ -787,14 +943,15 @@ describe("services.ai.context", function()
       local token = "sk-" .. string.rep("Ab1", 14)
       for pad = 1900, 1990, 6 do -- (the cut at 2000 characters falls inside the token for most of these)
         edits.reset()
-        local o = file_buf(h.tmpdir("cut") .. "/notes.md", { "# notes" }, "markdown")
+        local dir = h.tmpdir("cut")
+        local o = file_buf(dir .. "/notes.md", { "# notes" }, "markdown")
         edits.snapshot(o, true)
         api.nvim_buf_set_lines(o, 1, 1, false, { string.rep("x", pad) .. " " .. token .. " tail" })
         edits.flush(o)
         local diff = edits.events()[1].diff
         assert.truthy(#diff <= edits.opts.max_event_chars)
         assert.falsy(diff:find("sk-Ab", 1, true), "pad " .. pad)
-        local b = file_buf(h.tmpdir("cut2") .. "/main.lua", { "x", "" }, "lua")
+        local b = file_buf(dir .. "/main.lua", { "x", "" }, "lua")
         assert.falsy(ctx.fim(b, 1, 0, { neighbors = false, ring = false }).prompt:find("sk-Ab", 1, true), "pad " .. pad)
       end
     end)
@@ -821,7 +978,9 @@ describe("services.ai.context", function()
         end,
       })
       local edits = require("slop.services.ai.context.edits")
-      local path = h.tmpdir("split") .. "/my b/app.conf"
+      local dir = h.tmpdir("split")
+      vim.fn.mkdir(dir .. "/.git", "p")
+      local path = dir .. "/my b/app.conf"
       local o = file_buf(path, { "name = app", "token = old-value-1", "port = 80" }, "conf")
       edits.snapshot(o, true)
       asked = {}
@@ -829,7 +988,7 @@ describe("services.ai.context", function()
       edits.flush(o)
       local diff = edits.events()[1].diff
       assert.falsy(diff:find("old-value-1", 1, true) or diff:find("new-value-2", 1, true), diff)
-      local b = file_buf(h.tmpdir("split2") .. "/main.lua", { "x", "" }, "lua")
+      local b = file_buf(dir .. "/main.lua", { "x", "" }, "lua")
       local c = ctx.fim(b, 1, 0, { neighbors = false, ring = false })
       assert.truthy(c.parts.edits:find("my b/app.conf", 1, true), c.parts.edits)
       assert.truthy(c.parts.edits:find("-token = <redacted>", 1, true), c.parts.edits)

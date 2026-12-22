@@ -25,9 +25,9 @@ The `rest` module replaces rest.nvim with something much smaller:
   found, including gitignored ones such as a personal `requests.http`;
 - one picker runs any request in the repo, recent requests first;
 - `<CR>` runs the request under the cursor in `.http` buffers;
-- requests can depend on each other (`# @depends`, `{{login.response...}}`)
-  and missing dependencies run first;
-- a per-project curl cookie jar keeps sessions;
+- requests can depend on each other (`# @depends`, `{{login.response...}}`).
+  `:Slop rest plan` previews the order and which results can be reused;
+- curl keeps a cookie jar for each environment in the project;
 - an unresolved `{{variable}}` never gets sent: the request is blocked and the
   error names the variable;
 - the response opens in a reused vsplit with the body in its real filetype,
@@ -40,6 +40,10 @@ Requirements: `curl` 7.75+. Optional: `jq` (JSON formatting that keeps key
 order), `xmllint` (XML formatting), fzf-lua (picker with preview).
 
 The module loads on the first `http` buffer, a rest key or `:Slop rest`.
+Disabling it cancels in-flight HTTP, formatting and AI jobs, drops pending
+answers, clears diagnostics, closes REST scratch views and forgets responses
+and prompt defaults. This cannot undo a request the server already received.
+History and jars on disk remain. An open diff still has its |slop-edit| keys.
 
 ==============================================================================
 2. KEYMAPS                                                  *slop-rest-keymaps*
@@ -73,16 +77,42 @@ a vsplit. See |slop-rest-picker| for the builtin picker keys.
 :Slop rest [pick]                 Picker over every request (default).
 :Slop rest run [name]             Run a request by `@name` (completed), else
                                   the request under the cursor / the picker.
+:Slop rest plan [name]            Inspect the request and its dependencies,
+                                  without sending them (|slop-rest-plan|).
 :Slop rest last                   Rerun the last request (re-read from disk,
                                   see |slop-rest-rerun|).
 :Slop rest env [name|none]        Select the env; no argument opens a picker.
-:Slop rest cookies [clear]        Open or clear the project cookie jar.
+:Slop rest cookies [clear]        Open or clear the selected environment's jar.
 :Slop rest refresh                Re-scan the project for `.http` files.
 :Slop rest cancel                 Cancel the run, including pending prompts.
 :Slop rest open                   Show the last result (of the project) again.
 :[range]Slop rest gen [desc | code | openapi [path]] [text]
                                   AI-generate requests |slop-rest-ai|.
 :Slop rest fix                    AI-fix the last failed request.
+
+                                                              *slop-rest-plan*
+`:Slop rest plan me` previews `me`. Omit the name to preview the request
+under the cursor in an HTTP buffer, or choose one from a picker elsewhere.
+The read-only `slop://rest/plan` split lists steps in execution order; `q`
+closes it. For example: >
+
+    1. login  POST https://example.test/…  [cached]
+    2. me  GET https://example.test/…  [target; prompt: tenant]
+<
+`cached` means the input checks for that dependency passed. `dependency`
+means the step might have to run. The target never uses a cached response.
+Conflicting cookie dependencies can block the run; see |slop-rest-chaining|.
+The plan checks `{{$dotenv NAME}}` and `{{$processEnv NAME}}` just like
+other local variables. It flags missing names and includes, prompts,
+generated values and writes that need confirmation. Custom functions,
+including overrides of those lookups, stay unevaluated. The decision can
+change after input or generation. The preview shows the URL origin only,
+hiding ambiguous authorities, userinfo, private values, paths and queries;
+headers and bodies are omitted.
+
+Planning reads local files, including body includes, and in-memory results.
+It does not run requests, invoke a model or dynamic function, ask for variable
+values, or change the current run, cookies, diagnostics or request history.
 
 ==============================================================================
 4. SYNTAX                                                     *slop-rest-syntax*
@@ -114,6 +144,8 @@ Supported:
     `# @depends a, b`        run `a` and `b` first when they have no successful
                              response
     `# @prompt var [desc]`   ask for `{{var}}` before sending
+    `# @prompt-secret var [desc]`
+                             ask privately even for a custom variable name
     `# @no-cookie-jar`       do not use the cookie jar
     `# @no-redirect`         do not follow redirects
     `# @timeout 10s`         per-request timeout (`500ms`, `2m`, plain seconds;
@@ -153,8 +185,7 @@ body has to be written out, see above).
 
 `{{name}}` is resolved at run time, highest precedence first:
 
-  1. `@prompt` answers (the last answer in this project's environment is
-     offered as the default)
+  1. `@prompt` and `@prompt-secret` answers
   2. file variables: the last declaration above the request, else the first
      one below; values may reference other variables. A variable has one
      value per request: with `@id = {{$uuid}}`, every `{{id}}` of the request
@@ -170,6 +201,15 @@ body has to be written out, see above).
      values (literal) and "double quoted" ones (`\n \r \t \" \\` are
      escapes); a quoted value may span lines
   5. the process environment (option `process_env`)
+
+All questions in the dependency chain are asked before any transfer, even
+when checking whether a previous response can be reused. Cancelling one
+sends nothing. An ordinary `@prompt` uses `vim.ui.input()` and offers the
+last answer in this project's environment. For sensitive variable names
+(|slop-rest-ai|), e.g. `password`, `apiKey`, `otp`, and for every
+`@prompt-secret`, REST uses |inputsecret()|: masked typing, no input
+history or ShaDa entry, no saved default. An empty private answer cancels.
+Use `# @prompt-secret code Verification code` for a name such as `code`.
 
 Dynamic variables:
   `{{$uuid}}` `{{$random.uuid}}`     random v4 UUID
@@ -204,32 +244,99 @@ Reference another request's last response:
   `{{login.response.body.*}}`            the raw body
   `{{login.response.headers.Location}}`  a response header (case-insensitive)
 
-Dependencies are the `# @depends` list plus every request referenced this way
-(also through file variables). When you run a request, dependencies without a
-stored successful response (status < 400) run first, in topological order;
-cycles are reported ("dependency cycle: a -> b -> a") and nothing is sent. A
-dependency that fails (curl error or status >= 400) stops the run: the request
-itself is not sent and the dependency's response is shown ("dependency 'login'
-failed: HTTP 401 Unauthorized"); it runs again the next time. Names are looked
-up in the same file (or unnamed buffer) first, then anywhere under the root
-(`:Slop rest run {name}`: the current `.http` buffer first; other buffers
-have no requests of their own). A stored response belongs to the request of
+Dependencies are the `# @depends` list plus references in the request,
+including those reached through file variables, environment JSON values and
+default headers. A prompt shadows the file variable and its dependencies;
+explicit `@depends` entries always count. Missing dependencies run first, in
+topological order. Cycles are reported ("dependency cycle: a -> b -> a") and
+nothing is sent. A failed transfer, HTTP status >= 400, a nonempty top-level
+JSON `error` or a missing required response field (even with HTTP 200) stops
+the chain. REST shows the failed dependency, e.g. "dependency 'login' failed:
+HTTP 401 Unauthorized".
+
+The first run can send a dependency that writes data. Before repeating such
+a dependency, REST lists the writes and asks you to choose `Cancel` or `Run`.
+It also asks on the first run if only a comment-like body line (`#` or `//`
+after a blank line) leads to a write. These lines are still body data. If a
+request or its file variables or environment files change while you answer,
+run it again. GET, HEAD, OPTIONS and TRACE count as reads. REST also asks
+before a read dependency restores a displaced login (`session switch`).
+Selecting a write as the target, including via `last` or `r`, is an explicit
+run.
+
+Names are looked up in the same file (or unnamed buffer) first, then under
+the root. `:Slop rest run {name}` looks in the current `.http` buffer first;
+other buffers have no requests of their own. A response belongs to
 its file: `prod.http` and `staging.http` may each have a `login`, and each
 file's requests use (and wait for) their own. Each unnamed buffer also has
 its own responses. The selected environment is fixed for the duration of a
 run; switching environments uses a separate response cache.
-Responses are kept in memory only (per Neovim session). A failed transfer
-invalidates the previous response, so a dependent request retries it.
 
-Cookies: curl's own jar at `<root>/.nvim/state/rest/cookies.txt` (`-b`/`-c`),
-unless `cookies = false` or `# @no-cookie-jar`. When a request sets `Cookie:`
-itself, the jar is only written to. The state folder `.nvim/state/rest/` is
-private (0700; jar and history 0600) and gitignored automatically
-(|slop-project|). When it cannot be created (unwritable root, e.g. no project
+Responses are kept in memory only. Reuse requires the same resolved request
+(including URL, headers, body and transport settings), relevant cookies and
+upstream response versions. REST tracks which requests set each cookie by
+domain, path and name, including GET requests and custom cookie names. It
+also checks common session cookies imported from an earlier editor session.
+Cookie order, renewed lifetimes and unrelated jar entries do not invalidate
+a result. Logout or removal of a session cookie invalidates its login, even
+on HTTP 200. REST asks before restoring the login. A response that leaves
+the required cookie missing, or leaves another user's cookie in place
+without setting it, cannot restore the session.
+
+An ordinary response replacing a cookie can be a different login even when
+it depends on the earlier login. REST treats opaque changes conservatively.
+It accepts a matching renewal from a direct consumer on a same-origin 5xx
+or the 303 hop of a single POST/redirect/GET. An independent step may
+consume a one-time `nonce` cookie. These checks cannot identify server-side
+accounts; prefer separate environments for separate identities.
+
+If the server changes its session cookie on every response, even a read
+can look like a new login. Keep that chain linear: make `profile` depend
+on `login` and `dashboard` depend on `profile`. Naming both `login` and
+`profile` as direct dependencies of `dashboard` can require two different
+cookie values at once, so REST stops. A later run may ask to log in again.
+
+If two branches compete for a cookie, a login named directly must still
+be active at the point of use. For example, an admin can create an order
+for a customer to read. Name the customer login after the admin operation: >
+
+    ### readAsCustomer
+    # @depends createAsAdmin, loginCustomer
+    GET {{baseUrl}}/orders/{{createAsAdmin.response.body.$.id}}
+<
+The order ID remains available to that run. Listing the customer login
+first is unsafe if the admin operation subsequently replaces it. REST
+blocks the target with "conflicting cookie dependencies". Split the chain
+if it needs to log in as the same user twice: each step runs at most once.
+
+The plan checks observed cookie issuers before any transfers and again as
+responses arrive. On a first run an earlier write may already have reached
+the server before the conflict becomes known. Subsequent attempts stop
+before repeating the writes while the conflict is known. The observations
+are in memory; disabling REST or restarting Neovim discards them.
+
+A new run of an upstream request changes its version. A failed transfer
+invalidates the previous response. HTTP 401 or 403 also invalidates the
+dependencies used by that request. A JSON token
+response with `token` or `access_token` and `expires_in` expires after that
+many seconds. REST never retries the failed request automatically. Response
+values cannot be passed between different URL authorities, schemes or Host
+headers. Keep authentication and its consumers on the same origin.
+
+Cookies: curl reads and writes a jar (`-b`/`-c`) under `.nvim/state/rest/`.
+Each named environment uses `cookies-<hash of env name>.txt`. With no
+environment active, the jar is `cookies-none.txt`. The old shared
+`cookies.txt` is ignored. Use a separate environment per identity.
+`cookies = false`, `# @no-cookie-jar` and an explicit `Cookie:` header
+(including a default header) skip both reading and writing the jar.
+`:Slop rest cookies clear` also invalidates cached responses that used this
+jar. The state folder `.nvim/state/rest/` is private (0700; jar and history
+0600) and gitignored automatically (|slop-project|). When it cannot be
+created (unwritable root, e.g. no project
 and cwd `/`), requests still run, without history and cookie jar (reported
 once). Symbolic links are never followed there (a cloned repository may ship
 them, pointing at files of yours): a state folder that is a link is not used
-(reported once, like an unwritable root), and a `cookies.txt` that is a link
+(reported once, like an unwritable root), and a jar that is a link
 is replaced by a real file before curl sees it (curl would empty the link's
 target). The history file is shared by every Neovim instance of the project:
 it is read again when another instance wrote it, so an env selected in one
@@ -288,11 +395,10 @@ request again by what it is, never by its line number alone: the only request
 of that name with the original method; else the request with the same text;
 else the only one with the same method and URL. An in-place query edit is
 also allowed when the name, method, URL before the query, position and every
-other request in the file are unchanged. When the request cannot
-be told from the others any more, nothing is sent ("last request not found")
-rather than the request that happens to be on that line now. After a run from
-an unnamed buffer, `last` reruns that request (while the buffer exists), not
-an older one from a file.
+other request in the file are unchanged. If the match is ambiguous, nothing
+is sent ("last request not found"). For an unnamed source, both `last` and
+`r` require that same buffer to be loaded and still unnamed. After a wipe,
+unload or rename, run the request from its current source.
 
 The result buffer belongs to the project of the request it shows: `r`, and
 `:Slop rest open|last|fix|pick|env` run from it, use that project (env, cookie
@@ -325,6 +431,13 @@ of it. The preview therefore shows what the AI changed, never `<redacted>`
 over a token of yours; a placeholder that matches no value of the block is
 left as it is and reported.
 
+If you change the tracked block while waiting, or unload or rename the
+target, the answer is shown separately. Provider-reported token limits stop
+generation and Fix with an error; incomplete replies produce no diff.
+Cancel an active Gen or Fix with `:Slop progress cancel` when Progress is
+enabled. Cancellation leaves your edits intact, ends the progress message
+as cancelled and opens no preview. `:Slop rest cancel` applies to HTTP runs.
+
 An answer takes seconds. The preview is made in normal mode: while you type
 (insert, visual, a command line), it waits. When you are still in the window
 you asked from, that window shows the target; when you have moved on, the
@@ -334,6 +447,9 @@ The answer is parsed; when it contains no request, it is shown raw in a split.
 Otherwise it is previewed with the inline diff (|slop-edit| keys: `ga`/`gr`
 hunk, `gA`/`gR` all) in the current `.http` buffer, else in
 `<root>/requests.http` (option `ai.target`).
+The preview changes the live buffer. Writing it (including `:wa`) saves
+pending changes. Rejecting afterwards restores the buffer only; write again
+to restore the file on disk.
 
 Both actions inherit |slop-ai|. To override them together, set
 `rest = { provider = "acp", acp = { "vibe-acp" } }` or use an `api` block
@@ -352,15 +468,18 @@ In an OpenAPI file and in code, an object or array under a sensitive name is
 kept: there it describes the field (`"password": {"type": "string"}`, a
 security scheme), it holds no value of it.
 Sensitive names contain authorization, cookie, token, secret, password,
-passwd, api_key/apikey, session, credential, jwt, bearer, private_key or
-signature, or have a part (split at `-`, `_`, `.` and camelCase) equal to
-auth, pass, pwd, pw, pin, otp, key, cvv or cvc (`X-Auth`, `db_pass`,
+passwd, passphrase, passcode, api_key/apikey, session, credential, jwt,
+bearer, private_key or signature, or have a part (split at `-`, `_`, `.`
+and camelCase) equal to auth, pass, pwd, pw, pin, otp, totp, key, cvv or
+cvc (`X-Auth`, `db_pass`,
 `userPin`; not `author` or `keyboard`). `{{variable}}`-only values are kept
 (a header value also with one scheme word in front: `Bearer {{token}}`): they
 reveal nothing. Env files contribute variable NAMES only; `.env` values are
-never sent. `fix` also masks values from prompts and process variables used
-in the original run, and replaces every value of the
-`http-client.private.env.json` files and of the nearest `.env` that the
+never sent. `fix` masks known request secrets when echoed in the response,
+including escaped slashes in a JSON string and bearer tokens echoed without
+the scheme. It also masks values from prompts and process variables used
+in the original run, and replaces every value of the private environment
+files (`http-client.private.env.json`) and of the nearest `.env` that the
 request's file sees by `<redacted>`, wherever it appears (a response may echo
 it: an echo endpoint, a validation error quoting the body, a debug page; the
 body is masked before it is cut to 4 KiB, so no first half of a value is
@@ -384,7 +503,7 @@ Defaults: >lua
     ai = { target = "requests.http" },
     env_file = ".env",          -- nearest file feeds {{VAR}}; false disables
     process_env = true,         -- plain {{VAR}} falls back to the environment
-    cookies = true,             -- per-project curl cookie jar
+    cookies = true,             -- per-project, per-environment curl jars
     follow_redirects = true,
     insecure = false,           -- curl -k
     timeout = 30000,            -- ms; per request: # @timeout
@@ -411,6 +530,9 @@ always skips `.git node_modules vendor target dist build .venv venv
 rest.run({name})        run by name, else under the cursor / picker
 rest.run_cursor()       run the request under the cursor
 rest.pick()             open the request picker
+rest.plan({name})       return |slop-rest-plan| lines for a named request or
+                        the one under the cursor, or nil and an error. This
+                        Lua call opens neither a split nor a picker.
 rest.last()             rerun the last request
 rest.env({name})        select an env ("none" clears), no name: picker
 rest.current_env()      selected env name or nil

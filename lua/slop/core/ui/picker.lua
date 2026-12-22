@@ -29,6 +29,7 @@ local api = vim.api
 ---                                       default: item.text or tostring(item)
 ---@field preview? fun(item: any): slop.picker.Preview?
 ---@field on_select fun(item: any?, action: string?)  item nil when cancelled; action = value from `actions`
+---@field sync_accept? boolean            builtin/select: hand off typeahead before the next key (e.g. to :!)
 ---@field actions? table<string, string>  extra keys -> action name passed to on_select, e.g. { ["<C-v>"] = "vsplit" }
 ---@field backend? "auto"|"fzf"|"builtin"|"select"  override config ui.picker
 ---@field multi? boolean                  on_select receives a list of items (marked, else the current one)
@@ -231,18 +232,22 @@ local function fill_preview(buf, pv)
   return pv and pv.lnum
 end
 
---- Ensure on_select is called once, on the main loop, after the UI closed.
----@param opts slop.picker.Opts
+--- Deliver one result per opening. A cancellation never needs to take over pending input.
+---@param on_select fun(item: any?, action: string?)
+---@param sync_accept? boolean
 ---@return fun(item: any?, action: string?)
-local function once(opts)
+local function once(on_select, sync_accept)
   local done = false
   return function(item, action)
     if done then
       return
     end
     done = true
+    if sync_accept and item ~= nil and not vim.in_fast_event() then
+      return on_select(item, action)
+    end
     vim.schedule(function()
-      opts.on_select(item, action)
+      on_select(item, action)
     end)
   end
 end
@@ -250,7 +255,7 @@ end
 -- vim.ui.select backend --------------------------------------------------------------------------
 
 local function pick_select(items, opts)
-  local finish = once(opts)
+  local finish = once(opts.on_select, opts.sync_accept)
   local function run(list)
     vim.ui.select(list, {
       prompt = opts.prompt or opts.title,
@@ -258,6 +263,14 @@ local function pick_select(items, opts)
         return M.text(item, opts)
       end,
     }, function(choice)
+      -- A lazy loader can install fzf-lua inside vim.ui.select itself. Only
+      -- this provider reuses the callback on a later :FzfLua resume.
+      local provider = package.loaded["fzf-lua.providers.ui_select"]
+      if type(provider) == "table" and provider.ui_select == vim.ui.select then
+        vim.schedule(function()
+          finish = once(opts.on_select, opts.sync_accept)
+        end)
+      end
       if opts.multi then
         finish(choice and { choice } or nil)
       else
@@ -339,8 +352,31 @@ end
 
 local function pick_fzf(items, opts)
   local fzf = require("fzf-lua")
-  local finish = once(opts)
   local by_index = {}
+  -- fzf-lua reuses the options and producer on :FzfLua resume. A pending close or producer from
+  -- the old window must never cancel the new search or replace its index.
+  local finish, owner
+  local function start(co)
+    owner = co
+    local current
+    current = once(function(item, action)
+      if current == finish then
+        opts.on_select(item, action)
+      end
+    end)
+    finish = current
+    if type(items) == "function" then
+      for i = #by_index, 1, -1 do
+        by_index[i] = nil
+      end
+    end
+  end
+  start()
+  local function stale_process()
+    local co = coroutine.running()
+    return owner and co and co ~= owner
+  end
+
   local key_action = {} ---@type table<string, string>
   local noop = function() end
   local fzf_actions = { ["enter"] = noop, ["esc"] = noop, ["ctrl-c"] = noop }
@@ -363,8 +399,12 @@ local function pick_fzf(items, opts)
   local contents
   if type(items) == "function" then
     contents = function(cb)
+      local current = finish
       items(function(list)
         vim.schedule(function()
+          if current ~= finish then
+            return cb(nil)
+          end
           coroutine.wrap(function()
             for _, l in ipairs(to_lines(list)) do
               cb(l)
@@ -389,14 +429,25 @@ local function pick_fzf(items, opts)
   fzf.fzf_exec(contents, {
     -- The hide profile runs the placeholder actions in place and never delivers the selection to fn_selected.
     no_hide = true,
+    -- One coroutine per opening, including fzf-tmux (which creates no Neovim window).
+    cb_co = start,
     prompt = (opts.prompt or "") .. "> ",
     winopts = {
       title = opts.title and (" " .. opts.title .. " ") or nil,
       border = require("slop.core.ui.float").border(),
+      on_create = function()
+        if not owner then -- fzf-lua versions without cb_co
+          start()
+        end
+      end,
       on_close = function()
+        if stale_process() then
+          return
+        end
         -- fallback for closes that never reach fn_selected (e.g. the window was closed by the user)
+        local closed = finish
         vim.defer_fn(function()
-          finish(nil)
+          closed(nil)
         end, 300)
       end,
     },
@@ -404,6 +455,9 @@ local function pick_fzf(items, opts)
     previewer = opts.preview and fzf_previewer(opts.preview, by_index) or nil,
     actions = fzf_actions,
     fn_selected = function(selected)
+      if stale_process() then
+        return -- a previous fzf process finished after resume
+      end
       if not selected or #selected == 0 then
         return finish(nil)
       end
@@ -459,7 +513,7 @@ local function pick_builtin(items, opts)
   local float = require("slop.core.ui.float")
   local km = require("slop.core.keymaps")
   local ns = require("slop.core.util").ns("picker")
-  local finish = once(opts)
+  local finish = once(opts.on_select, opts.sync_accept)
 
   local state = {
     items = {},
@@ -844,12 +898,12 @@ local function pick_builtin(items, opts)
     km.set_buf(prompt_buf, "n", "q", cancel, { desc = "picker cancel", nowait = true })
 
     api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
-      buf = prompt_buf,
+      buffer = prompt_buf,
       desc = "slop: picker filter",
-      callback = refresh,
+      callback = catch_up,
     })
     api.nvim_create_autocmd("WinLeave", {
-      buf = prompt_buf,
+      buffer = prompt_buf,
       desc = "slop: picker close on leave",
       callback = function()
         vim.schedule(function()

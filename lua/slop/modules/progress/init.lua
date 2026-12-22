@@ -22,7 +22,11 @@ local api = {}
 ---@return slop.progress.Item[]
 function api.items()
   store().prune()
-  return store().items()
+  local items = store().items()
+  for _, item in ipairs(items) do
+    item.cancel_id = sources().cancel_id(item)
+  end
+  return items
 end
 
 --- Finished tasks, oldest first (ring buffer of `history_size`).
@@ -41,7 +45,51 @@ end
 --- Show/hide the window; tasks are still tracked while hidden.
 ---@return boolean visible
 function api.toggle()
-  return view().toggle()
+  local visible = view().toggle()
+  sources().sync_echo()
+  return visible
+end
+
+--- Request cancellation by cancel_id, or open a picker. Keep the original live object for a stale-choice
+--- check: a different run may already be using the same key when the picker returns.
+---@param id? string|integer
+---@return boolean dispatched_or_opened
+function api.cancel(id)
+  local choices, owners = {}, {}
+  for _, item in ipairs(api.items()) do
+    if item.cancel_id then
+      choices[#choices + 1] = item
+      owners[item.cancel_id] = store().get(item.key)
+    end
+  end
+  local function dispatch(target)
+    local owner = owners[target]
+    if owner and sources().cancel(owner, target) then
+      return true
+    end
+    require("slop.core.log").notify("progress: task unavailable or cancellation refused", vim.log.levels.WARN)
+    return false
+  end
+  if id ~= nil then
+    return dispatch(tostring(id))
+  end
+  if #choices == 0 then
+    require("slop.core.log").notify("progress: no cancellable tasks")
+    return false
+  end
+  require("slop.core.ui.picker").pick(choices, {
+    prompt = "Cancel progress task",
+    format = function(item)
+      local text = ("%s  %s  %s"):format(item.cancel_id, item.title, item.message)
+      return require("slop.core.ui.spinner").truncate(text, vim.o.columns)
+    end,
+    on_select = function(item)
+      if item then
+        dispatch(item.cancel_id)
+      end
+    end,
+  })
+  return true
 end
 
 --- Open the history in a float.
@@ -72,7 +120,7 @@ return {
     },
     ignore = {}, -- group names to drop: LSP client names, Progress sources, "slop" (AI)
     lsp_mirror_sources = { "vim.lsp" }, -- Progress sources that only mirror LSP progress (dropped while lsp = true)
-    dedupe_ms = 500, -- an AI request and a slop progress message this close together are one task
+    dedupe_ms = 500, -- deprecated; accepted for compatibility. Pairing uses only the explicit progress_id.
     linger = 2000, -- ms a finished task stays visible
     history_size = 100,
     max_items = 8, -- per group
@@ -134,7 +182,7 @@ return {
   end,
   setup = function(cfg)
     configure(cfg)
-    sources().start(cfg, function(now)
+    sources().start(function(now)
       view().request(now)
     end, function()
       view().render()
@@ -164,6 +212,28 @@ return {
       default = true,
       impl = function()
         api.show_history()
+      end,
+    },
+    cancel = {
+      desc = "cancel a running task [id]",
+      impl = function(args)
+        if #args > 1 then
+          require("slop.core.log").notify("usage: :Slop progress cancel [id]", vim.log.levels.WARN)
+          return
+        end
+        api.cancel(args[1])
+      end,
+      complete = function(lead, args)
+        if #args > 1 or not require("slop.core.registry").is_loaded("progress") then
+          return {}
+        end
+        local ids = {}
+        for _, item in ipairs(api.items()) do
+          if item.cancel_id then
+            ids[#ids + 1] = item.cancel_id
+          end
+        end
+        return require("slop.core.util").complete_prefix(ids, lead)
       end,
     },
     clear = {

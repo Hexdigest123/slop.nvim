@@ -20,13 +20,13 @@ local api = vim.api
 ---@field defaults table                  merged under opts[<name>]; must include `enabled` (boolean)
 ---@field schema? fun(cfg: table, check: fun(path: string, value: any, validator: any, optional?: boolean, message?: string))
 ---@field services? string[]              e.g. { "ai" }; set up before this module's setup()
----@field setup fun(cfg: table)           called lazily on first use, exactly once
+---@field setup fun(cfg: table)           called on first use, once per load (again after teardown)
 ---@field commands? table<string, slop.Subcommand>
 ---@field keymaps? table<string, slop.KeymapSpec>|fun(cfg: table): table<string, slop.KeymapSpec>
 ---@field health? fun()                   its section in :checkhealth slop (must not require setup())
 ---@field api? table                      exposed as require("slop").<name>
 ---@field highlights? table<string, vim.api.keyset.highlight>  Slop<Module><Thing> groups (default = true)
----@field open_keys? string[]             option paths whose children are free-form (no unknown-key warnings)
+---@field open_keys? string[]             accepted option paths, including those with no default; children are free-form
 ---@field teardown? fun()                 undo setup() (enables :Slop modules disable without restart)
 ---@field manifest? slop.ManifestEntry    user modules only: lazy triggers (default { cmd = true })
 
@@ -62,6 +62,7 @@ local SPEC_FIELDS = {
 ---@field status "loading"|"loaded"|"failed"
 ---@field api? table
 ---@field error? string
+---@field kept? boolean  disabled without a teardown; setup is still in effect
 
 local state = {} ---@type table<string, slop.registry.State>
 local specs = {} ---@type table<string, slop.ModuleSpec|false>
@@ -122,17 +123,28 @@ function M.names(opts)
   return out
 end
 
---- Service names found on the runtimepath.
+-- LuaRocks installs the Lua sources on package.path, separately from
+-- plugin/ and doc/ on the runtimepath. Recognize shipped services without
+-- requiring them or depending on Neovim's runtime file search.
+local builtin_services = { ai = true }
+
+local function has_service(name)
+  return builtin_services[name]
+    or services[name] ~= nil
+    or #api.nvim_get_runtime_file("lua/slop/services/" .. name .. "/init.lua", false) > 0
+end
+
+--- Shipped services and service names found on the runtimepath.
 ---@return string[]
 function M.service_names()
-  local seen, out = {}, {}
+  local seen = vim.deepcopy(builtin_services)
   for _, f in ipairs(api.nvim_get_runtime_file("lua/slop/services/*/init.lua", true)) do
     local name = f:match("services[/\\]([^/\\]+)[/\\]init%.lua$")
-    if name and not seen[name] then
+    if name then
       seen[name] = true
-      out[#out + 1] = name
     end
   end
+  local out = vim.tbl_keys(seen)
   table.sort(out)
   return out
 end
@@ -150,7 +162,7 @@ function M.kind(name)
   if vim.tbl_contains(M.discover(), name) then
     return "module"
   end
-  if services[name] or #api.nvim_get_runtime_file("lua/slop/services/" .. name .. "/init.lua", false) > 0 then
+  if has_service(name) then
     return "service"
   end
   return nil
@@ -173,6 +185,7 @@ end
 
 ---@param name string
 ---@return boolean
+---@return string? err
 function M.is_enabled(name)
   return config().enabled(name)
 end
@@ -248,7 +261,7 @@ function M.validate_spec(spec, name)
       err("spec.services must be a list of strings")
     else
       for _, s in ipairs(spec.services) do
-        if #api.nvim_get_runtime_file("lua/slop/services/" .. s .. "/init.lua", false) == 0 and not services[s] then
+        if not has_service(s) then
           err("unknown service '%s'", s)
         end
       end
@@ -257,7 +270,7 @@ function M.validate_spec(spec, name)
   if spec.open_keys ~= nil and not is_list_of_strings(spec.open_keys) then
     err("spec.open_keys must be a list of strings")
   end
-  for hl in pairs(spec.highlights or {}) do
+  for hl in pairs(type(spec.highlights) == "table" and spec.highlights or {}) do
     if type(hl) ~= "string" or not hl:match("^Slop%u") then
       err("highlight group '%s' must be named Slop<Module><Thing>", tostring(hl))
     end
@@ -387,20 +400,26 @@ function M.spec(name)
     return specs[name] or nil, spec_errors[name]
   end
   local spec = config().user_modules()[name]
-  if spec == nil then
-    local ok, res = pcall(require, "slop.modules." .. name)
+  local path = spec == nil and "slop.modules." .. name or nil
+  local function invalid(err)
+    -- Lua can cache both a failed require and a successfully returned but malformed spec.
+    -- Keep our diagnostic until an explicit retry, without pinning the bad file in package.loaded.
+    if path then
+      package.loaded[path] = nil
+    end
+    specs[name], spec_errors[name] = false, err
+    return nil, err
+  end
+  if path then
+    local ok, res = pcall(require, path)
     if not ok then
-      specs[name] = false
-      spec_errors[name] = tostring(res)
-      return nil, spec_errors[name]
+      return invalid(tostring(res))
     end
     spec = res
   end
   local errs = M.validate_spec(spec, name)
   if #errs > 0 then
-    specs[name] = false
-    spec_errors[name] = "invalid module spec:\n  " .. table.concat(errs, "\n  ")
-    return nil, spec_errors[name]
+    return invalid("invalid module spec:\n  " .. table.concat(errs, "\n  "))
   end
   specs[name] = spec
   return spec
@@ -443,6 +462,8 @@ function M.service(name)
   return spec
 end
 
+--- Whether setup is still in effect, including a disabled module without teardown.
+--- Use status() for availability.
 ---@param name string
 ---@return boolean
 function M.is_loaded(name)
@@ -453,15 +474,20 @@ end
 ---@param name string
 ---@return string status, string? err
 function M.status(name)
-  local st = state[name]
-  if st then
-    return st.status, st.error
-  end
   if M.kind(name) ~= "module" then
     return "missing"
   end
-  if not M.is_enabled(name) then
+  -- Read the switch before the cached API, even when setup could not be undone.
+  local enabled, err = M.is_enabled(name)
+  if err then
+    return "failed", err
+  end
+  if not enabled then
     return "disabled"
+  end
+  local st = state[name]
+  if st then
+    return st.status, st.error
   end
   return "available"
 end
@@ -486,28 +512,30 @@ end
 ---@return table? api, string? err
 function M.load(name, opts)
   opts = opts or {}
+  local status = M.status(name)
+  if status == "missing" then
+    return nil, "unknown module"
+  end
+  if status == "disabled" then
+    if not opts.silent then
+      log().notify(("slop: module '%s' is disabled"):format(name), vim.log.levels.WARN)
+    end
+    return nil, "disabled"
+  end
   local st = state[name]
   if st then
     if st.status == "failed" then
       if opts.report then
         -- the user asked for this module again: a silent no-op would look like a broken key
+        local reason = spec_errors[name] or (st.error or "?"):match("^[^\n]*")
         log().notify(
-          ("slop: module '%s' is unavailable (failed to load: %s)"):format(name, (st.error or "?"):match("^[^\n]*")),
+          ("slop: module '%s' is unavailable (failed to load: %s)"):format(name, reason),
           vim.log.levels.ERROR
         )
       end
       return nil, st.error
     end
     return st.api
-  end
-  if M.kind(name) ~= "module" then
-    return nil, "unknown module"
-  end
-  if not M.is_enabled(name) then
-    if not opts.silent then
-      log().notify(("slop: module '%s' is disabled"):format(name), vim.log.levels.WARN)
-    end
-    return nil, "disabled"
   end
   local function fail(err)
     state[name] = { status = "failed", error = err }
@@ -556,18 +584,25 @@ function M.load(name, opts)
     cleanup(true)
     return fail(tostring(serr))
   end
-  state[name] = { status = "loaded", api = spec.api or {} }
+  local loaded = { status = "loaded", api = spec.api or {} }
+  state[name] = loaded
   local events = require("slop.core.events")
   if opts.trigger then
     -- An error in a user handler would become an exception of the triggering command: in BufReadPre an
     -- `:edit` run from Lua (pickers, vim.cmd) then skips reading the file. Fire it after that event.
     vim.schedule(function()
-      events.emit(nil, "ModuleLoaded", { name = name })
+      if state[name] == loaded and M.is_enabled(name) then
+        events.emit(nil, "ModuleLoaded", { name = name })
+      end
     end)
   else
     events.emit(nil, "ModuleLoaded", { name = name })
   end
-  return state[name].api
+  -- A ModuleLoaded handler can itself disable the module.
+  if state[name] ~= loaded or not M.is_enabled(name) then
+    return nil, "disabled"
+  end
+  return loaded.api
 end
 
 --- Load every enabled module whose manifest entry `provides` the capability (e.g. "secrets").
@@ -614,7 +649,7 @@ end
 function M.run_keymap(name, action, opts)
   local expr = opts and opts.expr
   local nothing = expr and "" or nil
-  if M.kind(name) == "module" and not M.is_enabled(name) then
+  if M.status(name) == "disabled" then
     -- also covers a module disabled at runtime that is still loaded (no teardown)
     log().notify(("slop: module '%s' is disabled"):format(name), vim.log.levels.WARN)
     return nothing
@@ -725,9 +760,9 @@ function M.replay(name, ev)
   end
   local o = { group = grp, modeline = false, data = ev.data }
   if buffer_event(ev) then
-    o.buf = ev.buf
+    o.buffer = ev.buf
   else
-    -- with `buf` the match would become the buffer's file name and pattern handlers would miss the event
+    -- with `buffer` the match would become the buffer's file name and pattern handlers would miss the event
     o.pattern = ev.match
   end
   -- runs inside the triggering event: a failing handler must not fail it, and what the handlers report is shown
@@ -753,11 +788,17 @@ function M.enable(name)
     log().notify("slop: AI is disabled in your slop configuration", vim.log.levels.WARN)
     return nil, "disabled"
   end
-  config().set_enabled(name, true)
+  -- Retry a broken spec even when only completion or health has inspected it. ConfigChanged
+  -- subscribers must see the corrected module, so clear the failure before changing the switch.
+  if specs[name] == false then
+    specs[name], spec_errors[name] = nil, nil
+  end
   if state[name] and state[name].status == "failed" then
     state[name] = nil
   end
+  config().set_enabled(name, true)
   if M.is_loaded(name) then
+    state[name].kept = nil
     local spec = M.spec(name)
     if spec then
       require("slop.core.keymaps").apply(name, spec, config().get(name), { skip_lhs = manifest_keys(name) })
@@ -780,7 +821,7 @@ local function unload(name)
         log().notify(("slop: %s teardown failed: %s"):format(name, err), vim.log.levels.ERROR)
       end
       state[name] = nil
-    else
+    elseif not state[name].kept then
       state[name].kept = true -- (said once: a later setup() that leaves it disabled does not repeat it)
       log().notify(("slop: %s has no teardown; restart Neovim to fully unload it"):format(name), vim.log.levels.WARN)
     end
@@ -807,12 +848,8 @@ function M.on_config_changed()
   -- `<module> = false` in a later setup(): like :Slop modules disable (its autocmds would go on otherwise)
   local off = {}
   for name, st in pairs(state) do
-    if st.status == "loaded" then
-      if M.is_enabled(name) then
-        st.kept = nil
-      elseif not st.kept then
-        off[#off + 1] = name
-      end
+    if st.status == "loaded" and not st.kept and not M.is_enabled(name) then
+      off[#off + 1] = name
     end
   end
   table.sort(off)
@@ -825,7 +862,11 @@ function M.on_config_changed()
       pcall(function()
         local cfg = config().get(name)
         if #config().errors(name) == 0 then
-          require("slop.core.keymaps").refresh(name, specs[name], cfg, { skip_lhs = manifest_keys(name) })
+          local keys = require("slop.core.keymaps")
+          -- Disable removed the keys even if the mapping options are unchanged.
+          local apply = st.kept and keys.apply or keys.refresh
+          apply(name, specs[name], cfg, { skip_lhs = manifest_keys(name) })
+          st.kept = nil
         end
       end)
     end

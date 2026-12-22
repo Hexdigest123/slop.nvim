@@ -23,9 +23,8 @@ The `cloak` module replaces cloak.nvim. It does two things:
 
 - It masks secret values on screen, e.g. `KEY=value` in `.env` files shows as
   `KEY=*****`. The buffer text, yanks and registers are unchanged.
-- It registers its rules with |slop-secrets|, so no slop AI feature
-  (complete, commit, edit, rest) ever sends those values. The AI sees
-  `<redacted>` instead.
+- It registers its rules with |slop-secrets|. Slop's AI features replace
+  matching values with `<redacted>` and omit blocked files.
 
 Hiding or revealing masks on screen NEVER turns AI redaction off.
 
@@ -60,9 +59,10 @@ Plugs: `<Plug>(slop-cloak-toggle)`, `<Plug>(slop-cloak-preview-line)`.
 
 :Slop cloak preview_line [N]                      *:Slop-cloak-preview_line*
         Reveal the cursor line (N lines from the cursor) in the current
-        window until the cursor leaves those lines, the window or the
-        buffer. This does nothing when the buffer is not cloaked or the
-        masks are off.
+        window. The preview ends when the cursor leaves those lines, the
+        window or the buffer, or when the buffer text changes or reloads.
+        Deleting a previewed line leaves the next value masked. This does
+        nothing when the buffer is not cloaked or the masks are off.
 
 :Slop cloak status                                        *:Slop-cloak-status*
         Show the effective path, whether a rule applies, the display state,
@@ -113,14 +113,18 @@ too. Should a pattern still fail while matching, the lines it fails on count
 as secret entirely (masked on screen and redacted for AI) and the error is
 reported once per rule.
 
-While an invalid option keeps the module from loading, nothing is masked on
-screen, but AI redaction stays on (|slop-cloak-secrets|): the builtin rules
-and every rule of yours that is valid still apply, and the files of the
-rules that are not valid are blocked for AI altogether.
+`patterns` must be a list, even for one rule: `patterns = { { ... } }`.
+If validation prevents loading, the screen is unmasked. AI redaction still
+applies the enabled builtins and valid rules. This includes a malformed
+`enabled` flag, e.g. `1`. A rule with a bad Lua pattern blocks its matching
+files. If the file glob itself is invalid, or the rule list is malformed,
+slop blocks ALL named files for AI until the configuration is fixed. Check
+|:checkhealth| slop for details.
 
 Changing these options with a later `setup()` applies them right away,
 including `render`, `nowrap`, `cloak_on_leave`, `fzf_lua` and
-`cloak_telescope`.
+`cloak_telescope`. If cloak is already loaded and remains enabled, an
+invalid update keeps the last working rules.
 
 ==============================================================================
 5. RULES                                                    *slop-cloak-rules*
@@ -170,10 +174,29 @@ Fixed compared to cloak.nvim:
 - Single-character and empty matches no longer loop forever.
 - Previews and `/` globs behave the same as normal buffers.
 
+The default `.env*` rule masks everything after the first `=`, comments
+included. If the value begins with a single or double quote after optional
+spaces, the mask continues onto later lines until the matching unescaped
+quote. An apostrophe in `NAME=Pierre's app` stays part of that one value.
+In single quotes, a final `\'` can be a path ending in a backslash or an
+escaped apostrophe. Cloak masks possible continuation lines until it sees
+a closing quote or a new assignment, so `DIR='C:\x\'` can precede another
+quoted value.
+Replacing `patterns` replaces this default. The separate core block list
+still blocks `.env*` files for AI by default.
+
 Builtin rules (`builtin_patterns = true`)                 *slop-cloak-builtin*
 They are kept even when you set your own `patterns`:
+- Private-key bodies in any buffer: PEM, OpenSSH, SSH2 and PGP private-key
+  blocks. The markers stay readable. A BEGIN marker on its own line masks
+  the body through the corresponding END marker or the end of the buffer.
+  If a buffer starts inside a key, a later END marker protects the preceding
+  run of key material even when only the first few lines are requested.
+  The AI detector runs even with `builtin_patterns = false` or `exclude`.
+- Shell credential assignments: see |slop-cloak-shell|.
 - `http-client.env.json`, `http-client.private.env.json`,
-  `*.private.env.json`: string values (escaped `\"` included).
+  `*.private.env.json`: string values, including escaped quotes and
+  unfinished strings.
 - `.npmrc`, `.yarnrc`, `.yarnrc.yml`: `*Token=`/`*Token:`,
   `*auth*=`/`*auth*:` (e.g. `_auth=`, yarn's `npmAuthIdent:`) and
   `_password=` values.
@@ -184,11 +207,59 @@ They are kept even when you set your own `patterns`:
 - `*.http`, `*.rest`: values of everything whose name contains `auth`,
   `token`, `key`, `secret`, `passw`, `pwd`, `cookie` or `session` (any
   case): header values (`Authorization:` and `Proxy-Authorization:` keep
-  their scheme visible, `X-Auth-Token:`, `Api-Key:`, `Cookie:`, ...),
+  their scheme visible, `X-Auth-Token:`, `X_API_Key:`, `X.Auth.Token :`,
+  `Cookie:`, ...). This includes headers commented with `#` or `//`.
+  The same names are protected in
   `@name = value` variables (`@password`, `@api_key`, `@client_secret`),
-  `?query=` and `form=` parameters (`?api_key=...`, `password=...`) and
-  JSON body strings (`"password": "..."`, each up to its own closing quote:
-  the other fields of a one-line body stay readable).
+  query and form parameters (`?api_key=...`, `user[password]=...`) and
+  JSON body strings. Both `try_all_patterns` settings protect every
+  matching field. Escaped quotes stay inside the value; without a closing
+  quote the mask runs to the end of the line, including during editing.
+  A UTF-8 byte order mark in a file read from disk leaves these rules intact.
+
+Shell files                                                 *slop-cloak-shell*
+The shell rule covers `*.sh`, `*.bash`, `*.zsh`, `*.ksh`, `*.zsh-theme`,
+`.zshrc`, `.zshenv`, `.zprofile`, `.zlogin`, `.zlogout`, `.bashrc`,
+`.bash_profile`, `.bash_login`, `.bash_logout`, `.bash_aliases`, `.profile`,
+`.shrc`, `.ashrc`, `.kshrc` and `.mkshrc`. Common system names such as
+`/etc/profile`, `bash.bashrc` and `zshrc`, and variants such as
+`.zshrc.local` and `.bashrc.local`, also match.
+
+For example, `export SOME_KEY_KEY=some-value-value` shows the variable
+name and masks its value. `export PATH=$HOME/bin:$PATH` stays readable.
+The rule looks for whole name parts separated by underscores or camel case,
+ignoring case: `key`, `token`, `secret`, `password`, `passphrase`,
+`passwd`, `pass`, `pwd`, `auth`, `authorization`, `bearer`, `credential`,
+`credentials`, `jwt`, `cookie`, `session`, `pat`, `apikey`, `accesskey`,
+`privatekey`, `secretkey`, `pgpassword`, `keys`, `tokens`, `passwords`
+and `secrets`. This covers `PGPASSWORD` and `API_KEYS`.
+`KEYBOARD`, `MONKEY`, `PWD` and `SSH_AUTH_SOCK` stay readable.
+
+`export` is optional. Assignments may contain spaces around `=`, escaped
+spaces and quoted values. `export`, `local`, `readonly`, `declare` and
+`typeset` can also quote the entire assignment, e.g. `export "MY_KEY=x"`.
+Quotes around a single value and trailing comments stay readable. An open
+credential quote or an unescaped trailing backslash carries the mask onto
+the next line. Parenthesized credential arrays are masked as a whole,
+including later lines; assignments such as `API_KEYS[0]=x` also match.
+A commented-out assignment at the start of a line is protected too.
+When only this rule applies, window options and completion stay unchanged
+until a credential is drawn. `nobuflisted = true` protects matching files
+even before they are shown.
+
+This is a name and syntax heuristic. Here-documents, indirect assignments,
+computed names and complex shell expressions may need additional rules or
+file blocks.
+
+Where to keep shell credentials ~
+Masking leaves the file and yanks unchanged. Prefer fetching credentials
+from a password manager only for the process that needs them. For shell
+startup, a trusted, untracked file readable only by you (`chmod 600`) can
+keep credentials out of a shared dotfiles repository. Use shell syntax:
+`source` executes code, and some dotenv syntax differs from shell syntax.
+Never automatically source an arbitrary project's `.env` from `.zshrc`.
+Exported values are inherited by child processes. Slop does not source
+shell files or change the environment.
 
 ==============================================================================
 6. RENDERING                                               *slop-cloak-render*
@@ -201,7 +272,8 @@ overlay cannot cover wrapped continuation rows, so windows showing a cloaked
 buffer get a window-local 'nowrap'. It is restored when the buffer is
 uncloaked (cloak.nvim never restored it). `:set wrap` in such a window is
 undone before the next redraw. With 'list' and no `tab:` in 'listchars',
-tabs are drawn as `^I` and masked as such.
+tabs are drawn as `^I` and masked as such. Scrolling horizontally clips the
+mask at the left edge so the text following a long value stays readable.
 
 While a window wraps anyway, a line longer than the window gets one overlay
 per character instead, which follows the text onto the next rows. That is
@@ -218,10 +290,10 @@ The value is concealed and replaced by inline virtual text, which works with
 value. The window gets 'conceallevel' 2 and 'concealcursor' "nvic", both
 restored later. A window that gets the buffer without autocommands (fzf-lua
 previews, `noautocmd` floats) shows overlay masks until its 'conceallevel'
-is set (one per character where a line wraps, see above). Costs: the cursor
-is invisible while it is inside a value. A
-wrapped line keeps its original height, so a blank screen row may remain
-(Neovim limitation). 'conceallevel' also affects other conceal in that
+is set (one per character where a line wraps, see above). The cursor is
+invisible while it is inside a value. Neovim 0.12 can leave a blank row
+where the original value wrapped. Neovim 0.13 uses the shorter concealed
+height. 'conceallevel' also affects other conceal in that
 buffer. In this mode `preview_line` reveals the line in every window showing
 the buffer.
 
@@ -241,9 +313,10 @@ Both modes ~
   options from another window, even a closed one). What you set yourself
   while the masks are off (`:setlocal nowrap`) is yours and stays.
 
-Only the rows Neovim draws are processed (a closed fold is one row, even
-over 100k lines), with a per-row cache that is reset when the buffer or its
-tab settings change.
+Only drawn rows get masks. To protect a window that starts inside a secret,
+cloak indexes private-key markers and tracks open quotes above the window.
+Changing a delimiter updates the affected display on the next redraw, even
+when the edited line is offscreen. Each window uses its own scroll position.
 
 ==============================================================================
 7. INTEGRATIONS                                      *slop-cloak-integrations*
@@ -290,6 +363,8 @@ buffers.
 Scratch / preview buffers ~
 Any buffer can carry a (pseudo-)path in `vim.b.slop_secret_path`; rules and
 |slop-secrets| then apply to it. See `require("slop").cloak.attach()`.
+Pinned Slop Context headers follow their source buffer's display override.
+Closing a header leaves `cloak_on_leave` unchanged for its source.
 
 ==============================================================================
 8. AI REDACTION                                           *slop-cloak-secrets*
@@ -302,6 +377,12 @@ cloak registers the provider "cloak" with |slop-secrets| (`core.secrets`):
 - Rules with `block = true` add their globs to the block list: those files
   are never sent at all, even redacted.
 - `secrets.is_cloaked(buf, range)` tells whether a range touches a secret.
+- `redact_text(text, buf)` uses the buffer's path for detached text such as
+  prompts. For actual buffer ranges, use `redact_lines(buf, lines, first_row)`
+  so cloak can inspect surrounding lines. For a shell or `.env*` fragment
+  supplied by path alone after the first line (e.g. a later diff hunk),
+  the opening delimiter or continuation may be missing. Cloak redacts the
+  entire fragment.
 The provider is computed from the TEXT, so toggling or previewing masks has
 no effect on it. Only `cloak.enabled = false` or
 `:Slop modules disable cloak` removes it. Even then, the core block list
@@ -379,9 +460,11 @@ preview_line is per window.
 ==============================================================================
 12. LIMITATIONS                                       *slop-cloak-limitations*
 
-- Multi-line secrets (PEM blocks, multi-line quoted values) are not masked
-  on screen yet (planned for v2). PEM private-key bodies ARE redacted for
-  AI by |slop-secrets|, and `*.pem`/`*.key` files are blocked.
+- Custom Lua patterns are line-based. Multiline support covers private-key
+  blocks, quoted assignments and the shell continuations described above.
+  A scratch buffer containing only the middle of a value may lack the
+  surrounding text needed to recognize it. `*.pem` and `*.key` files are
+  blocked for AI by default.
 - Yanks copy the real value (by design).
 - fzf-lua result lines (grep, blines, lines, ...) and the previews fzf runs
   itself (the diffs of the git pickers) are not masked; builtin previews

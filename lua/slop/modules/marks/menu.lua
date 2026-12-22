@@ -92,9 +92,10 @@ end
 
 --- Apply the edited lines to the list and write it (only when the paths changed).
 ---@param s slop.marks.MenuSession
+---@return boolean saved, string[]? paths  the order visible when a select key was pressed
 local function save(s)
   if s.done then
-    return
+    return true
   end
   s.done = true
   if api.nvim_buf_is_valid(s.buf) then
@@ -102,7 +103,7 @@ local function save(s)
   end
   local paths = M.parse(s.list, s.lines)
   if vim.deep_equal(paths, s.initial) then
-    return
+    return true, paths
   end
   local list = s.list
   store.sync(list)
@@ -134,9 +135,11 @@ local function save(s)
     end
   end
   list.items = items
-  if store.save(list) then
-    require("slop.modules.marks.actions").changed(list, "menu")
+  if not store.save(list) then
+    return false
   end
+  require("slop.modules.marks.actions").changed(list, "menu")
+  return true, paths
 end
 
 ---@return boolean
@@ -144,21 +147,25 @@ function M.is_open()
   return sess ~= nil and not sess.done and sess.handle:is_valid()
 end
 
---- Is the menu open and the current buffer?
----@return boolean
-function M.focused()
-  return M.is_open() and api.nvim_get_current_buf() == sess.buf
+--- The menu has an unnamed buffer. Resolving its project afresh would use the cwd.
+---@return slop.marks.List?
+function M.focused_list()
+  if M.is_open() and api.nvim_get_current_buf() == sess.buf then
+    return sess.list
+  end
 end
 
 --- Close the menu (saving it).
+---@return boolean saved, string[]? paths
 function M.close()
   local s = sess
   if not s then
-    return
+    return true
   end
   sess = nil
-  save(s)
+  local ok, paths = save(s)
   s.handle:close()
+  return ok, paths
 end
 
 --- The key hints of the bottom border, as many as fit into `width` cells (open and close first).
@@ -212,6 +219,10 @@ function M.open()
     return
   end
   local list = store.current()
+  if list.read_error then
+    require("slop.core.log").notify("cannot read marks: " .. list.read_error, vim.log.levels.ERROR, { scope = "marks" })
+    return
+  end
   local cur = vim.fs.normalize(api.nvim_buf_get_name(0), { expand_env = false })
   local initial, lines, cursor = {}, {}, 1
   for i, item in ipairs(list.items) do
@@ -235,7 +246,7 @@ function M.open()
     width = mcfg.width,
     min_width = math.min(width, vim.o.columns - 4),
     height = mcfg.height or math.min(math.max(#initial + 1, 5), math.floor(vim.o.lines * 0.6)),
-    title = "marks: " .. vim.fn.fnamemodify(list.root, ":t"),
+    title = ("marks: %s [%s]"):format(vim.fn.fnamemodify(list.root, ":t"), list.name),
     close_keys = mcfg.close_keys,
     close_on_leave = true,
     wo = { cursorline = true },
@@ -274,7 +285,7 @@ function M.open()
   local group = require("slop.core.util").augroup("marks")
   api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     group = group,
-    buf = buf,
+    buffer = buf,
     desc = "slop: marks menu labels",
     callback = function()
       render(s)
@@ -282,7 +293,7 @@ function M.open()
   })
   api.nvim_create_autocmd("BufWipeout", {
     group = group,
-    buf = buf,
+    buffer = buf,
     desc = "slop: save marks menu",
     callback = function()
       if sess == s then
@@ -313,8 +324,7 @@ function M.open_entry(cmd)
   -- the path of the line itself: also on the second of two equal lines (only the first one counts as an entry)
   local line = api.nvim_buf_get_lines(s.buf, lnum - 1, lnum, false)[1]
   local path = line and line_path(s.list, line)
-  M.close()
-  if path then
+  if M.close() and path then
     -- by path, not index: another instance may have changed the stored order while the menu was open
     require("slop.modules.marks.actions").select_path(s.list, path, { cmd = cmd })
   end

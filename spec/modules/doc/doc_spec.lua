@@ -28,6 +28,7 @@ describe("doc module", function()
     root = h.tmpdir("docroot")
     vim.fn.mkdir(root .. "/.git", "p")
     vim.cmd.cd(root)
+    vim.g.slop = { ai = h.mock_api() }
     h.source_plugin()
     require("slop").setup({})
     chat_reqs, diff_calls, cancelled, hold = {}, {}, 0, false
@@ -56,6 +57,9 @@ describe("doc module", function()
       }
     end
     package.loaded["slop.core.ui.diff"] = {
+      list = function()
+        return {}
+      end,
       show = function(buf, range, lines, opts)
         diff_calls[#diff_calls + 1] = { buf = buf, range = range, lines = lines, opts = opts }
         return {}
@@ -88,7 +92,9 @@ describe("doc module", function()
     assert.is_true(require("slop").doc.generate())
     wait_diff()
     local req = chat_reqs[1]
-    assert.equal("chat", req.provider)
+    assert.equal("mock", req.provider.model)
+    assert.equal("doc", req.source)
+    assert.truthy(req.progress_id)
     assert.is_false(req.stream)
     assert.equal(1024, req.max_tokens)
     assert.equal(30000, req.timeout)
@@ -179,6 +185,18 @@ describe("doc module", function()
     assert.is_true(vim.wait(2000, function()
       return noted("HTTP 401")
     end, 10))
+    assert.equal(0, #diff_calls)
+  end)
+
+  it("discards partial text on timeout without putting the answer in the default log", function()
+    local buf = open("m.lua")
+    hold = true
+    assert.is_true(require("slop").doc.generate("func", { pos = { 3, 0 } }))
+    local partial = "--- Private partial reply."
+    chat_reqs[1].on_done(partial, { kind = "timeout", message = "timed out", partial = partial })
+    assert.is_true(noted("timed out"))
+    assert.falsy(vim.inspect(require("slop.core.log").entries()):find(partial, 1, true))
+    assert.same(SRC, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
     assert.equal(0, #diff_calls)
   end)
 
@@ -345,7 +363,7 @@ describe("doc module", function()
       assert.matches("slop", vim.fn.maparg(lhs, "n", false, true).desc or "", name)
     end
     local names = require("slop.core.commands").complete("", "Slop doc ", 0)
-    for _, sub in ipairs({ "generate", "func", "class", "type", "cancel" }) do
+    for _, sub in ipairs({ "generate", "func", "class", "type", "cancel", "check" }) do
       assert.truthy(vim.tbl_contains(names, sub), sub)
     end
   end)
@@ -528,6 +546,10 @@ describe("doc health", function()
   end
 
   it("reports the key variable name, never its value", function()
+    require("slop").setup({
+      ai = { providers = { chat = { kind = "chat", service = "mistral", url = "http://127.0.0.1:9", model = "m" } } },
+      doc = { provider = "chat" },
+    })
     vim.env.MISTRAL_API_KEY = nil
     local text = run()
     assert.matches("warn: provider `chat`: %$MISTRAL_API_KEY is NOT set", text)

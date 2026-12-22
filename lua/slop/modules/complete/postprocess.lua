@@ -44,17 +44,57 @@ M.indent_width = indent_width
 
 local CLOSER_LINE = {
   "^%s*[%)%]}>]+[;,%)]*%s*$",
+  "^%s*}%s*,%s*%b[]%s*%)+[;,]?%s*$", -- useEffect(... }, [dependencies]);
+  "^%s*}%s*while%s*%b()%s*;?%s*$",
   "^%s*end%f[%W][%s%)%],;]*$",
   "^%s*fi%s*$",
   "^%s*done%s*$",
   "^%s*esac%s*$",
   "^%s*</[%w%-_:%.]+>%s*$",
-  "^%s*[%)%]}]+%s*else%s*[{:]?%s*$",
 }
+
+-- A dedented clause still belongs to the same statement. Keep its body
+-- until the clause itself ends, including any subsequent catch / finally.
+local function continuation(line)
+  local clause = vim.trim(line):gsub("^}%s*", "")
+  clause = clause:gsub(":%s*#.*$", ":"):gsub("{%s*//.*$", "{") -- e.g. else:  # fallback
+  return clause:match("^else%s*[{:]?$")
+    or clause:match("^else%s+if%f[%W].*{$")
+    or clause:match("^elseif%f[%W].*%f[%w]then$")
+    or clause:match("^elseif%s*%b()%s*[{:]$") -- PHP
+    or clause:match("^elif%f[%W].*:$")
+    or clause:match("^elif%s+.+%f[%w]then$") -- shell
+    or clause:match("^elsif%s+%S") -- Ruby
+    or clause:match("^elsif%b()$")
+    or clause:match("^rescue$")
+    or clause:match("^rescue%s+%S")
+    or clause:match("^ensure$")
+    or clause:match("^except%f[%W].*:$")
+    or clause:match("^catch%f[%W].*{$")
+    or clause:match("^finally%s*[{:]$")
+end
+
+local function first_doc_line(next_lines)
+  for _, l in ipairs(next_lines or {}) do
+    if l:match("%S") then
+      return l
+    end
+  end
+  return nil
+end
+
+-- A bare `}` is redundant before `},` or `} else {`. The reverse would
+-- discard the new clause. Requiring a closer also keeps `end` before `endpoint()`.
+local function repeated_closer(candidate, following)
+  return candidate == following or (vim.startswith(following, candidate) and M.is_closer(following))
+end
 
 ---@param line string
 ---@return boolean
 function M.is_closer(line)
+  if continuation(line) then
+    return true
+  end
   for _, p in ipairs(CLOSER_LINE) do
     if line:match(p) then
       return true
@@ -134,27 +174,38 @@ end
 ---@return string text, boolean cut
 function M.trim_block(text, pctx)
   local lines = vim.split(text, "\n", { plain = true })
-  if #lines < 2 then
-    return text, false
-  end
   local ts = pctx.tabstop or 8
   local base = indent_width(pctx.before or "", ts)
-  local body
-  for i = 2, #lines do
-    if lines[i]:match("%S") then
-      body = indent_width(lines[i], ts)
-      break
-    end
+  local first = (pctx.before or "") .. lines[1]
+  local nxt = first_doc_line(pctx.next_lines)
+  local next_indent = nxt and indent_width(nxt, ts)
+  -- The existing body continues below the cursor, or the document already
+  -- has a branch here. A plain closing line still permits a new branch.
+  local function has_branch(indent)
+    return next_indent and (next_indent > indent or (next_indent == indent and continuation(nxt)))
   end
-  local deeper = body ~= nil and body > base
+  local deeper = continuation(first) and true
+  if deeper and not (pctx.before or ""):match("%S") and has_branch(indent_width(first, ts)) then
+    return "", true
+  end
+  if lines[1]:match("%S") and not deeper and M.is_closer(first) then
+    return lines[1], true
+  end
   for i = 2, #lines do
     local l = lines[i]
     if l:match("%S") then
       local w = indent_width(l, ts)
-      if w < base or (deeper and w <= base) then
-        if M.is_closer(l) then
-          return table.concat(vim.list_slice(lines, 1, i), "\n"), true
+      if deeper == nil then
+        deeper = w > base
+      end
+      if w <= base and continuation(l) then
+        if has_branch(w) then
+          return table.concat(vim.list_slice(lines, 1, i - 1), "\n"), true
         end
+        base, deeper = w, true
+      elseif w <= base and M.is_closer(l) then
+        return table.concat(vim.list_slice(lines, 1, i), "\n"), true
+      elseif w < base or (deeper and w == base) then
         return table.concat(vim.list_slice(lines, 1, i - 1), "\n"), true
       end
     end
@@ -206,8 +257,7 @@ function M.snip_closers(text, next_lines, tabstop)
   local matched = 0
   for i, line in ipairs(closers) do
     local c, d = vim.trim(line), doc[i] and vim.trim(doc[i])
-    local same = d and (d == c or vim.startswith(d, c) or vim.startswith(c, d))
-    if same and indent_width(line, ts) == indent_width(doc[i], ts) then
+    if d and repeated_closer(c, d) and indent_width(line, ts) == indent_width(doc[i], ts) then
       matched = i
     else
       break
@@ -340,15 +390,6 @@ function M.normalize_indent(text, pctx)
   return table.concat(lines, "\n")
 end
 
-local function first_doc_line(next_lines)
-  for _, l in ipairs(next_lines or {}) do
-    if l:match("%S") then
-      return l
-    end
-  end
-  return nil
-end
-
 --- Is the (one-line) candidate the next non-blank line of the document again? A closer only at the same
 --- indentation: the `end` of an inner block in front of the enclosing block's `end` is not a duplicate.
 ---@param text string
@@ -357,16 +398,27 @@ end
 local function in_document(text, pctx)
   local nxt = first_doc_line(pctx.next_lines)
   local t = vim.trim(text)
-  if not nxt or t ~= vim.trim(nxt) then
+  if not nxt then
     return false
   end
   if not M.is_closer(t) then
-    return true
+    return t == vim.trim(nxt)
   end
   -- the buffer line the candidate ends up in: the cursor line, or its own after a line break
   local line = (text:find("\n", 1, true) and "" or (pctx.before or "")) .. text:match("[^\n]*$")
   local ts = pctx.tabstop or 8
-  return indent_width(line, ts) == indent_width(nxt, ts)
+  return M.is_closer(line) and repeated_closer(t, vim.trim(nxt)) and indent_width(line, ts) == indent_width(nxt, ts)
+end
+
+-- Chat models sometimes put a line break before an inline answer. Discard
+-- one blank preamble line only when we need a single line inside existing
+-- text. Preserve newlines that start a block, including after `def f():`.
+local function normalize_reply(text, pctx)
+  text = text:gsub("\r\n", "\n")
+  if pctx.chat and pctx.multiline == false and (pctx.after or ""):match("%S") then
+    text = text:gsub("^[ \t]*\n", "", 1)
+  end
+  return text
 end
 
 --- Processing applied while streaming: returns the text to display and whether generation can stop now.
@@ -374,7 +426,7 @@ end
 ---@param pctx slop.complete.PPContext
 ---@return string display, boolean done
 function M.partial(text, pctx)
-  text = text:gsub("\r\n", "\n")
+  text = normalize_reply(text, pctx)
   if pctx.multiline == false then
     local nl = text:find("\n", 1, true)
     if nl then
@@ -389,7 +441,7 @@ function M.partial(text, pctx)
   end
   -- only judge complete lines (the last one may still grow)
   local complete = table.concat(vim.list_slice(lines, 1, #lines - 1), "\n")
-  if #lines > 2 then
+  if #lines > 1 then
     local cut, was_cut = M.trim_block(complete, pctx)
     if was_cut then
       return cut, true
@@ -420,7 +472,7 @@ end
 ---@param pctx slop.complete.PPContext
 ---@return string
 function M.process(text, pctx)
-  text = (text or ""):gsub("\r\n", "\n")
+  text = normalize_reply(text or "", pctx)
   if pctx.chat then
     -- chat models tend to repeat the typed indentation / the start of the line
     local before = pctx.before or ""

@@ -31,6 +31,24 @@ describe("registry", function()
     assert.is_nil(registry.kind("nope"))
   end)
 
+  it("recognizes the shipped AI service when LuaRocks installs Lua files only on package.path", function()
+    local rtp = vim.o.runtimepath
+    vim.opt.runtimepath:remove(h.root)
+    local ok, err = pcall(function()
+      assert.same({}, vim.api.nvim_get_runtime_file("lua/slop/services/ai/init.lua", false))
+      assert.equal("service", registry.kind("ai"))
+      assert.truthy(vim.tbl_contains(registry.service_names(), "ai"))
+      assert.is_nil(package.loaded["slop.services.ai"])
+      local spec, why = registry.spec("edit")
+      assert.truthy(spec, why)
+      config.setup({ ai = false })
+      assert.is_false(config.enabled("edit"))
+      assert.same({}, config.unknown_top())
+    end)
+    vim.o.runtimepath = rtp
+    assert(ok, err)
+  end)
+
   it("contract: every built-in module spec is valid and matches the manifest", function()
     for _, name in ipairs(registry.names()) do
       local spec, err = registry.spec(name)
@@ -71,6 +89,8 @@ describe("registry", function()
     assert.matches("<Tab>", text)
     assert.matches("unknown service 'nope'", text)
     assert.truthy(#registry.validate_spec(fake("log"), "log") > 0)
+    errs = registry.validate_spec(fake("bad", { highlights = true }), "bad")
+    assert.matches("spec.highlights must be a table", errs[1])
   end)
 
   it("loads once and returns the api", function()
@@ -149,6 +169,37 @@ describe("registry", function()
     assert.matches("hello.greeting", err)
   end)
 
+  it(":Slop modules enable re-reads a corrected runtimepath spec after validation and require failures", function()
+    local dir, rtp = h.tmpdir("retry"), vim.o.runtimepath
+    local path = dir .. "/lua/slop/modules/retry/init.lua"
+    local source = [[
+return {
+  name = "retry", description = "test", defaults = { enabled = true, target = "fixed" },
+  setup = function(cfg) assert(cfg.target == "fixed") end, commands = {}, api = { ready = true },
+}
+]]
+    h.write(path, (source:gsub("commands", "comands")))
+    vim.opt.runtimepath:prepend(dir)
+    local ok, err = pcall(function()
+      h.source_plugin()
+      vim.cmd("Slop retry")
+      local status, why = registry.status("retry")
+      assert.equal("failed", status)
+      assert.matches("comands", why)
+      h.write(path, [[error("broken import")]])
+      vim.cmd("Slop modules enable retry")
+      status, why = registry.status("retry")
+      assert.equal("failed", status)
+      assert.matches("broken import", why)
+      h.write(path, source)
+      vim.cmd("Slop modules enable retry")
+      assert.equal("loaded", registry.status("retry"))
+      assert.is_true(require("slop").retry.ready)
+    end)
+    vim.o.runtimepath = rtp
+    assert.truthy(ok, err)
+  end)
+
   it("direct loads report problems synchronously (only lazy-load triggers defer them)", function()
     local notes = {}
     vim.notify = function(msg)
@@ -178,6 +229,71 @@ describe("registry", function()
     assert.equal("disabled", registry.status("t"))
     assert.truthy(registry.enable("t"))
     assert.is_true(registry.is_loaded("t"))
+  end)
+
+  it("disabling hello, rest and term unloads them and withdraws their APIs", function()
+    local names = { "hello", "rest", "term" }
+    config.setup({ hello = { enabled = true } })
+    for _, name in ipairs(names) do
+      assert(registry.load(name))
+    end
+    config.setup({ hello = false, rest = false, term = false })
+    for _, name in ipairs(names) do
+      assert.is_false(registry.is_loaded(name), name)
+      assert.equal("disabled", registry.status(name), name)
+      assert.is_nil(require("slop").load(name), name)
+      assert.has_error(function()
+        return require("slop")[name].action
+      end, "unavailable")
+    end
+    for _, entry in ipairs(require("slop.core.log").entries()) do
+      assert.falsy(entry.msg:find("teardown failed", 1, true), entry.msg)
+    end
+  end)
+
+  it("withdraws a retained API and restores its keys without repeating setup", function()
+    local starts = 0
+    local spec = fake("kept", {
+      defaults = { enabled = true, keymaps = { run = "<F8>" } },
+      keymaps = { run = { mode = "n", desc = "run", rhs = function() end } },
+      setup = function()
+        starts = starts + 1
+      end,
+    })
+    local modules = { kept = spec }
+    config.setup({ modules = modules })
+    local api = assert(registry.load("kept"))
+    local function disabled()
+      assert.is_true(registry.is_loaded("kept"), "no teardown: setup is still in effect")
+      assert.equal("disabled", registry.status("kept"))
+      assert.equal("", vim.fn.maparg("<F8>", "n"))
+      local result, err = registry.load("kept", { silent = true })
+      assert.is_nil(result)
+      assert.equal("disabled", err)
+      assert.has_error(function()
+        return require("slop").kept.action
+      end, "unavailable")
+    end
+    config.setup({ modules = modules, kept = false })
+    disabled()
+    config.setup({ modules = modules })
+    assert.equal(api, registry.load("kept"))
+    assert.equal("<Plug>(slop-kept-run)", vim.fn.maparg("<F8>", "n"))
+    registry.disable("kept")
+    disabled()
+    assert.equal(api, registry.enable("kept"))
+    assert.equal(1, starts)
+  end)
+
+  it("a ModuleLoaded listener can disable a module before load returns its API", function()
+    config.setup({ hello = { enabled = true } })
+    require("slop.core.events").on(nil, "ModuleLoaded", function(d)
+      registry.disable(d.name)
+    end, { once = true })
+    local api, reason = registry.load("hello")
+    assert.is_nil(api)
+    assert.equal("disabled", reason)
+    assert.equal("disabled", registry.status("hello"))
   end)
 
   it(
@@ -254,6 +370,21 @@ describe("registry", function()
     registry.load("ev")
     registry.replay("ev", { event = "User", match = "SlopTestX", data = { ok = 1 } })
     assert.are.same({ ok = 1 }, seen)
+  end)
+
+  it("replays a buffer-local event in the buffer that triggered it", function()
+    local other = vim.api.nvim_create_buf(false, true)
+    local seen
+    vim.api.nvim_create_autocmd("BufReadPost", {
+      group = require("slop.core.util").augroup("replay"),
+      buffer = other,
+      callback = function(ev)
+        seen = ev.buf
+      end,
+    })
+    registry.replay("replay", { event = "BufReadPost", buf = other })
+    vim.api.nvim_buf_delete(other, { force = true })
+    assert.equal(other, seen)
   end)
 
   it("a disabled module's <Plug> stops running its handler, also when the user mapped it", function()
@@ -496,7 +627,6 @@ describe("lazy triggers (plugin/slop.lua)", function()
   end)
 
   it("a throwing SlopModuleLoaded handler cannot abort the read that triggered the load", function()
-    vim.g.slop_test_allow_stderr = true -- Nvim prints the handler's error on stderr: expected here
     local spec = module("prem", { "BufReadPre" }, {})
     setup({ modules = { prem = spec } })
     h.source_plugin()
@@ -517,9 +647,9 @@ describe("lazy triggers (plugin/slop.lua)", function()
     assert.is_true(registry.is_loaded("prem"))
     assert.truthy(
       vim.wait(1000, function()
-        return fired
+        return fired and table.concat(notes, "\n"):match("SlopModuleLoaded.*user bug") ~= nil
       end),
-      "fired right after the read"
+      "fired and reported right after the read"
     )
   end)
 

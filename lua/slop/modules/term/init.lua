@@ -1,6 +1,11 @@
---- term: toggled float terminal (plus split/vsplit) at the project root, send selection. Replaces toggleterm.
+--- term: toggled float/split terminals and named sessions at the project root, send selection.
 --- OWNER: term. Behaviour lives in modules/term/actions.lua (required lazily); the primitive in core/term.lua.
 local function actions()
+  -- Also guard a reference to the API retained across :Slop modules disable.
+  local loaded, err = require("slop.core.registry").load("term", { silent = true })
+  if not loaded then
+    error("slop: module 'term' is unavailable (" .. tostring(err) .. ")", 2)
+  end
   return require("slop.modules.term.actions")
 end
 
@@ -11,6 +16,19 @@ local function is_size(v)
 end
 
 local api = {}
+
+--- Select or start a named session in this project, or pick a running one.
+---@param name? string
+---@return slop.Term|slop.picker.Handle|nil
+function api.use(name)
+  return actions().use(name)
+end
+
+--- Running sessions in this project.
+---@return {name: string, term: slop.Term, selected: boolean}[]
+function api.list()
+  return actions().list()
+end
 
 --- Toggle the terminal; `layout` forces float|split|vsplit (moves it when visible elsewhere).
 ---@param layout? slop.term.Layout
@@ -30,7 +48,7 @@ function api.hide()
   actions().hide()
 end
 
---- Send text or lines (bracketed paste for multi-line, <CR> appended) and reveal the terminal.
+--- Send text or lines (paste multiline or tabbed input, <CR> appended) and reveal the terminal.
 ---@param data string|string[]
 ---@param opts? slop.term.SendOpts
 ---@return boolean
@@ -82,7 +100,7 @@ end
 ---@type slop.ModuleSpec
 return {
   name = "term",
-  description = "Toggled float/split terminal at the project root, send selection",
+  description = "Named project terminals in floats or splits, send selection",
   defaults = {
     enabled = true,
     layout = "float", -- "float" | "split" | "vsplit"
@@ -95,7 +113,7 @@ return {
       end,
       min_width = 20,
       min_height = 5,
-      title = true, -- true = " <shell name> ", string, or false
+      title = true, -- true = session name (shell name for default), string, or false
       title_pos = "center",
       border = false, -- false = config ui.border ("rounded")
       winblend = 0,
@@ -147,8 +165,35 @@ return {
       return type(v) == "boolean" or v == "success"
     end, false, "boolean or 'success'")
   end,
-  setup = function(_) end,
+  setup = function()
+    require("slop.modules.term.actions").setup()
+  end,
+  teardown = function()
+    require("slop.modules.term.actions").teardown()
+  end,
   commands = {
+    use = {
+      desc = "use [name]: select or start a project terminal, or pick a running session",
+      impl = function(args)
+        if #args > 1 then
+          require("slop.core.log").scope("term").notify("usage: :Slop term use [name]", vim.log.levels.WARN)
+          return
+        end
+        api.use(args[1])
+      end,
+      complete = function(lead, args)
+        if #args > 1 then
+          return {}
+        end
+        local names = { "default" }
+        for _, item in ipairs(require("slop.modules.term.actions").list()) do
+          if item.name ~= "default" then
+            names[#names + 1] = item.name
+          end
+        end
+        return require("slop.core.util").complete_prefix(names, lead)
+      end,
+    },
     toggle = {
       desc = "toggle [float|split|vsplit]",
       default = true,
@@ -180,8 +225,13 @@ return {
       end,
     },
     kill = {
-      desc = "kill the terminal job",
-      impl = function()
+      desc = "kill the selected terminal job",
+      impl = function(args)
+        if #args > 0 then
+          local log = require("slop.core.log").scope("term")
+          log.notify("usage: :Slop term kill (selected session)", vim.log.levels.WARN)
+          return
+        end
         api.kill()
       end,
     },

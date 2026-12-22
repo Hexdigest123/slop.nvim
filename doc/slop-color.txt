@@ -1,0 +1,82 @@
+*slop-color.txt*  Preview color literals as you type
+
+Color is on by default in regular text buffers, including unnamed buffers.
+It highlights the entire value, leaving the text editable and surrounding
+quotes and punctuation alone. Try typing these on one line: >
+
+    "#FFFFFF"  "#123AFE"  "rgb(0, 0, 0)"  "rgba(255, 255, 255, .5)"
+<
+Slop uses each color as the background. It picks black or white text,
+whichever has the higher contrast ratio based on relative luminance.
+For translucent colors it blends with the `Normal` background first. If
+`Normal` is transparent, Slop uses black or white according to 'background'.
+Colors inside |slop-cloak| masks stay hidden.
+
+With a language server
+
+Neovim requests `textDocument/documentColor` from attached servers that
+support it. Slop uses the ranges and RGBA values they return, including
+named colors and project-specific tokens. For example, a CSS server can
+highlight `red` in `color: red` and ignore `.red` in a selector. No extra
+server or requests are needed. See |vim.lsp.document_color.enable()|.
+
+Without a color-capable server, Slop previews the numeric formats below.
+It also previews them while waiting for an updated server response.
+
+Formats                                                   *slop-color-formats*
+
+  Hex          `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, `0xRRGGBB`
+  RGB          `rgb(18, 58, 254)`, `rgba(0, 0, 0, .4)`, `rgb(100% 0 0 / 50%)`
+  Hue          `hsl(210deg 100% 50%)`, `hsla(90, 50%, 50%, .5)`,
+               `hwb(.5turn 10% 20%)`, `hsv(240, 100%, 100%)`, HSB, HSVA, HSBA
+  Lab and LCH  `lab(50% 0 0)`, `lch(60% 40 270)`, `oklab(.7 .1 0)`,
+               `oklch(70% .15 210)`
+  RGB spaces   `color(srgb .2 .3 .4)`, `color(srgb-linear .5 0 1)`,
+               `color(display-p3 1 .3 0 / 80%)`
+
+Case is ignored. Hue defaults to degrees and also accepts `deg`, `grad`,
+`rad` and `turn`. Alpha accepts 0 to 1 or 0% to 100%. For hex, alpha comes
+last. Channels outside the sRGB gamut are clipped when converting.
+
+Commands                                                   *:Slop-color*
+
+:Slop color [toggle]                                  *:Slop-color-toggle*
+        Toggle highlights across all buffers.
+:Slop color enable                                    *:Slop-color-enable*
+        Show highlights.
+:Slop color disable                                   *:Slop-color-disable*
+        Hide Slop highlights. Use `color = false` in |slop-config| to disable
+        the module at startup. Neovim's native LSP display stays independent.
+
+Configuration and Lua API                                  *slop-color-config*
+
+Defaults: >lua
+    color = {
+      enabled = true,
+      exclude = {},         -- filetypes to skip, e.g. { "markdown", "gitcommit" }
+      max_line_len = 4096,  -- skip longer lines (bytes); false removes the limit
+      keymaps = { toggle = false },
+    }
+<
+`<Plug>(slop-color-toggle)` has no default key. For example, set
+`color = { keymaps = { toggle = "<leader>tc" } }` to bind it.
+
+The Lua API controls the same display switch as the commands: >lua
+    local color = require("slop").color
+    color.toggle()
+    color.disable()
+    color.enable()
+    print(color.is_enabled())
+<
+Limits
+
+Slop scans visible lines for numeric values, including comments. A function
+must fit on one line. Only the language server resolves names or expressions.
+A token such as `#123` can also be an issue number.
+
+For exact colors use a true-color UI or 'termguicolors' in a compatible
+terminal. Other terminals get the closest shade from the xterm 256-color
+cube and gray ramp. To leave room for other plugins (|E849|), Slop also
+uses that palette for new shades after 4096 distinct colors in a session.
+
+ vim:tw=78:ts=8:noet:ft=help:norl:

@@ -646,14 +646,29 @@ describe("secrets", function()
       assert.are.same({ BODY2, BODY }, (secrets.redact_lines("/p/key-notes.md", { BODY2, BODY }, 3)))
     end)
 
-    it("keys written line by line as string literals in code (.. / . / + concatenation, b\"…\", calls)", function()
+    it("protects the first line of a buffer starting mid-key even when only a later END identifies it", function()
+      local buf = vim.api.nvim_create_buf(false, true)
+      local lines = { BODY, BODY2, "-----END OPENSSH PRIVATE KEY-----", "public" }
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      assert.are.same({ "<redacted>", "<redacted>", lines[3], "public" }, (secrets.redact_lines(buf, lines)))
+      assert.are.same({ "<redacted>" }, (secrets.redact_lines(buf, { BODY }, 0)))
+      assert.equal("unrelated instruction", (secrets.redact_text("unrelated instruction", buf)))
+      assert.falsy(secrets.redact_text(table.concat(lines, "\n"), buf):find(BODY, 1, true))
+      assert.are.same({ { row = 0, col = 0, end_col = #BODY } }, secrets.spans(buf, { BODY }, 0))
+      assert.is_true(secrets.is_cloaked(buf, { 0, 0, 0, 4 }))
+      assert.is_false(secrets.is_cloaked(buf, { 3, 0, 3, 6 }))
+      vim.api.nvim_buf_set_lines(buf, 2, 3, false, { "end of ordinary file" })
+      assert.is_false(secrets.is_cloaked(buf, { 0, 0, 0, 4 }))
+    end)
+
+    it('keys written line by line as string literals in code (.. / . / + concatenation, b"…", calls)', function()
       local BEG, END, TAIL = "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", "dGVzdGtleQ=="
       local function tail_leaks(text, path)
         local red = secrets.redact_text(text, path)
         return leaks(text, path) or red:find(TAIL, 1, true) ~= nil
       end
       -- Lua (this very file writes a key that way), leading and trailing operator
-      local lua = ('local k = "%s\\n"\n  .. "%s\\n"\n  .. "%s\\n"\n  .. "%s\\n"\n  .. "%s"\nlocal after = 1')
+      local lua = 'local k = "%s\\n"\n  .. "%s\\n"\n  .. "%s\\n"\n  .. "%s\\n"\n  .. "%s"\nlocal after = 1'
       assert.is_false(tail_leaks(lua:format(BEG, BODY, BODY2, TAIL, END), "/p/x.lua"))
       assert.equal(
         ('local k = "%s\\n"\n<redacted>\n<redacted>\n<redacted>\n  .. "%s"\nlocal after = 1'):format(BEG, END),

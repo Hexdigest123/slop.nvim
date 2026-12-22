@@ -138,6 +138,202 @@ describe("secrets v2", function()
   end)
 
   describe("with the cloak provider", function()
+    it("redacts BOM-prefixed HTTP variables in unopened files and diffs without shifting the span", function()
+      local root = h.tmpdir("cloak-bom")
+      local path, bom = root .. "/login.http", "\239\187\191"
+      local first = bom .. "@token = PRIVATE"
+      h.write(path, first .. "\nGET /public\n")
+      assert.equal(-1, vim.fn.bufnr(path))
+      local context = require("slop.services.ai.context").file(path, { root = root })
+      assert.equal(bom .. "@token = <redacted>\nGET /public\n", context.text)
+      assert.equal(-1, vim.fn.bufnr(path))
+      local red = secrets.redact_text(bom .. "Authorization: Bearer x", path)
+      assert.equal(bom .. "Authorization: Bearer <redacted>", red)
+      local diff = secrets.redact_diff("@@ -0,0 +1 @@\n+" .. first, { path = path })
+      assert.equal("@@ -0,0 +1 @@\n+" .. bom .. "@token = <redacted>", diff)
+    end)
+
+    it("protects REST headers, comments and mixed query/form keys in both pattern modes", function()
+      local parser = require("slop.modules.rest.parser")
+      local lines = {
+        "GET /?password=PRIVATE_1&api_key=PRIVATE_2&auth=PRIVATE_3&page=2",
+        "X_API_Key: PRIVATE_4",
+        "X.Auth.Token : PRIVATE_5",
+        "Proxy-Authorization  : Bearer PRIVATE_6",
+        "X!$%&'*+^_`|~-Key: PRIVATE_7",
+        "# Authorization : Basic PRIVATE_8",
+        "  // X-Auth-Token: PRIVATE_9",
+        "",
+        'user[password]=PRIVATE_a&token[]=PRIVATE_b&auth="PRIVATE c"&name=ok',
+      }
+      assert.equal(4, #parser.parse(lines).requests[1].headers)
+      for _, try_all in ipairs({ true, false }) do
+        require("slop").setup({ cloak = { try_all_patterns = try_all } })
+        local diff = "@@ -0,0 +1,9 @@\n+" .. table.concat(lines, "\n+")
+        local red = secrets.redact_diff(diff, { path = "/p/api.rest" })
+        assert.falsy(red:find("PRIVATE", 1, true), red)
+        assert.truthy(red:find("Proxy-Authorization  : Bearer <redacted>", 1, true), red)
+        assert.truthy(red:find("&page=2", 1, true))
+        assert.truthy(red:find("&name=ok", 1, true))
+        assert.falsy(secrets.redact_text(table.concat(lines, "\n"), "api.http"):find("PRIVATE", 1, true))
+      end
+    end)
+
+    it("redacts shell values and continuations, including partial buffer ranges and detached hunks", function()
+      local lines = {
+        "export NORMAL=public SOME_KEY_KEY=some-value-value",
+        "export TOKEN='first",
+        "second part",
+        "third' # visible",
+        'PASSWORD="first\\"',
+        'last" # ok',
+        "export PATH=/bin",
+      }
+      local expected = {
+        "export NORMAL=public SOME_KEY_KEY=<redacted>",
+        "export TOKEN='<redacted>",
+        "<redacted>",
+        "<redacted>' # visible",
+        'PASSWORD="<redacted>',
+        '<redacted>" # ok',
+        "export PATH=/bin",
+      }
+      for _, path in ipairs({ ".zshrc", ".bash_profile", "deploy.sh", "run.bash", "env.zsh" }) do
+        assert.are.same(expected, (secrets.redact_lines(path, lines)), path)
+      end
+      local b = vim.api.nvim_create_buf(false, true)
+      vim.b[b].slop_secret_path = "/p/.zshrc"
+      vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
+      assert.are.same({ "<redacted>" }, (secrets.redact_lines(b, { lines[3] }, 2)))
+      assert.is_true(secrets.is_cloaked(b, { 2, 0, 2, 4 }))
+      assert.is_false(secrets.is_cloaked(b, { 6, 0, 6, 10 }))
+      local diff = secrets.redact_diff("@@ -3 +3 @@\n-second part\n+new part", { path = "/p/.zshrc" })
+      assert.falsy(diff:find("part", 1, true), diff)
+      require("slop").setup({ cloak = { builtin_patterns = false } })
+      assert.are.same(lines, (secrets.redact_lines(b, lines)))
+    end)
+
+    it("tracks backslash continuations and arrays in whole files, individual rows and diffs", function()
+      local path = "/p/deploy.sh"
+      local lines = {
+        "export MY_KEY=a\\",
+        "second\\",
+        "third # ok",
+        "TOKEN=literal\\\\",
+        "echo public",
+        "export \\",
+        '  "PGPASSWORD=one',
+        'two" "API_KEYS=three"',
+        "declare -a API_KEYS=(first",
+        "  second # ) is a comment",
+        '  "third)" $(printf foo)',
+        "  last) # trailing",
+        "export PATH=/bin",
+      }
+      local expected = {
+        "export MY_KEY=<redacted>",
+        "<redacted>",
+        "<redacted> # ok",
+        "TOKEN=<redacted>",
+        "echo public",
+        "export \\",
+        '  "PGPASSWORD=<redacted>',
+        '<redacted>" "API_KEYS=<redacted>"',
+        "declare -a API_KEYS=<redacted>",
+        "<redacted>",
+        "<redacted>",
+        "<redacted> # trailing",
+        "export PATH=/bin",
+      }
+      local buf = vim.api.nvim_create_buf(false, true)
+      vim.b[buf].slop_secret_path = path
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      assert.are.same(expected, (secrets.redact_lines(path, lines)))
+      for i = #lines, 1, -1 do
+        assert.equal(expected[i], secrets.redact_lines(buf, { lines[i] }, i - 1)[1], "line " .. i)
+      end
+      assert.equal("export MY_KEY=<redacted>\n<redacted>", (secrets.redact_text("export MY_KEY=a\\\r\nb", path)))
+      local hunk = secrets.redact_diff("@@ -2 +2 @@\n-second\n+replacement", { path = path })
+      assert.equal("@@ -2 +2 @@\n-<redacted>\n+<redacted>", hunk)
+    end)
+
+    it("only starts multiline dotenv masking at a quoted value, including dotted and dashed names", function()
+      require("slop").setup({ secrets = { block = {} } })
+      local lines = {
+        "NAME=Pierre's app",
+        "# visible",
+        "API.KEY = 'first",
+        "hidden tail' # ok",
+        'NAME=word"word',
+        "# still visible",
+        'export ACCESS-TOKEN="start',
+        'embedded \\" quote',
+        'end" # done',
+      }
+      local expected = {
+        "NAME=<redacted>",
+        "# visible",
+        "API.KEY =<redacted>",
+        "<redacted>' # ok",
+        "NAME=<redacted>",
+        "# still visible",
+        "export ACCESS-TOKEN=<redacted>",
+        "<redacted>",
+        '<redacted>" # done',
+      }
+      local buf = vim.api.nvim_create_buf(false, true)
+      vim.b[buf].slop_secret_path = "/p/.env"
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      assert.are.same(expected, (secrets.redact_lines(buf, lines)))
+      for i, line in ipairs(lines) do
+        assert.equal(expected[i], secrets.redact_lines(buf, { line }, i - 1)[1])
+      end
+    end)
+
+    it("keeps dotenv paths ending in a backslash separate from later quoted credentials", function()
+      require("slop").setup({ secrets = { block = {} } })
+      local lines = {
+        [[DIR='C:\x\']],
+        "OKPORT=80",
+        [[DIR2='C:\dir\' # cache]],
+        "export API.KEY = 'first",
+        "private tail' # ok",
+        [[NAME='it\'s one line']],
+        [[TOKEN='it\'s]],
+        "a second line' # visible",
+        [[TOKEN='escaped at the end\']],
+        "still private'",
+        "TOKEN='first",
+        [[it\'s private' # done]],
+        [[DIR3='C:\dir\\']],
+        "HOST=x",
+      }
+      local expected = {
+        "DIR=<redacted>",
+        "OKPORT=<redacted>",
+        "DIR2=<redacted>",
+        "export API.KEY =<redacted>",
+        "<redacted>' # ok",
+        "NAME=<redacted>",
+        "TOKEN=<redacted>",
+        "<redacted>' # visible",
+        "TOKEN=<redacted>",
+        "<redacted>'",
+        "TOKEN=<redacted>",
+        "<redacted>' # done",
+        "DIR3=<redacted>",
+        "HOST=<redacted>",
+      }
+      local buf = vim.api.nvim_create_buf(false, true)
+      vim.b[buf].slop_secret_path = "/p/.env"
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      assert.are.same(expected, (secrets.redact_lines(buf, lines)))
+      assert.equal(table.concat(expected, "\n"), (secrets.redact_text(table.concat(lines, "\n"), buf)))
+      for i = #lines, 1, -1 do
+        assert.equal(expected[i], secrets.redact_lines(buf, { lines[i] }, i - 1)[1], "row " .. i)
+      end
+    end)
+
     it("a query before cloak is loaded still applies cloak rules (capability lazy-load)", function()
       local registry = require("slop.core.registry")
       assert.is_false(registry.is_loaded("cloak"))
@@ -288,6 +484,58 @@ describe("secrets v2", function()
       assert.are.same(http, (secrets.redact_lines("/p/api.http", http)))
       assert.equal(0, #secrets.providers())
       assert.is_true(secrets.is_blocked("/p/.env"))
+    end)
+
+    it("preserves redaction across invalid enabled flags, recovery and opt-out", function()
+      local slop = require("slop")
+      local registry = require("slop.core.registry")
+      local function covered(flag)
+        slop.setup({ cloak = { enabled = flag } })
+        assert.equal("Cookie: <redacted>", (secrets.redact_text("Cookie: private", "/p/x.http")))
+        assert.is_true(secrets.is_blocked("/p/.nvim/state/x"))
+        assert.equal(flag == true, registry.is_loaded("cloak"))
+        assert.equal(1, #secrets.providers())
+      end
+      covered(1)
+      covered(true)
+      covered("yes")
+      covered(true)
+      for _, off in ipairs({ false, { enabled = false } }) do
+        slop.setup({ cloak = off })
+        assert.equal("Cookie: private", (secrets.redact_text("Cookie: private", "/p/x.http")))
+        assert.is_false(secrets.is_blocked("/p/.nvim/state/x"))
+        assert.equal(0, #secrets.providers())
+        covered(1)
+      end
+    end)
+
+    it("blocks all files for unusable globs on startup and retains a good live policy on bad setup", function()
+      local slop = require("slop")
+      local notes = {}
+      vim.notify = function(msg)
+        notes[#notes + 1] = msg
+      end
+      local good = { file_pattern = "*.yaml", cloak_pattern = "(password: ).+", replace = "%1" }
+      local bad = { file_pattern = "*.{yaml,yml", cloak_pattern = "(password: ).+", replace = "%1" }
+      local dir = h.tmpdir("cloak-fallback")
+      local path, value = dir .. "/app.yaml", "password: SYNTHETIC"
+      h.write(path, value)
+      local context = require("slop.services.ai.context")
+      for _, patterns in ipairs({ { bad }, good, { { file_pattern = { "*.yaml", "*.{" }, cloak_pattern = "=.+" } } }) do
+        notes = {}
+        slop.setup({ cloak = { patterns = patterns }, secrets = { agent_reads = "allow" } })
+        assert.equal("<redacted>", (secrets.redact_text(value, path)))
+        assert.is_true(secrets.is_blocked(dir .. "/other.txt"))
+        assert.is_nil((context.file(path, { root = dir })))
+        local read = require("slop.services.ai.acp").read_text_file({ path = path }, { root = dir })
+        assert.equal("<redacted>", read)
+        assert.matches("All named files are blocked for AI", table.concat(notes, "\n"))
+      end
+      slop.setup({ cloak = { patterns = { good } } })
+      assert.equal("password: <redacted>", context.file(path, { root = dir }).text)
+      assert.is_false(secrets.is_blocked(dir .. "/other.txt"))
+      slop.setup({ cloak = { patterns = { bad } } })
+      assert.equal("password: <redacted>", context.file(path, { root = dir }).text)
     end)
 
     it("cloak disabled in config -> no cloak provider (core block list still applies)", function()

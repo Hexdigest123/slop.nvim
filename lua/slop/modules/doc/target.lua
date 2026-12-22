@@ -12,6 +12,7 @@ local api = vim.api
 ---@field filetype string                   filetype of the item's code (differs from the buffer's for embedded code)
 ---@field name? string                      name of the item, when the grammar has one
 ---@field signature string                  first line of the item (trimmed)
+---@field pos {[1]: integer, [2]: integer}   start of the matched node (for re-resolving after a review moves)
 ---@field rows {[1]: integer, [2]: integer} 0-based rows of the item (attributes/decorators included), end inclusive
 ---@field range {[1]: integer, [2]: integer} 0-based rows [s, e) the doc replaces; s == e inserts
 ---@field indent string                     indentation of the doc lines
@@ -77,12 +78,11 @@ local function name_of(node, buf)
     n = node:named_child(0) -- lua variable_list
   end
   if not n then
-    local dok, decl = pcall(node.field, node, "declarator")
-    n = dok and decl and decl[1] or nil
+    local declarator = require("slop.modules.doc.langs").declarator
+    n = declarator(node)
     -- C: declarator chain down to the identifier
-    while n and n:type() ~= "identifier" and n:type() ~= "field_identifier" and n:type() ~= "type_identifier" do
-      local iok, inner = pcall(n.field, n, "declarator")
-      n = iok and inner and inner[1] or nil
+    while n and not n:type():match("identifier$") and n:type() ~= "destructor_name" do
+      n = declarator(n)
     end
   end
   if not n then
@@ -247,8 +247,9 @@ end
 ---@param lang slop.doc.Lang?
 ---@param kind? slop.doc.Kind
 ---@param lname? string  parser language (for the fallback classification)
+---@param buf integer
 ---@return slop.doc.Kind?
-local function match(node, lang, kind, lname)
+local function match(node, lang, kind, lname, buf)
   local langs = require("slop.modules.doc.langs")
   local t = node:type()
   local k
@@ -269,12 +270,33 @@ local function match(node, lang, kind, lname)
   end
   local check = lang.check and lang.check[t]
   if check then
-    local ok, res = pcall(check, node)
+    local ok, res = pcall(check, node, buf)
     if not ok or not res then
       return nil
     end
   end
   return k
+end
+
+-- Python also accepts ("a" "b") as a docstring. A tuple, bytes or a formatted expression is code.
+local function constant_string(node, buf)
+  if node:type() == "string" then
+    local row, col = node:range()
+    return line(buf, row):sub(col + 1):match("^[rRuU]?[\"']") ~= nil
+  end
+  if node:type() ~= "parenthesized_expression" and node:type() ~= "concatenated_string" then
+    return false
+  end
+  local found = false
+  for child in node:iter_children() do
+    if child:named() and not is_comment(child) then
+      if not constant_string(child, buf) then
+        return false
+      end
+      found = true
+    end
+  end
+  return found
 end
 
 --- Python docstring: the body's leading string statement, or where a new one goes.
@@ -299,19 +321,40 @@ local function docstring(node, buf)
     end
   end
   local indent = indent_of(line(buf, brow))
-  if first and first:type() == "expression_statement" then
+  -- Count punctuation too: `"text",` is a tuple with only one named child.
+  if first and first:type() == "expression_statement" and first:child_count() == 1 then
     local s = first:named_child(0)
-    if s and s:type() == "string" then
-      -- Treesitter calls bytes and f-strings `string` too. Leave those statements in the body.
-      local row, col = s:range()
-      if line(buf, row):sub(col + 1):match("^[rRuU]?[\"']") then
-        local srow = first:range()
-        local erow = last_row(first)
-        return { srow, erow + 1 }, indent, api.nvim_buf_get_lines(buf, srow, erow + 1, false)
+    if s and constant_string(s, buf) then
+      -- A following `; return x` is a sibling, outside the statement but inside a whole-line diff.
+      local sr, sc, er, ec = first:range()
+      if first:has_error() or line(buf, sr):sub(1, sc):find("%S") or line(buf, er):sub(ec + 1):find("%S") then
+        return nil, "", {}, "put the Python docstring on its own lines before updating it"
       end
+      return { sr, er + 1 }, indent, api.nvim_buf_get_lines(buf, sr, er + 1, false)
     end
   end
   return { brow, brow }, indent, {}
+end
+
+-- Comments before the first statement of a Lua block are siblings of the block. The same holds for
+-- a nested C/C++ type wrapped in a field_declaration. Never climb over an enclosing header or brace.
+local function previous(node)
+  while node do
+    local prev = node:prev_named_sibling()
+    if prev then
+      return prev
+    end
+    local parent = node:parent()
+    if not parent then
+      break
+    end
+    local row, col = node:range()
+    local pr, pc = parent:range()
+    if row ~= pr or col ~= pc then
+      break
+    end
+    node = parent
+  end
 end
 
 --- A tool directive on its own line (`// eslint-disable-next-line`, `//go:noinline`, `---@diagnostic ...`): it
@@ -341,12 +384,12 @@ local function doc_above(node, buf, syntax)
   -- the comments directly above, nearest first
   local run = {} ---@type {row: integer, text: string, license: boolean}[]
   local top = s
-  local prev = node:prev_named_sibling()
+  local prev = previous(node)
   while prev and is_comment(prev) do
     local srow, scol, erow, ecol = prev:range()
     local attached = erow == top - 1 or (erow == top and ecol == 0 and erow > srow)
     local text = line(buf, srow)
-    local own_line = scol == #indent_of(text)
+    local own_line = scol == #indent_of(text) and (ecol == 0 or not line(buf, erow):sub(ecol + 1):find("%S"))
     -- a directive above the doc (`-- stylua: ignore`, `// clang-format off`, `//go:generate ...`) is no part of
     -- it either: the model would be handed it as doc text, and the new doc would replace it
     if not attached or not own_line or matches({ text }, skip) or is_directive(prev, buf, syntax) then
@@ -358,7 +401,7 @@ local function doc_above(node, buf, syntax)
       license = matches(api.nvim_buf_get_lines(buf, srow, last_row(prev) + 1, false), langs.license),
     }
     top = srow
-    prev = prev:prev_named_sibling()
+    prev = previous(prev)
   end
   for i, c in ipairs(run) do
     if c.license then
@@ -401,7 +444,7 @@ local function search(tree, row, col, lang, kind)
   end
   local lname = tree:lang()
   local function try(n)
-    local k = match(n, lang, kind, lname)
+    local k = match(n, lang, kind, lname, tree:source())
     if k then
       local anchor = lang and anchor_of(n, lang) or n
       local anon = lang and lang.anon and lang.anon[n:type()]
@@ -409,22 +452,23 @@ local function search(tree, row, col, lang, kind)
         return n, anchor, k
       end
     end
+    -- On a header, descend through stacked wrappers (`template` then `friend`), never into a body
+    -- or the declaration list of a braced `extern "C"` block.
+    if lang and lang.wrap_any and lang.wrap_any[n:type()] then
+      for child in n:iter_children() do
+        if child:named() then
+          local item, anchor, child_kind = try(child)
+          if item then
+            return item, anchor, child_kind
+          end
+        end
+      end
+    end
   end
   while node do
     local n, anchor, k = try(node)
     if n then
       return n, anchor, k
-    end
-    -- on a decorator / template header: the item it wraps
-    if lang and lang.wrap_any and lang.wrap_any[node:type()] then
-      for child in node:iter_children() do
-        if child:named() then
-          n, anchor, k = try(child)
-          if n then
-            return n, anchor, k
-          end
-        end
-      end
     end
     -- on the head of a declaration whose value starts on a later row (`const f =⏎  (a) => ...`): that value
     if lang and lang.value and lang.value[node:type()] then
@@ -450,7 +494,7 @@ end
 ---@param col integer
 ---@param kind? slop.doc.Kind
 ---@param ft string  filetype of the tree's code
----@return slop.doc.Target? target, string? err
+---@return slop.doc.Target? target, string? err, TSNode? node
 local function find_in(buf, tree, row, col, kind, ft)
   local lname = tree:lang()
   local lang = require("slop.modules.doc.langs").langs[lname]
@@ -466,7 +510,8 @@ local function find_in(buf, tree, row, col, kind, ft)
     end
   end
   if best_node then
-    return M.build(buf, best_node[1], best_node[2], best, lname, lang, ft)
+    local target, err = M.build(buf, best_node[1], best_node[2], best, lname, lang, ft)
+    return target, err, best_node[1]
   end
   return nil, nil
 end
@@ -475,7 +520,7 @@ end
 ---@param buf? integer
 ---@param pos? {[1]: integer, [2]: integer}
 ---@param kind? slop.doc.Kind
----@return slop.doc.Target? target, string? err
+---@return slop.doc.Target? target, string? err, TSNode? node  node for synchronous signature checks only
 function M.find(buf, pos, kind)
   buf = (buf == nil or buf == 0) and api.nvim_get_current_buf() or buf
   if type(buf) ~= "number" or not api.nvim_buf_is_valid(buf) then
@@ -517,9 +562,9 @@ function M.find(buf, pos, kind)
     local lname = tree:lang()
     if tree == parser or langs[lname] then
       local tft = tree == parser and ft or (LANG_FT[lname] or vim.treesitter.language.get_filetypes(lname)[1] or lname)
-      local t, err = find_in(buf, tree, row, col, kind, tft)
+      local t, err, node = find_in(buf, tree, row, col, kind, tft)
       if t or err then
-        return t, err
+        return t, err, node
       end
     end
     tree = tree:parent()
@@ -543,11 +588,11 @@ function M.build(buf, node, anchor, kind, lname, lang, ft)
   local syntax = langs.syntax_for(ft, langs.commentstring(buf, ft))
   local first = anchor
   local attrs = lang and lang.attrs or {}
-  local prev = first:prev_named_sibling()
+  local prev = previous(first)
   -- attributes (`#[derive]`) and tool directives directly above belong to the item: the doc goes above them
   while prev and (attrs[prev:type()] or is_directive(prev, buf, syntax)) and last_row(prev) >= first:range() - 1 do
     first = prev
-    prev = first:prev_named_sibling()
+    prev = previous(first)
   end
   local srow = first:range()
   local erow = last_row(anchor)
@@ -563,6 +608,7 @@ function M.build(buf, node, anchor, kind, lname, lang, ft)
   if not name and not lang then
     name = head_name(node, buf)
   end
+  local row, col = node:range()
   local target = {
     buf = buf,
     kind = kind,
@@ -570,6 +616,7 @@ function M.build(buf, node, anchor, kind, lname, lang, ft)
     lang = lname,
     filetype = ft,
     name = name,
+    pos = { row, col },
     signature = vim.trim(line(buf, anchor:range())),
     rows = { srow, erow },
     docstring = false,

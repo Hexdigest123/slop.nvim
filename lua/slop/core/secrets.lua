@@ -33,7 +33,7 @@ local M = {}
 ---@field name string
 ---@field block? string[]                     extra file globs never sent to AI
 ---@field match_path? fun(path: string): boolean  provider applies to this path (default: all paths)
----@field spans? fun(path: string, lines: string[], first_row: integer): slop.secrets.Span[]  pure, text-based
+---@field spans? fun(path: string, lines: string[], first_row: integer, buf?: integer): slop.secrets.Span[]
 ---@field display? boolean                    also mask this provider's spans on screen (cloak renders them)
 
 local providers = {} ---@type table<string, slop.secrets.Provider>
@@ -53,10 +53,14 @@ end
 --- redaction and block globs with it: its api may offer `_secrets_fallback()`, a provider built from what is valid.
 local function load_fallbacks()
   local registry = require("slop.core.registry")
+  local raw = require("slop.config").raw()
   for _, name in ipairs(registry.names()) do
     local e = registry.entry(name)
     local provides = type(e.provides) == "table" and vim.tbl_contains(e.provides, "secrets")
-    if provides and registry.is_enabled(name) and not registry.is_loaded(name) then
+    -- A malformed enabled flag stops the module loading. Only an explicit opt-out may remove its safety net.
+    local flag = type(raw[name]) == "table" and raw[name].enabled
+    local malformed = flag ~= nil and type(flag) ~= "boolean"
+    if provides and (registry.is_enabled(name) or malformed) and not registry.is_loaded(name) then
       local spec = registry.spec(name)
       local fb = spec and type(spec.api) == "table" and spec.api._secrets_fallback
       local p = type(fb) == "function" and fb() or nil
@@ -104,6 +108,17 @@ end
 ---@return string
 function M.placeholder()
   return cfg().placeholder
+end
+
+--- Header syntax shared by REST and Cloak. The byte position lets Cloak keep the original spacing.
+---@param line string
+---@param start? integer  1-based position after any comment leader
+---@return string? name, string? value, integer? start
+function M.http_header(line, start)
+  local name, first, value = line:match("^([%w!#$%%&'*+%.^_`|~%-]+)%s*:%s*()(.-)%s*$", start)
+  if name and not name:match("^https?$") then
+    return name, value, first
+  end
 end
 
 --- Register (or replace, by name) a provider.
@@ -337,14 +352,9 @@ function M.filter_paths(paths)
   end, paths)
 end
 
---- Rows callers prepend to the lines of a buffer window so that multi-line rules see their start (a 4096-bit PEM
---- key is ~50 lines). spans() / redact_lines() / is_cloaked() look back themselves for an open private-key block
---- when the source is a buffer (see KEY_LOOKBACK).
+--- Rows callers prepend for multi-line rules. Buffer queries also consult the private-key index, including
+--- keys that extend past the beginning and end of the window.
 M.LOOKBACK = 200
-
---- How far above a window a private-key block may begin (a 16384-bit PEM key has ~200 lines, an armoured PGP key
---- ring more). The rows are only walked while they look like key material, so ordinary text costs a line or two.
-M.KEY_LOOKBACK = 2000
 
 -- PEM / OpenSSH / PGP private-key markers, anywhere in a line (keys are often embedded in strings); the second
 -- form is the ssh.com (SSH2) one
@@ -484,15 +494,9 @@ end
 --- not key material).
 ---@param lines string[]
 ---@param add fun(i: integer, s: integer, e: integer)
----@param skip? integer  leading look-back lines: scanned for state, no spans reported for them
-local function pem_spans(lines, add, skip)
-  skip = skip or 0
-  local function put(i, s, e)
-    if i > skip then
-      add(i - skip, s, e)
-    end
-  end
+local function pem_spans(lines, add)
   local in_pem = false
+  local bare = false -- a marker alone on its line: protect even an unfinished or malformed body
   local opened = 0 -- line of the open block's BEGIN marker
   local strong = false -- the open block has certain key material
   local junk = false -- code followed the BEGIN marker on its line: only key material right below keeps the block
@@ -500,7 +504,7 @@ local function pem_spans(lines, add, skip)
   local function flush(keep)
     if keep then
       for _, p in ipairs(pending) do
-        put(p[1], p[2], p[3])
+        add(p[1], p[2], p[3])
       end
     end
     pending = {}
@@ -512,17 +516,17 @@ local function pem_spans(lines, add, skip)
       if in_pem then
         local es, ee = find_marker(l, PEM_END, pos)
         local piece = l:sub(pos, (es or #l + 1) - 1)
-        local kind = key_kind(piece, strong)
+        local kind = bare and (piece:find("%S") and "body" or "blank") or key_kind(piece, strong)
         if es then
           -- the END of a block with certain key material confirms its weak lines, whatever code precedes it here
           flush(kind ~= nil or strong)
           if kind == "body" or (kind == "weak" and not opens_string(piece)) then
-            put(i, pos - 1, es - 1)
+            add(i, pos - 1, es - 1)
           end
           in_pem, strong, junk, pos = false, false, false, ee + 1
         elseif kind == "body" then
           flush(true)
-          put(i, pos - 1, #l)
+          add(i, pos - 1, #l)
           strong, junk = true, false
           break
         elseif kind == nil and opened == i then
@@ -567,11 +571,12 @@ local function pem_spans(lines, add, skip)
             end
           end
           for _, r in ipairs(run) do
-            put(r[1], r[2], r[3])
+            add(r[1], r[2], r[3])
           end
           pos = ee + 1
         elseif bs then
           in_pem, opened, strong, junk, pos = true, i, false, false, be + 1
+          bare = not l:sub(1, bs - 1):find("%S") and not l:sub(pos):find("%S")
         else
           break
         end
@@ -582,42 +587,64 @@ local function pem_spans(lines, add, skip)
   flush(in_pem)
 end
 
---- Rows above `first_row` that pem_spans() must scan to know whether a private-key block is open there. A block is
---- given up at its first line that is not key material, so the walk goes up while the rows are key material and
---- ends at the nearest marker line. Longer runs of short lines are no key (a word list), and past KEY_LOOKBACK
---- rows the answer is "no block".
----@param buf integer
----@param first_row integer
----@return string[] lines  rows [first_row - #lines, first_row), {} when no block can be open
-local function lookback(buf, first_row)
-  local limit = math.max(0, first_row - M.KEY_LOOKBACK)
-  local row, step = first_row, 8
-  local soft, loose = 0, 0 -- consecutive lines that are not certain key material / only count as code literals
-  while row > limit do
-    local from = math.max(limit, row - step)
-    local chunk = vim.api.nvim_buf_get_lines(buf, from, row, false)
-    for j = #chunk, 1, -1 do
-      local l = chunk[j]
-      if l:find("----", 1, true) and (find_marker(l, PEM_BEGIN) or find_marker(l, PEM_END)) then
-        return vim.api.nvim_buf_get_lines(buf, from + j - 1, first_row, false)
-      end
-      local kind = key_kind(l)
-      if kind == nil then
-        -- (never stricter than pem_spans(): the short last chunk of a key written as code literals)
-        kind, loose = key_kind(l, true), loose + 1
-      end
-      if kind == "body" then
-        soft, loose = 0, 0
-      else
-        soft = soft + 1
-      end
-      if kind == nil or soft > 64 or loose > 2 then
-        return {}
-      end
-    end
-    row, step = from, math.min(step * 4, 512)
+-- A window can start arbitrarily far inside a key. Share the same sparse byte ranges between AI and the
+-- renderer. A native marker search avoids copying or parsing unrelated buffers in Lua, including closed folds.
+local key_cache = {}
+local key_group
+local function has_marker(buf, first, last)
+  return #vim.fn.matchbufline(buf, [[\m\C----[- ]\%(BEGIN\|END\) [A-Z0-9 ]*PRIVATE KEY]], first, last) > 0
+end
+
+--- A buffer watched by Cloak only needs a new marker search in the changed lines when it had no key.
+--- A marker can already exist without a body (e.g. the first line of a paste).
+---@private
+function M._keys_changed(buf, tick, first, last)
+  local cached = key_cache[buf]
+  local consecutive = cached and tick and cached.tick == tick - 1
+  if not consecutive or cached.markers or (last > first and has_marker(buf, first + 1, last)) then
+    key_cache[buf] = nil
+    return true
   end
-  return {}
+  cached.tick = tick
+  return false
+end
+
+---@param buf integer
+---@return table<integer, slop.secrets.Span[]>? rows  zero-based, no source text retained
+function M.private_key_rows(buf)
+  local api = vim.api
+  buf = buf == 0 and api.nvim_get_current_buf() or buf
+  if not api.nvim_buf_is_loaded(buf) then
+    return nil
+  end
+  local tick = api.nvim_buf_get_changedtick(buf)
+  local cached = key_cache[buf]
+  if cached and cached.tick == tick then
+    return cached.rows
+  end
+  if not key_group then
+    key_group = api.nvim_create_augroup("slop.secrets.keys", { clear = true })
+    api.nvim_create_autocmd({ "BufUnload", "BufWipeout" }, {
+      group = key_group,
+      callback = function(ev)
+        key_cache[ev.buf] = nil
+      end,
+    })
+  end
+  cached = { tick = tick, markers = has_marker(buf, 1, "$") }
+  key_cache[buf] = cached
+  if cached.markers then
+    local rows = {}
+    pem_spans(api.nvim_buf_get_lines(buf, 0, -1, false), function(i, s, e)
+      if e > s then
+        local row = i - 1
+        rows[row] = rows[row] or {}
+        table.insert(rows[row], { row = row, col = s, end_col = e })
+      end
+    end)
+    cached.rows = next(rows) and rows or nil
+  end
+  return cached.rows
 end
 
 --- Is the password of a URL only a reference to one: a variable, a template or a format placeholder
@@ -706,7 +733,7 @@ end
 ---@param lines string[]
 ---@param first_row integer
 ---@param display_only? boolean  only providers with display = true, no built-in rule
----@param buf? integer  buffer the lines come from: rows above `first_row` are looked back for open key blocks
+---@param buf? integer  buffer the lines come from: key markers may be above or below the requested rows
 ---@return table<integer, {[1]: integer, [2]: integer}[]>
 local function collect(path, lines, first_row, display_only, buf)
   local by_row = {}
@@ -717,15 +744,18 @@ local function collect(path, lines, first_row, display_only, buf)
     end
   end
   if not display_only then
-    local scan, skip = lines, 0
-    if buf and first_row > 0 and vim.api.nvim_buf_is_valid(buf) then
-      local pre = lookback(buf, first_row)
-      if #pre > 0 then
-        skip = #pre
-        scan = vim.list_extend(pre, lines)
+    pem_spans(lines, add)
+    if buf then
+      -- Even a slice starting at row zero may be followed by an END marker in a truncated key file.
+      local keys = M.private_key_rows(buf)
+      if keys then
+        for i in ipairs(lines) do
+          for _, span in ipairs(keys[first_row + i - 1] or {}) do
+            add(i, span.col, span.end_col)
+          end
+        end
       end
     end
-    pem_spans(scan, add, skip)
     if cfg().detectors ~= false then
       token_spans(lines, add)
     end
@@ -747,7 +777,7 @@ local function collect(path, lines, first_row, display_only, buf)
       end
     end
     for _, src in ipairs(srcs) do
-      local ok, spans = pcall(p.spans, src, lines, first_row)
+      local ok, spans = pcall(p.spans, src, lines, first_row, buf)
       local good = ok and (spans == nil or type(spans) == "table")
       for _, s in ipairs(good and spans or {}) do
         good = good and valid_span(s)
@@ -802,7 +832,7 @@ end
 
 --- All secret spans of `lines` (built-in rules + every provider whose match_path accepts the source),
 --- merged per row and sorted. Rows are absolute (`first_row` + index). Blocked sources are not special-cased.
---- For a buffer source, rows above `first_row` (up to M.KEY_LOOKBACK) are looked back for an open private-key block.
+--- Buffer sources include private-key blocks that start before `first_row`.
 ---@param src string|integer|nil  path or buffer (effective path)
 ---@param lines string[]
 ---@param first_row? integer  0-based row of lines[1] (default 0)
@@ -824,7 +854,7 @@ function M.spans(src, lines, first_row, opts)
 end
 
 --- Redact lines. Blocked source -> every line replaced by the placeholder (n = #lines).
---- For a buffer source, rows above `first_row` (up to M.KEY_LOOKBACK) are looked back for an open private-key block.
+--- Buffer sources include private-key blocks that start before `first_row`.
 ---@param src string|integer|nil  path or buffer (effective path used for provider matching)
 ---@param lines string[]
 ---@param first_row? integer      0-based row of lines[1] in the source (default 0)
@@ -862,7 +892,8 @@ function M.redact_lines(src, lines, first_row)
   return out, n
 end
 
---- Redact a text blob from `path` (diff hunks, @file contents, fs/read_text_file, prompts...).
+--- Redact detached text. A buffer supplies its effective path only: prompt rows have no correspondence
+--- to buffer rows. For an actual buffer range, use redact_lines(buf, lines, first_row).
 --- Blocked path -> the whole text becomes the placeholder.
 ---@param text string
 ---@param path? string|integer  path or buffer; nil = only built-in + path-independent providers
@@ -1175,9 +1206,7 @@ function M.redact_diff(diff, opts)
           out[#out + 1] = omitted(pa)
           n = n + 1
         end
-        local pb = not skipping
-          and not fixed
-          and (quoted_path(l, "^%+%+%+ ", "b/") or l:match("^%+%+%+ b/([^\t]+)"))
+        local pb = not skipping and not fixed and (quoted_path(l, "^%+%+%+ ", "b/") or l:match("^%+%+%+ b/([^\t]+)"))
         if pb and pb ~= path then
           path = pb
           skipping = blocked(pb)
@@ -1204,8 +1233,7 @@ function M.redact_diff(diff, opts)
 end
 
 --- Is any part of `range` in `buf` secret? range = { srow, scol, erow, ecol } (0-based, ecol exclusive);
---- nil = whole buffer. Blocked buffers are always cloaked. A private-key block that begins above the range (up to
---- M.KEY_LOOKBACK rows) covers it.
+--- nil = whole buffer. Blocked buffers are always cloaked, as are ranges inside private-key blocks.
 ---@param buf integer
 ---@param range? slop.Range
 ---@return boolean

@@ -116,7 +116,7 @@ local EXCLUDED = { "/node_modules/", "/dist/", "/site-packages/", "/.git/", "/ve
 --- Best snippets from other loaded buffers for the text before the cursor. Best snippet LAST.
 ---@param buf integer
 ---@param ref_text string              the reference window (≈ last 60 lines before the cursor)
----@param opts? {max_snippets?: integer, threshold?: number, buffers?: integer[]}
+---@param opts? {max_snippets?: integer, threshold?: number, buffers?: integer[], eligible?: function}
 ---@return slop.ai.Snippet[]
 function M.snippets(buf, ref_text, opts)
   opts = opts or {}
@@ -127,6 +127,7 @@ function M.snippets(buf, ref_text, opts)
     return {}
   end
   local cands = {}
+  local eligible = opts.eligible or require("slop.services.ai.context.sources").filter(buf)
   local bufs = vim.deepcopy(opts.buffers or api.nvim_list_bufs())
   -- most recently used first
   local used = {}
@@ -147,9 +148,7 @@ function M.snippets(buf, ref_text, opts)
       and vim.bo[b].buftype == ""
       and name ~= ""
       and M.family(vim.bo[b].filetype) == ft
-      and not secrets.is_blocked(b)
-      -- (a commit message buffer may hold the diff of other files, blocked ones too)
-      and not require("slop.services.ai.context").git_message(b)
+      and eligible(b)
     then
       local excluded = false
       for _, e in ipairs(EXCLUDED) do

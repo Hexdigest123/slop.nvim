@@ -60,6 +60,10 @@ end
 ---@return boolean started
 function api.trigger()
   local e = engine()
+  if not e.configured() then
+    log().notify(require("slop.services.ai.backend").missing, vim.log.levels.WARN)
+    return false
+  end
   if (e.cfg or require("slop.config").get("complete")).frontend == "cmp" then
     return require("slop.modules.complete.cmp").complete()
   end
@@ -71,6 +75,10 @@ end
 ---@return boolean enabled
 local function set_enabled(scope, value)
   local e = engine()
+  if value ~= false and not e.configured() then
+    log().notify(require("slop.services.ai.backend").missing, vim.log.levels.WARN)
+    return false
+  end
   if scope == "buffer" then
     local buf = vim.api.nvim_get_current_buf()
     local cur = vim.b[buf].slop_complete ~= false
@@ -121,7 +129,7 @@ end
 ---@return boolean
 function api.is_enabled(buf)
   buf = (buf == nil or buf == 0) and vim.api.nvim_get_current_buf() or buf
-  return engine().auto and vim.b[buf].slop_complete ~= false
+  return engine().configured() and engine().auto and vim.b[buf].slop_complete ~= false
 end
 
 --- Statusline helper: { state = "idle"|"loading"|"shown", index?, total?, provider }.
@@ -137,6 +145,13 @@ function api.items(buf)
   return engine().items(buf)
 end
 
+--- Context sources of the last request or cache hit, without prompt text.
+---@param buf? integer
+---@return {kind: string, buf: integer, path?: string}[]
+function api.sources(buf)
+  return engine().sources(buf)
+end
+
 --- Use another provider at runtime (until the next config change).
 ---@param name string
 function api.set_provider(name)
@@ -146,8 +161,13 @@ function api.set_provider(name)
     return
   end
   local e = engine()
-  local c = vim.deepcopy(require("slop.config").get("complete"))
+  local c = vim.deepcopy(e.cfg or require("slop.config").get("complete"))
   c.provider_override = name
+  local backend = require("slop.services.ai.backend")
+  if not backend.resolve("complete", c).provider then
+    log().notify(backend.missing, vim.log.levels.WARN)
+    return
+  end
   e.configure(c)
   log().notify("provider: " .. name, vim.log.levels.INFO)
 end
@@ -208,11 +228,9 @@ return {
   name = "complete",
   description = "AI fill-in-the-middle completion as ghost text",
   services = { "ai" },
+  open_keys = { "provider", "api", "acp" },
   defaults = {
     enabled = true,
-    provider = "api",
-    api = {},
-    acp = {},
     frontend = "virtualtext", -- "virtualtext" | "cmp" | "both"
     debounce = 250,
     timeout = 10000,
@@ -336,7 +354,6 @@ return {
     local e = engine()
     e.configure(cfg)
     e.attach()
-    require("slop.services.ai.context").track("complete")
     if cfg.frontend ~= "virtualtext" then
       require("slop.modules.complete.cmp").ensure()
     end
@@ -389,6 +406,17 @@ return {
   },
 
   commands = {
+    sources = {
+      desc = "show the last completion's context sources",
+      impl = function()
+        local lines = {}
+        for _, entry in ipairs(api.sources()) do
+          local name = entry.path and (" " .. entry.path) or ""
+          lines[#lines + 1] = ("%s · buffer %d%s"):format(entry.kind, entry.buf, name)
+        end
+        log().notify(#lines == 0 and "no completion sources for this buffer" or table.concat(lines, "\n"))
+      end,
+    },
     status = {
       default = true,
       desc = "show completion status",
@@ -459,8 +487,20 @@ return {
 
   health = function()
     local h = vim.health
-    local c = require("slop.config").get("complete")
-    local p = require("slop.services.ai.backend").health("complete", c)
+    local config = require("slop.config")
+    local active = package.loaded["slop.modules.complete.engine"]
+    local c = active and active.cfg or config.get("complete")
+    local p
+    if active and active.cfg then
+      p = active.health_provider()
+      if #config.errors("ai") > 0 then
+        h.warn("invalid shared AI configuration: completion requests are suspended")
+      elseif #config.errors("complete") > 0 then
+        h.warn("invalid complete configuration: using the last valid settings")
+      end
+    else
+      p = require("slop.services.ai.backend").health("complete", c)
+    end
     if p and p.kind == "chat" then
       h.info("chat provider: completions use chat-FIM prompting (slower than a FIM endpoint)")
     end

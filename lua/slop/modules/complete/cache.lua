@@ -3,7 +3,7 @@
 --- the suffix is equal — this also serves backspacing). OWNER: complete.
 ---@class slop.complete.Cache
 ---@field size integer
----@field entries {prefix: string, suffix: string, items: string[]}[]  newest last
+---@field entries {prefix: string, suffix: string, items: string[], sources?: table}[]  newest last
 local Cache = {}
 Cache.__index = Cache
 
@@ -17,7 +17,8 @@ end
 ---@param prefix string
 ---@param suffix string
 ---@param items string[]
-function Cache:put(prefix, suffix, items)
+---@param sources? table                     identities only, never the prompt
+function Cache:put(prefix, suffix, items, sources)
   if #items == 0 then
     return
   end
@@ -27,7 +28,7 @@ function Cache:put(prefix, suffix, items)
       table.remove(self.entries, i)
     end
   end
-  self.entries[#self.entries + 1] = { prefix = prefix, suffix = suffix, items = vim.deepcopy(items) }
+  self.entries[#self.entries + 1] = { prefix = prefix, suffix = suffix, items = vim.deepcopy(items), sources = sources }
   while #self.entries > self.size do
     table.remove(self.entries, 1)
   end
@@ -37,7 +38,7 @@ end
 ---@param prefix string
 ---@param suffix string
 ---@param max_typed? integer             how far the prefix may have advanced past a cached one (default 400)
----@return string[]?
+---@return string[]?, table? sources
 function Cache:get(prefix, suffix, max_typed)
   max_typed = max_typed or 400
   for i = #self.entries, 1, -1 do
@@ -52,7 +53,7 @@ function Cache:get(prefix, suffix, max_typed)
           end
         end
         if #out > 0 then
-          return out
+          return out, e.sources
         end
       end
     end

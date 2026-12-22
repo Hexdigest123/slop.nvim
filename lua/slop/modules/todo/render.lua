@@ -24,6 +24,10 @@ local FIND_CHUNK = 500 -- rows a jump parses at once
 
 ---@class slop.todo.BufState
 ---@field tick integer
+---@field buftype string
+---@field filetype string
+---@field commentstring string
+---@field comments string
 ---@field ok boolean                                  drawn at all (buftype / filetype / size)
 ---@field base table<integer, slop.todo.Hit[]|false>  comment-checked keyword hits per row
 ---@field cont table<integer, {hit: slop.todo.Hit, col: integer, stop: integer}|false>  multiline continuations
@@ -39,6 +43,7 @@ local S = {
   enabled = true,
   active = false,
   bufs = {}, ---@type table<integer, slop.todo.BufState>
+  attached = {}, ---@type table<integer, boolean>  multiline redraw callbacks
   parsers = {}, ---@type table<integer, string>  buffer -> filetype without a treesitter parser
   leaders = {}, ---@type table<integer, slop.todo.Leaders>  buffer -> comment leaders of the heuristic
   pending = {}, ---@type table<integer, table<integer, {[1]: integer, [2]: integer}>>  buf -> win -> rows to sign
@@ -321,6 +326,7 @@ end
 ---@field top? integer    rows that must be parsed (default first..last), parsed lazily on the first check
 ---@field bot? integer
 ---@field parsed? boolean
+---@field expanded? boolean  also parsed the look-back above top
 
 --- Ranges to parse: exactly the treesitter highlighter's (each window of the tabpage showing `buf`, w0-1 ..
 --- w$+1, see TSHighlighter._on_start), plus top..bot when no window shows them. 0.12 drops injected trees
@@ -360,10 +366,15 @@ local function comment_at(ctx, row, col, line)
   local parser = parser_of(ctx.buf)
   if parser then
     if not ctx.parsed then
-      ctx.parsed = true
-      pcall(parser.parse, parser, parse_ranges(ctx.buf, ctx.top or ctx.first, ctx.bot or ctx.last))
+      ctx.parsed = pcall(parser.parse, parser, parse_ranges(ctx.buf, ctx.top or ctx.first, ctx.bot or ctx.last))
     end
     local ok, stop = ts_comment(parser, row, col)
+    if not ok and ctx.top and row < ctx.top and not ctx.expanded then
+      -- A previous row visited by continuation() can be outside every parsed window. The host tree
+      -- knows its own comments, but e.g. a Vim comment in a Lua string may have no injected tree yet.
+      ctx.expanded = pcall(parser.parse, parser, parse_ranges(ctx.buf, ctx.first, ctx.last))
+      ok, stop = ts_comment(parser, row, col)
+    end
     if ok or has_comments(parser:lang()) then
       return ok, stop
     end
@@ -375,12 +386,14 @@ end
 -- Per-row results -----------------------------------------------------------------------------
 
 ---@param buf integer
+---@param buftype string
+---@param filetype string
 ---@return boolean
-local function attachable(buf)
-  if vim.bo[buf].buftype ~= "" or not S.cfg then
+local function attachable(buf, buftype, filetype)
+  if buftype ~= "" or not S.cfg then
     return false
   end
-  if vim.tbl_contains(hlcfg().exclude or {}, vim.bo[buf].filetype) then
+  if vim.tbl_contains(hlcfg().exclude or {}, filetype) then
     return false
   end
   local max = S.cfg.max_filesize
@@ -393,22 +406,41 @@ local function attachable(buf)
   return true
 end
 
---- Cached state of a buffer for its current changedtick.
+--- OptionSet doesn't fire inside a non-nested autocmd. Check the four local options at window/jump
+--- entry too, so no change of text is needed to evict stale comment checks or eligibility.
 ---@param buf integer
 ---@return slop.todo.BufState
 function M.buf_state(buf)
   local tick = api.nvim_buf_get_changedtick(buf)
   local st = S.bufs[buf]
-  if st and st.tick == tick then
+  local bo = vim.bo[buf]
+  local bt, ft, cs, com = bo.buftype, bo.filetype, bo.commentstring, bo.comments
+  local changed = st and (st.buftype ~= bt or st.filetype ~= ft or st.commentstring ~= cs or st.comments ~= com)
+  if st and st.tick == tick and not changed then
     return st
   end
+  if changed then
+    S.parsers[buf], S.leaders[buf] = nil, nil
+    -- This may run during a partial redraw. Refresh untouched rows outside the decoration provider.
+    vim.schedule(function()
+      if S.active and S.bufs[buf] and api.nvim_buf_is_loaded(buf) then
+        api.nvim__redraw({ buf = buf, valid = false, flush = false })
+      end
+    end)
+  end
+  local ok = attachable(buf, bt, ft)
   st = {
     tick = tick,
-    ok = attachable(buf),
+    buftype = bt,
+    filetype = ft,
+    commentstring = cs,
+    comments = com,
+    ok = ok,
     base = {},
     cont = {},
     items = {},
-    signed = st and st.signed or {},
+    -- Ineligible buffers still need the old sign state so on_win can clear all their signs.
+    signed = st and (not changed or not ok) and st.signed or {},
     wins = {},
     queued = {},
     open = {},
@@ -441,7 +473,9 @@ local function base(st, ctx, row, line)
     end
     b = #hits > 0 and hits or false
   end
-  st.base[row] = b
+  if ctx.parsed ~= false and ctx.expanded ~= false then
+    st.base[row] = b
+  end
   return b
 end
 
@@ -473,9 +507,13 @@ local function continuation(st, ctx, row, get)
   end
   c = false
   local hc = hlcfg()
-  if hc.multiline ~= false and get(row):find("%S") then
+  local max = hc.max_line_len or 400
+  if hc.multiline ~= false and #get(row) <= max and get(row):find("%S") then
     for r = row - 1, math.max(row - (hc.multiline_context or 10), 0), -1 do
       local l = get(r)
+      if #l > max then
+        break
+      end
       local b = base(st, ctx, r, l)
       if b then
         local hit = b[#b]
@@ -730,6 +768,30 @@ end
 ---@type table<integer, {st: slop.todo.BufState, ctx: slop.todo.Ctx, get: fun(row: integer): string, signs: boolean}>
 local drawing = {} -- window -> what on_line draws from, for the current redraw
 
+--- Changing a keyword or breaking the continuation chain only dirties the edited row in Neovim.
+--- Include the following context in the same redraw, even when signs and syntax highlighting are off.
+local function watch_continuations(buf)
+  if S.attached[buf] then
+    return
+  end
+  S.attached[buf] = api.nvim_buf_attach(buf, false, {
+    on_lines = function(_, _, _, _, _, last)
+      local hc = hlcfg()
+      if not S.active or not S.enabled or not hc.multiline or not hc.after or not (S.bufs[buf] or {}).ok then
+        S.attached[buf] = nil
+        return true
+      end
+      local stop = math.min(api.nvim_buf_line_count(buf), last + hc.multiline_context)
+      if stop > last then
+        api.nvim__redraw({ buf = buf, range = { last, stop }, flush = false })
+      end
+    end,
+    on_detach = function()
+      S.attached[buf] = nil
+    end,
+  })
+end
+
 local function on_win(_, win, buf, top, bot)
   drawing[win] = nil
   if not S.enabled or not S.kw then
@@ -754,6 +816,9 @@ local function on_win(_, win, buf, top, bot)
   }
   if S.cfg.signs then
     schedule_signs(win, buf, st, top, bot)
+  end
+  if hlcfg().multiline and hlcfg().after then
+    watch_continuations(buf)
   end
   -- on_line: only the rows Neovim draws (top..bot spans closed folds, e.g. 100k rows after `zM`)
   return true
@@ -795,6 +860,7 @@ end
 ---@param erow integer
 ---@return table<integer, slop.todo.DrawItem[]>
 function M.items(buf, srow, erow)
+  buf = buf == 0 and api.nvim_get_current_buf() or buf
   local st = M.buf_state(buf)
   local out = {}
   if not st.ok or not S.kw then
@@ -910,6 +976,18 @@ function M.start(cfg, kw)
     desc = "slop: todo buffer changed",
     callback = function(ev)
       M.invalidate(ev.buf)
+    end,
+  })
+  api.nvim_create_autocmd("OptionSet", {
+    group = group,
+    pattern = { "buftype", "commentstring", "comments" },
+    desc = "slop: refresh todo eligibility and comment leaders",
+    callback = function()
+      local buf = api.nvim_get_current_buf() -- OptionSet has ev.buf == 0, even for vim.bo[other]
+      if S.bufs[buf] then
+        M.invalidate(buf)
+        api.nvim__redraw({ buf = buf, valid = false, flush = false })
+      end
     end,
   })
   api.nvim_create_autocmd("BufWipeout", {

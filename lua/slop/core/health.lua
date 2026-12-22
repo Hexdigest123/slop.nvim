@@ -135,7 +135,17 @@ local function services()
 end
 
 function M.check()
+  -- Neovim 0.13's checkhealth ftplugin already points CTRL-] at help tags.
+  -- On 0.12 add just this plugin's tags to the health buffer.
+  if vim.fn.has("nvim-0.13") == 0 and vim.api.nvim_buf_get_name(0) == "health://" then
+    local help = vim.api.nvim_get_runtime_file("doc/slop-ai.txt", false)[1]
+    if help then
+      vim.opt_local.tags:prepend(vim.fs.joinpath(vim.fs.dirname(help), "tags"))
+      vim.opt_local.iskeyword:append("-")
+    end
+  end
   core()
+  require("slop.services.ai.backend").setup_health()
   modules()
   services()
 end

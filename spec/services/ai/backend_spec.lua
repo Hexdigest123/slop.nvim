@@ -30,6 +30,63 @@ describe("shared AI settings", function()
     end
   end)
 
+  it("never chooses a provider or agent from an empty config, environment or named registry", function()
+    local old = vim.env.MISTRAL_API_KEY
+    vim.env.MISTRAL_API_KEY = "test-key"
+    local named = {
+      providers = {
+        chat = { kind = "chat", model = "registered", url = "http://127.0.0.1:9", api_key = false },
+        fim = { kind = "fim", model = "registered", url = "http://127.0.0.1:9", api_key = false },
+      },
+      agents = { vibe = { cmd = { "unused-test-agent" } } },
+    }
+    for _, opts in ipairs({ {}, { ai = named }, { ai = { provider = "api" } }, { ai = { provider = "acp" } } }) do
+      slop.setup(opts)
+      for _, name in ipairs(tasks) do
+        local c = settings(name)
+        assert.is_nil(c.provider)
+        assert.is_nil(c.agent)
+        assert.is_nil(c.api)
+        assert.is_nil(c.acp)
+        assert.same({ label = "undefined" }, backend.resolve(name, c), name)
+        assert.same({ label = "undefined" }, backend.snapshot(name, c), name)
+        assert.same({}, slop.config.errors(name))
+      end
+    end
+    vim.env.MISTRAL_API_KEY = old
+    slop.setup({ ai = named, ask = { provider = "chat" }, edit = { agent = "vibe" } })
+    assert.equal("registered", backend.snapshot("ask", settings("ask")).api.model)
+    assert.equal("unused-test-agent", backend.snapshot("edit", settings("edit")).acp.cmd[1])
+    assert.is_nil(backend.resolve("complete", settings("complete")).provider)
+  end)
+
+  it("leaves the other modules idle when a single task is configured", function()
+    for _, target in ipairs(tasks) do
+      slop.setup({ [target] = h.mock_api() })
+      assert.is_nil(settings("ai").provider)
+      for _, name in ipairs(tasks) do
+        local route = backend.resolve(name, settings(name))
+        assert.equal(name == target and "api" or nil, route.provider, name)
+        assert.same({}, slop.config.unknown(name))
+      end
+    end
+  end)
+
+  it("accepts a single inline block but never chooses between two unselected transports", function()
+    local c = h.mock_api()
+    c.provider = nil
+    slop.setup({ ai = c })
+    assert.equal("api", backend.resolve("ask", settings("ask")).provider)
+    c.acp = { "unused-test-agent" }
+    slop.setup({ ai = c })
+    for _, name in ipairs(tasks) do
+      assert.is_nil(backend.resolve(name, settings(name)).provider)
+    end
+    c.api = nil
+    slop.setup({ ai = c })
+    assert.equal("acp", backend.resolve("ask", settings("ask")).provider)
+  end)
+
   it("uses the chosen API or ACP for every module, with no second provider to set up", function()
     for service, url in pairs({
       anthropic = "https://api.anthropic.com/v1/messages",

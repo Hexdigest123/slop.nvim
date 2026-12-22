@@ -22,14 +22,30 @@ describe("doc prompt", function()
       assert.are.same({ "  ---Add two numbers.", "  ---@param a integer", "  ---@return integer" }, lines)
     end)
 
-    it("drops <think> blocks and an unterminated fence", function()
+    it("drops <think> blocks and rejects an unterminated fence", function()
       local text = "<think>let me see\n```lua\nlocal x\n```</think>```lua\n--- Sum.\n"
-      assert.are.same({ "  --- Sum." }, prompt.parse(text, target(), LUA_CODE, langs.syntax.lua))
+      assert.are.same({ "  --- Sum." }, prompt.parse(text .. "```", target(), LUA_CODE, langs.syntax.lua))
+      local lines, err = prompt.parse(text, target(), LUA_CODE, langs.syntax.lua)
+      assert.is_nil(lines)
+      assert.matches("unterminated", err)
+      assert.is_nil((prompt.parse("<think>thinking\n```lua\n--- Sum.\n```", target(), LUA_CODE, langs.syntax.lua)))
     end)
 
     it("drops echoed code after the comment", function()
       local text = "---Add.\nlocal function add(a, b)\n  return a + b\nend"
       assert.are.same({ "  ---Add." }, prompt.parse(text, target(), LUA_CODE, langs.syntax.lua))
+    end)
+
+    it("strips only leading reasoning blocks and preserves literal tags inside the doc", function()
+      local doc = "--- Parse <think> tokens.\n--- Example: <think>text</think>."
+      local prefix = " \n<think>one</think>\r\n <think>two</think>\n"
+      for _, text in ipairs({ doc, prefix .. doc, prefix .. "```lua\n" .. doc .. "\n```" }) do
+        assert.same(vim.split(doc, "\n"), prompt.parse(text, target({ indent = "" }), LUA_CODE, langs.syntax.lua))
+      end
+      local quoted = '"""Extract literal <think> tags."""'
+      assert.same({ "  " .. quoted }, prompt.parse(quoted, target({ docstring = true }), {}))
+      local _, err = prompt.parse(prefix .. "<think>unfinished\n--- Answer", target(), LUA_CODE, langs.syntax.lua)
+      assert.matches("unterminated reasoning", err)
     end)
 
     it("rejects code that is not an echo", function()
@@ -42,6 +58,53 @@ describe("doc prompt", function()
       lines, err = prompt.parse("\n\n", target(), LUA_CODE, langs.syntax.lua)
       assert.is_nil(lines)
       assert.matches("empty", err)
+      local extra = "---Add.\nlocal function add(a, b)\nprint('unexpected')"
+      assert.is_nil((prompt.parse(extra, target(), LUA_CODE, langs.syntax.lua)))
+    end)
+
+    it("never promotes a fenced example inside an incomplete doc to the replacement", function()
+      local c = "/** Unfinished.\n```c\n// example\n```"
+      assert.is_nil((prompt.parse(c, target(), {}, langs.syntax.c)))
+      assert.is_nil((prompt.parse("```c\n" .. c, target(), {}, langs.syntax.c)))
+      local py = '"""Unfinished.\n```python\n"""Example."""\n```'
+      assert.is_nil((prompt.parse(py, target({ docstring = true }), {})))
+      assert.is_nil((prompt.parse("--[=[Unfinished.\n```lua\n---Example.\n```", target(), {}, langs.syntax.lua)))
+    end)
+
+    it("rejects language constructs which look like comments without an installed parser", function()
+      for _, case in ipairs({
+        { "php", "#[Deprecated]" },
+        { "php", "// ?> inline" },
+        { "php", "# ?> inline" },
+        { "php", "/** Valid. */\n// ?> outside" },
+        { "rust", "//! Module-level doc." },
+        { "rust", "/*! Inner block. */" },
+        { "rust", "/// Valid.\n/*! Inner. */" },
+        { "sh", "#!/bin/sh" },
+        { "lua", "--[=[text]=] local x = 1" },
+        { "lua", "--[==[text]=]" },
+        { "c", "// line continuation\\  " },
+        { "cpp", "// line continuation??/" },
+        { "cpp", "/**\n *\\\n/ int x; /*\n */" },
+        { "c", "/**\n *??/\n/ int x; /*\n */" },
+        { "cpp", "/** Valid. */\n// continued \\" },
+        { "java", "// escaped newline \\u000aint x;" },
+        { "java", "/* \\u002a/ int x; /* */" },
+      }) do
+        assert.is_nil((prompt.parse(case[2], target(), {}, langs.syntax[case[1]])), case[2])
+      end
+    end)
+
+    it("keeps literal line-comment markers, backslashes and PHP closing tags inside block comments", function()
+      for _, case in ipairs({
+        { "cpp", "/**\n * C:\\bin\\\n// literal \\\n */" },
+        { "c", "/* path ends with \\\n   a slash */" },
+        { "php", "/** Recognizes ?>. */" },
+        { "php", "/**\n// ?>\n# ?>\n */" },
+      }) do
+        local lines = assert(prompt.parse(case[2], target({ indent = "" }), {}, langs.syntax[case[1]]))
+        assert.same(vim.split(case[2], "\n"), lines)
+      end
     end)
 
     it("block comments keep their inner alignment", function()
@@ -166,6 +229,9 @@ describe("doc prompt", function()
         assert.is_nil((prompt.parse(prefix .. '"""Add {a}."""', t, {})), prefix)
       end
       assert.same({ '    r"""Add."""' }, prompt.parse('r"""Add."""', t, {}))
+      assert.is_nil((prompt.parse('"""Not closed\\"""', t, {})))
+      assert.is_nil((prompt.parse('"""Done."""\nreturn x\nsurprise()', t, { "return x" })))
+      assert.same({ '    """Escaped \\""" in text."""' }, prompt.parse('"""Escaped \\""" in text."""', t, {}))
     end)
   end)
 

@@ -174,6 +174,13 @@ describe("commit.prompt", function()
       assert.matches("diff %-%-git a/ok%.txt", d)
     end)
 
+    it("drops an ambiguous unquoted path even in the forced-prefix diff", function()
+      local d, n = prompt.sanitize_diff(section("one b/two.txt", 2) .. section("good file.txt", 1))
+      assert.equal(1, n)
+      assert.falsy(d:find("+new line number 2", 1, true))
+      assert.matches("diff %-%-git a/good file%.txt b/good file%.txt", d)
+    end)
+
     it("keeps sections whose names git C-quoted (a quote, a tab, non-ASCII bytes with core.quotePath)", function()
       local quoted = table.concat({
         'diff --git "a/we\\"ird.txt" "b/we\\"ird.txt"',

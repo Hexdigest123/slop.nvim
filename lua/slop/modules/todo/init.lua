@@ -60,7 +60,12 @@ function api.search(opts, cb)
     return nil
   end
   opts = opts or {}
-  return require("slop.modules.todo.search").run(opts, words_for(opts.keywords), cb)
+  return require("slop.modules.todo.search").run(opts, words_for(opts.keywords), cb, state.cfg.search)
+end
+
+local function search_error(err)
+  local no_git = err == require("slop.modules.todo.search").NO_WORKTREE
+  log().notify(err, no_git and vim.log.levels.WARN or vim.log.levels.ERROR)
 end
 
 local SLICE_MS = 8
@@ -82,8 +87,10 @@ local function sliced(n, fn, done, stop)
     while i < n do
       i = i + 1
       fn(i)
-      if i % 16 == 0 and i < n and vim.uv.hrtime() >= deadline then
-        return vim.schedule(step)
+      if i < n and vim.uv.hrtime() >= deadline then
+        -- Chained vim.schedule calls can drain in one turn, starving timers and editor input.
+        vim.defer_fn(step, 1)
+        return
       end
     end
     done()
@@ -91,88 +98,174 @@ local function sliced(n, fn, done, stop)
   step()
 end
 
-local shown_cache = setmetatable({}, { __mode = "k" }) ---@type table<slop.todo.Result, string[]>
+local DISPLAY_BYTES = 512
 
---- Line and message of a result as the quickfix list / picker show them: redacted by core.secrets, so a todo
---- on a secret's line (or in a blocked file) does not put the secret on screen.
----@param r slop.todo.Result
----@return string line, string message
-local function shown(r)
-  local c = shown_cache[r]
-  if not c then
-    local red = (require("slop.core.secrets").redact_lines(r.path, { r.line }, r.lnum - 1))[1] or r.line
-    c = { r.line, r.message }
-    if red ~= r.line then
-      local words = {} ---@type table<string, any>
-      words[r.keyword] = true
-      local m = keywords.match(red, words)[1]
-      c = { red, m and m.message or vim.trim(red) }
-    end
-    shown_cache[r] = c
+--- Clip only after redaction: a token crossing the limit must still be detected. Never copy a long suffix.
+local function excerpt(line, start)
+  local first = line:find("%S", start)
+  if not first then
+    return ""
   end
-  return c[1], c[2]
+  local cut = first + DISPLAY_BYTES
+  if cut > #line then
+    return vim.trim(line:sub(first))
+  end
+  return line:sub(first, cut - 1 + vim.str_utf_start(line, cut)) .. "…"
 end
 
-local format_cache = setmetatable({}, { __mode = "k" }) ---@type table<slop.todo.Result, slop.picker.Chunks>
-
---- Picker line of a result (computed once: the picker asks for every item on every key typed).
----@param r slop.todo.Result
----@param root string
----@return slop.picker.Chunks
-local function format(r, root)
-  local chunks = format_cache[r]
-  if not chunks then
-    local g = state.kw and state.kw.groups[r.group]
-    local hl = g and g.hl or "Comment"
-    local rel = require("slop.modules.todo.search").relative(root, r.path) or vim.fn.fnamemodify(r.path, ":~")
-    local _, message = shown(r)
-    chunks = {
-      { (g and g.icon ~= "" and g.icon or "") .. r.keyword, hl },
-      { " " },
-      { ("%s:%d"):format(rel, r.lnum), "SlopDim" },
-      { " " .. message },
-    }
-    format_cache[r] = chunks
-  end
-  return chunks
+--- A redaction can move a keyword. Pair occurrences in order, even when a line repeats the same keyword.
+--- Missing occurrences (including a fully blocked file) fall back to the redacted line.
+local function redacted_offsets(line, red)
+  local words = state.kw and state.kw.by_word or {}
+  local starts, offsets = {}, {}
+  keywords.scan(line, words, function(col, _, w)
+    starts[w] = starts[w] or { next = 1 }
+    table.insert(starts[w], col)
+  end)
+  keywords.scan(red, words, function(_, after, w)
+    local cols = starts[w]
+    if cols and cols[cols.next] then
+      offsets[cols[cols.next]] = after
+      cols.next = cols.next + 1
+    end
+  end)
+  return offsets
 end
 
 local PREVIEW_MAX = 1024 * 1024 -- bytes read in full: what the search reads (`search.args` can raise rg's limit)
 local PREVIEW_TAIL = 200 -- lines read below the todo of a bigger file
 
----@type {path: string, mtime: integer, size: integer, lines: string[]}?
-local previewed -- the file last read for the preview (the picker asks again on every move of the selection)
+---@class slop.todo.RedactedFile
+---@field path string
+---@field stat table
+---@field generation integer
+---@field lines string[]
+---@field source? string[]  only for verifying search hits; never passed to the picker
+
+--- Read from the first line so providers can follow multiline assignments. The list keeps at most one
+--- file's source to verify that a search hit still names the same text. The preview caches only safe lines.
+---@param r slop.todo.Result
+---@param cached? slop.todo.RedactedFile
+---@param verify? boolean
+---@return slop.todo.RedactedFile?, string?
+local function redacted_file(r, cached, verify)
+  local stat = vim.uv.fs_stat(r.path)
+  if not stat or stat.type ~= "file" then
+    return nil
+  end
+  local secrets = require("slop.core.secrets")
+  local old = cached and cached.stat
+  if
+    cached
+    and cached.path == r.path
+    and cached.generation == secrets.generation()
+    and old.dev == stat.dev
+    and old.ino == stat.ino
+    and old.size == stat.size
+    and vim.deep_equal(old.mtime, stat.mtime)
+    and vim.deep_equal(old.ctime, stat.ctime)
+  then
+    return cached
+  end
+  local big = stat.size > PREVIEW_MAX
+  if big and verify then
+    return nil -- no full context within the search budget: keep the placeholder
+  end
+  local ok, lines
+  if big then
+    ok, lines = pcall(vim.fn.readfile, r.path, "", r.lnum + PREVIEW_TAIL)
+  else
+    ok, lines = pcall(vim.fn.readfile, r.path)
+  end
+  if not ok then
+    return nil, ("(%s)"):format((tostring(lines):gsub("^Vim:", "")))
+  end
+  for i, l in ipairs(lines) do
+    if l:find("\n", 1, true) then
+      lines[i] = (l:gsub("\n", "\0")) -- readfile() spells NUL "\n", a buffer line "\0"
+    end
+  end
+  local red = secrets.redact_lines(r.path, lines, 0)
+  return {
+    path = r.path,
+    stat = stat,
+    generation = secrets.generation(),
+    lines = red,
+    source = verify and lines or nil,
+  }
+end
+
+--- Results are sorted by path, line and column. One line of state suffices for a whole list, including
+--- when consecutive hits on a long line are formatted in different main-loop slices.
+local function display()
+  local secrets = require("slop.core.secrets")
+  local last, generation, red, offsets, text, context
+  return function(r, message)
+    if not last or last.path ~= r.path or last.lnum ~= r.lnum or generation ~= secrets.generation() then
+      if context and (context.path ~= r.path or generation ~= secrets.generation()) then
+        context = nil
+      end
+      red = secrets.redact_lines(r.path, { r.line }, r.lnum - 1)[1]
+      if r.lnum > 1 and red == secrets.placeholder() and not secrets.is_blocked(r.path) then
+        -- Cloak conservatively hides detached shell lines. Only accept the fully redacted file's
+        -- version of this exact row; changed, absent or unreadable rows stay hidden.
+        context = redacted_file(r, context, true)
+        if context and context.source[r.lnum] == r.line then
+          red = context.lines[r.lnum] or red
+        end
+      end
+      last, generation, offsets, text = r, secrets.generation(), nil, nil
+    end
+    if not message then
+      text = text or excerpt(red, 1)
+      return text
+    end
+    if red == r.line then
+      return excerpt(keywords.message_source(r))
+    end
+    offsets = offsets or redacted_offsets(r.line, red)
+    return excerpt(red, offsets[r.col] or 1)
+  end
+end
+
+--- The picker asks for every item at once. Cache the chunks prepared in slices for this opening.
+local function formatter(root)
+  local secrets = require("slop.core.secrets")
+  local shown, cache, generation = display(), {}, secrets.generation()
+  return function(r)
+    if generation ~= secrets.generation() then
+      cache, generation = {}, secrets.generation()
+    end
+    if cache[r] then
+      return cache[r]
+    end
+    local g = state.kw and state.kw.groups[r.group]
+    local hl = g and g.hl or "Comment"
+    local rel = require("slop.modules.todo.search").relative(root, r.path) or vim.fn.fnamemodify(r.path, ":~")
+    local message = shown(r, true)
+    generation = secrets.generation() -- the first redaction can load providers
+    cache[r] = {
+      { (g and g.icon ~= "" and g.icon or "") .. r.keyword, hl },
+      { " " },
+      { ("%s:%d"):format(rel, r.lnum), "SlopDim" },
+      { " " .. message },
+    }
+    return cache[r]
+  end
+end
+
+local previewed ---@type slop.todo.RedactedFile?
 
 --- Preview of a result: the file's text redacted like the list (the picker would show the file as it is on disk,
 --- the secret the list hides included; every line of a blocked file is the placeholder).
 ---@param r slop.todo.Result
 ---@return slop.picker.Preview
 local function preview(r)
-  local stat = vim.uv.fs_stat(r.path)
-  if not stat or stat.type ~= "file" then
-    return { path = r.path, lnum = r.lnum } -- nothing to read: the picker says why
+  local p, err = redacted_file(r, previewed)
+  if not p then
+    return { lines = { err or "(file unavailable)" } }
   end
-  local big = stat.size > PREVIEW_MAX
-  local p = previewed
-  if big or not p or p.path ~= r.path or p.mtime ~= stat.mtime.sec or p.size ~= stat.size then
-    local ok, lines
-    if big then
-      ok, lines = pcall(vim.fn.readfile, r.path, "", r.lnum + PREVIEW_TAIL)
-    else
-      ok, lines = pcall(vim.fn.readfile, r.path)
-    end
-    if not ok then
-      return { lines = { ("(%s)"):format((tostring(lines):gsub("^Vim:", ""))) } }
-    end
-    for i, l in ipairs(lines) do
-      if l:find("\n", 1, true) then
-        lines[i] = (l:gsub("\n", "\0")) -- readfile() spells NUL "\n", a buffer line "\0"
-      end
-    end
-    lines = (require("slop.core.secrets").redact_lines(r.path, lines, 0))
-    p = { path = r.path, mtime = stat.mtime.sec, size = stat.size, lines = lines }
-    previewed = not big and p or nil
-  end
+  previewed = p.stat.size <= PREVIEW_MAX and p or nil
   return { lines = p.lines, path = r.path, lnum = r.lnum }
 end
 
@@ -180,6 +273,12 @@ end
 ---@param action? string
 local function open(r, action)
   local cmd = ({ vsplit = "vsplit", split = "split", tab = "tabedit" })[action or ""] or "edit"
+  if cmd == "edit" then
+    local ok, err = require("slop.core.util").focus_file_window()
+    if not ok then
+      return log().notify(err or "could not open a file window", vim.log.levels.ERROR)
+    end
+  end
   if vim.fs.normalize(vim.api.nvim_buf_get_name(0), { expand_env = false }) ~= r.path or cmd ~= "edit" then
     -- The path is an argument, never part of an Ex command line: a file name may hold a line break with a command
     -- after it ("x\nlua ..."), and fnameescape() does not stop that line from running.
@@ -206,36 +305,46 @@ function api.list(opts)
   opts = opts or {}
   local root = require("slop.modules.todo.search").root(opts.root)
   local o = vim.tbl_extend("force", opts, { root = root })
-  local search ---@type slop.todo.Search?
-  local closed = false
+  local active ---@type {search?: slop.todo.Search}?
+  local format
+  local function close()
+    if active and active.search then
+      active.search.cancel()
+    end
+    active = nil
+  end
   require("slop.core.ui.picker").pick(function(cb)
-    search = api.search(o, function(results, err)
+    -- fzf-lua resume calls the producer again. Retire the previous search and any unfinished formatting.
+    close()
+    local opening = {}
+    active, format = opening, formatter(root)
+    opening.search = api.search(o, function(results, err)
+      if active ~= opening then
+        return
+      end
       if err then
-        log().notify(err, vim.log.levels.ERROR)
+        search_error(err)
       end
       -- the picker formats every item at once when it gets them: have that done before, a slice at a time
       sliced(#results, function(i)
-        format(results[i], root)
+        format(results[i])
       end, function()
         cb(results)
       end, function()
-        return closed
+        return active ~= opening
       end)
     end)
   end, {
     prompt = "Todo",
-    title = "Todo comments",
+    title = "Todo text matches",
     format = function(r)
-      return format(r, root)
+      return format(r)
     end,
     preview = preview,
     actions = { ["<C-v>"] = "vsplit", ["<C-s>"] = "split", ["<C-t>"] = "tab" },
     on_select = function(r, action)
       -- closed (picked or cancelled): a search that is still running has nobody to report to
-      closed = true
-      if search then
-        search.cancel()
-      end
+      close()
       if r then
         open(r, action)
       end
@@ -248,14 +357,16 @@ end
 ---@return slop.todo.Search?
 function api.qf(opts)
   opts = opts or {}
-  return api.search(opts, function(results, err)
+  local search
+  search = api.search(opts, function(results, err)
     if err then
-      return log().notify(err, vim.log.levels.ERROR)
+      return search_error(err)
     end
     -- the list is made with the first batch and grows by its id (the user may make another one meanwhile): one
     -- setqflist() of tens of thousands of items blocks for a few 100 ms
     local id ---@type integer?
     local batch = {}
+    local shown = display()
     local function flush()
       if not id then
         vim.fn.setqflist({}, " ", { title = "slop todo", items = batch })
@@ -267,7 +378,7 @@ function api.qf(opts)
     end
     sliced(#results, function(i)
       local r = results[i]
-      batch[#batch + 1] = { filename = r.path, lnum = r.lnum, col = r.col, text = vim.trim((shown(r))) }
+      batch[#batch + 1] = { filename = r.path, lnum = r.lnum, col = r.col, text = shown(r) }
       if #batch >= QF_BATCH then
         flush()
       end
@@ -278,8 +389,11 @@ function api.qf(opts)
       elseif opts.open ~= false then
         vim.cmd("botright copen")
       end
+    end, function()
+      return search and search.cancelled
     end)
   end)
+  return search
 end
 
 ---@class slop.todo.JumpOpts
@@ -369,6 +483,8 @@ end
 -- Spec -----------------------------------------------------------------------------------------
 
 local function complete_keywords(lead)
+  local prefix = lead:match("^keywords=") or ""
+  lead = lead:sub(#prefix + 1)
   local names = {}
   local kw = state.kw or keywords.compile(require("slop.config").get("todo"))
   for w in pairs(kw.by_word) do
@@ -378,8 +494,34 @@ local function complete_keywords(lead)
   local head, tail = lead:match("^(.*,)([^,]*)$")
   head, tail = head or "", tail or lead
   return vim.tbl_map(function(n)
-    return head .. n
+    return prefix .. head .. n
   end, require("slop.core.util").complete_prefix(names, tail))
+end
+
+local function complete_search(lead)
+  local names = complete_keywords(lead)
+  vim.list_extend(names, require("slop.core.util").complete_prefix({ "author=", "changed" }, lead))
+  return names
+end
+
+--- Project filters are separate arguments. `keywords=changed` still selects a custom keyword named "changed".
+local function project_command(run)
+  return function(args)
+    local opts = { keywords = {} }
+    for _, arg in ipairs(args) do
+      if arg == "changed" then
+        opts.changed = true
+      elseif vim.startswith(arg, "author=") then
+        opts.author = arg:sub(8)
+        if opts.author == "" then
+          return log().notify("author= needs a name", vim.log.levels.WARN)
+        end
+      else
+        table.insert(opts.keywords, arg)
+      end
+    end
+    run(opts)
+  end
 end
 
 local HL = keywords.highlights
@@ -472,23 +614,19 @@ return {
   teardown = function()
     render().stop()
     pcall(vim.api.nvim_del_augroup_by_name, "slop.todo")
-    state.cfg, state.kw = nil, nil
+    state.cfg, state.kw, previewed = nil, nil, nil
   end,
   commands = {
     list = {
-      desc = "pick a todo of the project [KEYWORDS,...]",
+      desc = "pick a project match [KEYWORDS,...] [author=NAME] [changed]",
       default = true,
-      impl = function(args)
-        api.list({ keywords = args })
-      end,
-      complete = complete_keywords,
+      impl = project_command(api.list),
+      complete = complete_search,
     },
     qf = {
-      desc = "todos of the project in the quickfix list [KEYWORDS,...]",
-      impl = function(args)
-        api.qf({ keywords = args })
-      end,
-      complete = complete_keywords,
+      desc = "project matches in quickfix [KEYWORDS,...] [author=NAME] [changed]",
+      impl = project_command(api.qf),
+      complete = complete_search,
     },
     next = {
       desc = "jump to the next todo [KEYWORDS,...]",

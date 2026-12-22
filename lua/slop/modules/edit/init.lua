@@ -44,22 +44,20 @@ local function get_line(buf, row)
   return api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
 end
 
+local function source_buf(buf)
+  buf = buf and buf ~= 0 and buf or api.nvim_get_current_buf()
+  if require("slop.core.util").buf_valid(buf) then
+    return buf
+  end
+  log().notify("edit: the source buffer is no longer loaded", vim.log.levels.WARN)
+end
+
 --- Region for the current mode: visual selection (exits visual mode) or the enclosing scope.
 ---@param buf integer
 ---@return slop.Range range, boolean linewise
 local function region_from_mode(buf)
-  local util = require("slop.core.util")
-  local mode = vim.fn.mode()
-  if mode:match("^[vV\22]") then
-    local r = util.visual_range(buf)
-    vim.cmd("normal! \27") -- :normal saves/restores pending typeahead (feedkeys "x" would run it in Visual mode)
-    if mode ~= "v" then
-      return { r[1], 0, r[3], #get_line(buf, r[3]) }, true
-    end
-    local linewise = r[2] == 0 and r[4] >= #get_line(buf, r[3])
-    if linewise then
-      r[4] = #get_line(buf, r[3])
-    end
+  local r, linewise = require("slop.core.util").take_visual_region(buf)
+  if r then
     return r, linewise
   end
   local row = api.nvim_win_get_cursor(0)[1] - 1
@@ -81,6 +79,12 @@ local function region_from_mode(buf)
       srow, erow = math.max(0, row - n), math.min(lc - 1, row + n)
     end
   end
+  -- The implicit scope can extend well beyond a short commit message. Explicit selections
+  -- and a cursor inside the verbose diff are refused by the request instead.
+  local limit = require("slop.modules.edit.context").git_limit(buf)
+  if limit and row < limit then
+    erow = math.min(erow, limit - 1)
+  end
   return { srow, 0, erow, #get_line(buf, erow) }, true
 end
 
@@ -101,8 +105,7 @@ local function track(buf, range, linewise)
     end
     taken = true
     if not ok then
-      r = range
-      return r
+      return nil
     end
     r = ui.range(t)
     ui.untrack(t)
@@ -133,9 +136,9 @@ function api_tbl.start(opts)
     return
   end
   opts = opts or {}
-  local buf = opts.buf or api.nvim_get_current_buf()
-  if buf == 0 then
-    buf = api.nvim_get_current_buf()
+  local buf = source_buf(opts.buf)
+  if not buf then
+    return nil
   end
   local range, linewise = opts.range, opts.linewise
   if opts.lines then
@@ -181,7 +184,12 @@ function api_tbl.start(opts)
       log().notify(("preset '%s' has no prompt (set edit.presets.%s.prompt)"):format(pname, pname), vim.log.levels.WARN)
       return nil
     end
-    local route = backend((preset and preset.agent) or opts.agent)
+    local override = (preset and preset.agent) or opts.agent
+    local route = backend(override)
+    if not route.provider then
+      log().notify(require("slop.services.ai.backend").missing, vim.log.levels.WARN)
+      return nil
+    end
     local req = require("slop.modules.edit.request").new({
       buf = buf,
       range = range,
@@ -190,6 +198,9 @@ function api_tbl.start(opts)
       preset = preset,
       agent = route.label,
       backend = route,
+      resolve = function()
+        return backend(override)
+      end,
       cfg = cfg(),
     })
     local ok, err = req:start()
@@ -204,11 +215,16 @@ function api_tbl.start(opts)
   if opts.instruction or (preset and not preset.input) then
     return go(opts.instruction or "", opts.preset)
   end
+  local route = backend((preset and preset.agent) or opts.agent)
+  if not route.provider then
+    log().notify(require("slop.services.ai.backend").missing, vim.log.levels.WARN)
+    return nil
+  end
   local context = require("slop.modules.edit.context")
   local root = context.root(buf)
   local take = track(buf, range, linewise)
   require("slop.core.ui.input").open({
-    title = ("slop edit · %s"):format(backend(opts.agent).label),
+    title = ("slop edit · %s"):format(route.label),
     default = opts.preset and ("#" .. opts.preset .. " ") or nil,
     anchor = { buf = buf, row = range[1], end_row = range[3] },
     history = "edit",
@@ -235,7 +251,11 @@ end
 ---@param opts? slop.edit.StartOpts
 function api_tbl.preset(name, opts)
   opts = vim.tbl_extend("force", {}, opts or {})
-  local buf = opts.buf or api.nvim_get_current_buf()
+  local buf = source_buf(opts.buf)
+  if not buf then
+    return nil
+  end
+  opts.buf = buf
   if not opts.range and not opts.lines then
     opts.range, opts.linewise = region_from_mode(buf)
   end
@@ -302,6 +322,10 @@ end
 
 function api_tbl.pick_agent()
   local names = agent_names()
+  if #names == 0 then
+    log().notify("No named ACP agents. Set ai.agents; see :help slop-edit-agents", vim.log.levels.WARN)
+    return
+  end
   local function chosen(item)
     if item then
       api_tbl.agent(item)
@@ -326,6 +350,23 @@ function api_tbl.requests()
     out[#out + 1] = { id = r.id, buf = r.buf, agent = r.agent, state = r.state, instruction = r:label() }
   end
   return out
+end
+
+--- Pending inline reviews across all buffers, including those started by other modules.
+---@return slop.edit.Review[]
+function api_tbl.reviews()
+  return require("slop.modules.edit.reviews").list()
+end
+
+---@param id integer
+---@return boolean
+function api_tbl.jump_review(id)
+  return require("slop.modules.edit.reviews").jump(id)
+end
+
+---@return slop.picker.Handle?
+function api_tbl.pick_review()
+  return require("slop.modules.edit.reviews").pick()
 end
 
 --- Cancel a request: id, "all", or (nil) the one under the cursor / the only one / a picker.
@@ -355,7 +396,7 @@ function api_tbl.cancel(target)
   local ui = require("slop.modules.edit.ui")
   for _, r in ipairs(running) do
     local rg = r.buf == buf and ui.range(r.track)
-    if rg and row >= rg[1] - 1 and row <= rg[3] + 1 then
+    if rg and row >= rg[1] and row <= rg[3] then
       return r:cancel()
     end
   end
@@ -368,7 +409,7 @@ function api_tbl.cancel(target)
     end
   end
   local function fmt(r)
-    local name = vim.fn.fnamemodify(api.nvim_buf_get_name(r.buf), ":t")
+    local name = api.nvim_buf_is_valid(r.buf) and vim.fn.fnamemodify(api.nvim_buf_get_name(r.buf), ":t") or "[closed]"
     return ("#%d %s:%d %s · %s"):format(r.id, name, (ui.range(r.track) or { 0 })[1] + 1, r.agent, r:label())
   end
   local ok = pcall(function()
@@ -403,13 +444,9 @@ return {
   name = "edit",
   description = "AI edits of a selection, reviewed as an inline diff",
   services = { "ai" },
-  open_keys = { "presets" },
+  open_keys = { "provider", "api", "acp", "agent", "presets" },
   defaults = {
     enabled = true,
-    provider = "acp",
-    api = {},
-    acp = {},
-    agent = "vibe",
     apply = "diff",
     context = "scope",
     surrounding = 50,
@@ -434,7 +471,7 @@ return {
   },
   schema = function(c, check)
     require("slop.services.ai.backend").schema("edit", c, check)
-    check("agent", c.agent, "string")
+    check("agent", c.agent, "string", true)
     check("apply", c.apply, function(v)
       return v == "diff" or v == "auto"
     end, false, "'diff'|'auto'")
@@ -482,6 +519,9 @@ return {
     state.cfg = c
     require("slop.core.events").on(nil, "ConfigChanged", function()
       state.cfg = nil
+      if state.agent and not vim.tbl_contains(agent_names(), state.agent) then
+        state.agent = nil
+      end
     end, { group = require("slop.core.util").augroup("edit") })
   end,
   teardown = function()
@@ -548,6 +588,11 @@ return {
       complete = function(lead)
         return require("slop.core.util").complete_prefix({ "all" }, lead)
       end,
+    },
+    reviews = {
+      desc = "pick a pending inline review across buffers",
+      nargs = 0,
+      impl = api_tbl.pick_review,
     },
     list = {
       desc = "list running edits",

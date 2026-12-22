@@ -330,9 +330,24 @@ function M.staged_diff(opts, cb)
       vim.list_extend(args, opts.paths)
     end
     local function diff(env)
+      -- Git treats a missing GIT_INDEX_FILE as an empty index, successfully reporting every
+      -- tracked file as deleted. A detached editor can lose its lock even during the spawn.
+      local selected = (env and env.GIT_INDEX_FILE) or vim.env.GIT_INDEX_FILE
+      local lock = selected and selected:match("%.lock$") and abs(selected, opts.cwd or M.root(0))
+      local before = lock and uv.fs_stat(lock)
+      local lost = "the commit index lock disappeared or changed; try again"
+      if lock and not before then
+        return cb(nil, lost)
+      end
       M.run(args, { cwd = opts.cwd, env = env }, function(res)
+        if before then
+          local after = uv.fs_stat(lock)
+          if not after or after.dev ~= before.dev or after.ino ~= before.ino or after.size ~= before.size then
+            return cb(nil, lost)
+          end
+        end
         if res.code ~= 0 and env ~= opts.env then
-          return diff(opts.env) -- the lock went away (the commit ended): the default index
+          return diff(opts.env) -- an unreadable but still present candidate: try the ordinary index
         elseif res.code ~= 0 then
           cb(nil, err_of(res, "diff"))
         else
@@ -363,7 +378,10 @@ function M.staged_diff(opts, cb)
       -- there (the raw object still does, `git log` hides it): against the empty tree the whole repository would
       -- look newly added, so only what is staged on top of the commit can be shown.
       M.run({ "cat-file", "commit", "HEAD" }, ro, function(r)
-        local header = r.code == 0 and (r.stdout:match("^(.-)\n\n") or r.stdout) or ""
+        if r.code ~= 0 then
+          return cb(nil, err_of(r, "cat-file"))
+        end
+        local header = r.stdout:match("^(.-)\n\n") or r.stdout
         if not ("\n" .. header):find("\nparent %x+") then
           return empty_tree()
         end
@@ -517,7 +535,9 @@ function M.parent_amend(pid)
         if is_commit then
           for i = 2, #argv do
             local a = argv[i]
-            if #a >= 4 and vim.startswith("--amend", a) then
+            if a == "--" then
+              break -- the remaining arguments name paths (even a file called --amend)
+            elseif #a >= 4 and vim.startswith("--amend", a) then
               return true, true
             end
           end
@@ -627,8 +647,8 @@ end
 ---@field comment_char string
 ---@field first_comment? integer    1-based line of the first comment line above the scissors
 ---@field first_blank? integer      1-based line of the first empty line above the scissors (and above `trailers`)
----@field trailers? {[1]: integer, [2]: integer}  1-based first / last line of the sign-off trailers closing the message
----@field only_trailers boolean     the message is nothing but those trailers (`git commit -s`: nothing written yet)
+---@field trailers? {[1]: integer, [2]: integer}  1-based first / last line of a closing trailer block with a sign-off
+---@field only_trailers boolean     only ...-by and Change-Id trailers (`git commit -s`: nothing written yet)
 ---@field scissors? integer         1-based line of the scissors line
 ---@field diff? string              verbose (`commit -v`) staged diff below the scissors, a/ b/ prefixes
 ---@field diff_error? string        a verbose diff was present but could not be parsed safely
@@ -637,9 +657,39 @@ end
 --- nothing the user wrote. Narrow on purpose: `fix: typo` has the same `Token: value` shape.
 ---@param line string
 ---@return boolean
-local function is_trailer(line)
+local function is_signoff(line)
   local l = line:lower()
   return l:match("^%a[%w%-]*%-by: %S") ~= nil or l:match("^change%-id: %S") ~= nil
+end
+
+--- Keep the whole final trailer paragraph, including references and folded lines adjacent to a sign-off.
+--- In the subject paragraph only the narrow sign-off forms count: never treat `fix: ...` as a trailer.
+local function trailer_start(msg, from, to)
+  local first = to
+  while first > from and msg[first - 1] ~= "" do
+    first = first - 1
+  end
+  local signed, only_signoffs = false, true
+  for i = first, to do
+    if is_signoff(msg[i]) then
+      signed = true
+    elseif
+      first > 1
+      and (
+        msg[i]:match("^[%w%-]+:%s*%S")
+        or msg[i]:match("^%(cherry picked from commit %x+%)$")
+        or (i > first and msg[i]:match("^%s"))
+      )
+    then
+      -- `git commit -s --trailer ...` can have a leading blank line instead of a subject.
+      only_signoffs = false
+    else
+      return nil
+    end
+  end
+  if signed then
+    return first, first == from and only_signoffs
+  end
 end
 
 local function scissors_prefix(line)
@@ -648,37 +698,49 @@ local function scissors_prefix(line)
   )
 end
 
---- Normalise a verbose diff's prefixes (mnemonic c/ i/ w/ o/ …) to a/ b/. Returns nil + error when a
---- file header cannot be read (e.g. diff.noprefix), so callers never hand redact_diff unknown paths.
+--- Normalize a/ -> b/ and commit -> index (c/ -> i/) for comparison only. Configured prefixes
+--- such as a/x/ and b/x/ look like a real directory. Never infer a file's policy from these paths.
 ---@param lines string[]
 ---@return string? diff, string? err
 local function normalise_diff(lines)
-  local out, in_hunk, files = {}, false, 0
+  local out, in_hunk = {}, false
+  local src, dst, path
   for _, l in ipairs(lines) do
     if vim.startswith(l, "diff --git ") then
       in_hunk = false
-      local p1, p2 = l:match("^diff %-%-git %l/(.-) %l/(.+)$")
-      if not p1 then
-        return nil, "unrecognised diff header: " .. l
+      local a, p1, b, p2 = l:match("^diff %-%-git ([ac]/)(.-) ([bi]/)(.+)$")
+      if
+        not a
+        or (a == "a/" and b ~= "b/")
+        or (a == "c/" and b ~= "i/")
+        or (src and a ~= src)
+        or p1 ~= p2
+        or p1:find('["%c]')
+        or p1:find(" [bi]/")
+        or p1:sub(1, 1) == "/"
+        or ("/" .. p1 .. "/"):find("/%.%.?/")
+      then
+        return nil, "unrecognised diff header"
       end
-      files = files + 1
-      l = ("diff --git a/%s b/%s"):format(p1, p2)
+      src, dst, path = a, b, p1
+      l = ("diff --git a/%s b/%s"):format(path, path)
+    elseif l:match("^rename ") or l:match("^copy ") or l:match("^diff ") then
+      return nil, "ambiguous verbose diff"
     elseif not in_hunk and vim.startswith(l, "@@") then
       in_hunk = true
-    elseif not in_hunk then -- file header lines (content lines are kept verbatim)
-      local p = l:match("^%-%-%- %l/(.*)$")
-      if p then
-        l = "--- a/" .. p
-      else
-        p = l:match("^%+%+%+ %l/(.*)$")
-        if p then
-          l = "+++ b/" .. p
+    elseif not in_hunk and (vim.startswith(l, "--- ") or vim.startswith(l, "+++ ")) then
+      local old = l:sub(1, 1) == "-"
+      local name = l:sub(5):gsub("\t$", "") -- git adds a tab after a path containing a space
+      if name ~= "/dev/null" then
+        if name ~= (old and src or dst) .. path then
+          return nil, "inconsistent verbose diff paths"
         end
+        l = (old and "--- a/" or "+++ b/") .. l:sub(7)
       end
     end
     out[#out + 1] = l
   end
-  if files == 0 then
+  if not path then
     return nil, "no diff found below the scissors line"
   end
   return table.concat(out, "\n") .. "\n"
@@ -723,14 +785,12 @@ function M.parse_commit_buffer(lines, opts)
   end
   res.message = vim.list_slice(msg, from, to)
   res.empty = to < from
-  -- the block of sign-off trailers that closes the message (after a blank line, or the whole message)
-  local t = to + 1
-  while t > from and is_trailer(msg[t - 1]) do
-    t = t - 1
-  end
-  if t <= to and (t == from or msg[t - 1] == "") then
-    res.trailers = { at[t], at[to] }
-    res.only_trailers = t == from
+  if not res.empty then
+    local t, only = trailer_start(msg, from, to)
+    if t then
+      res.trailers = { at[t], at[to] }
+      res.only_trailers = only
+    end
   end
   for i = 1, res.trailers and res.trailers[1] - 1 or last do
     if lines[i] == "" then
@@ -740,8 +800,13 @@ function M.parse_commit_buffer(lines, opts)
   end
   if scissors and opts.diff ~= false then
     local start
+    local unstaged = cc .. " " .. ("-"):rep(50)
     for i = scissors + 1, #lines do
-      if vim.startswith(lines[i], "diff --git ") then
+      if lines[i] == unstaged then
+        -- `git commit -vv --allow-empty` may have only the second section (in any locale).
+        res.diff_error = "only an unstaged section below the scissors"
+        break
+      elseif vim.startswith(lines[i], "diff --git ") then
         start = i
         break
       end

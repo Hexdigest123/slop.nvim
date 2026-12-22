@@ -1,7 +1,7 @@
 --- rest: run .http requests from anywhere in the project (picker, chaining, cookie jar, AI gen/fix).
 --- Replaces rest.nvim (ideas only; no code taken from it). OWNER: rest.
 ---
---- Files: discover (file walk + parse cache), parser (pure), vars (expansion), env (env files), chain (deps),
+--- Files: discover (file walk + parse cache), parser, vars (expansion), env, chain (deps), plan (preflight),
 --- runner (curl), view (result buffer), history (persisted MRU/env/last), api (orchestration), ai (gen/fix).
 --- Everything is required lazily so that this spec stays cheap to load.
 local function A()
@@ -17,6 +17,9 @@ local api = {
   end,
   pick = function()
     A().pick()
+  end,
+  plan = function(name)
+    return A().plan(name)
   end,
   last = function()
     A().last()
@@ -47,6 +50,16 @@ local api = {
   end,
 }
 
+-- A caller can retain `local rest = require("slop").rest` across a disable.
+for name, action in pairs(api) do
+  api[name] = function(...)
+    if not require("slop.core.registry").is_loaded("rest") then
+      return nil, "rest is disabled"
+    end
+    return action(...)
+  end
+end
+
 local GEN_MODES = { "desc", "code", "openapi" }
 
 --- Validator: a table whose keys are strings and whose values pass `ok`.
@@ -70,6 +83,17 @@ end
 local function setup(cfg)
   local util = require("slop.core.util")
   local group = util.augroup("rest")
+  vim.api.nvim_create_autocmd("User", {
+    group = group,
+    pattern = "SlopConfigChanged",
+    desc = "slop: cancel pending REST AI actions when AI is disabled",
+    callback = function()
+      local ai = package.loaded["slop.modules.rest.ai"]
+      if ai and not require("slop.config").ai_enabled() then
+        ai.teardown()
+      end
+    end,
+  })
   vim.filetype.add({ extension = { rest = "http" } })
   local pattern = {}
   for _, e in ipairs(cfg.extensions) do
@@ -99,6 +123,40 @@ local function setup(cfg)
       A().lint(b)
     end
   end
+end
+
+local function teardown()
+  pcall(vim.api.nvim_del_augroup_by_name, "slop.rest")
+  for _, name in ipairs({ "api", "ai", "view", "discover", "history" }) do
+    local mod = package.loaded["slop.modules.rest." .. name]
+    local stop = mod and (mod.teardown or mod.reset)
+    if stop then
+      stop()
+    end
+  end
+  -- The registry removes global mappings; release our buffer-local run key as well.
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) then
+      for _, m in ipairs(vim.api.nvim_buf_get_keymap(b, "n")) do
+        if m.desc == "slop: run request under cursor" and m.callback then
+          pcall(vim.keymap.del, "n", m.lhs, { buf = b })
+        end
+      end
+    end
+  end
+end
+
+local function complete_request(lead)
+  local ok, reqs = pcall(function()
+    return require("slop.modules.rest.discover").requests(A().root())
+  end)
+  local names = {}
+  for _, r in ipairs(ok and reqs or {}) do
+    if r.name and not r.name:find("%s") then
+      names[#names + 1] = r.name
+    end
+  end
+  return require("slop.core.util").complete_prefix(require("slop.core.util").uniq(names), lead)
 end
 
 local function health()
@@ -148,10 +206,7 @@ return {
   description = "HTTP client for .http files across the project",
   defaults = {
     enabled = true,
-    provider = "api",
-    api = {},
-    acp = {},
-    ai = { provider = "api", api = {}, acp = {}, target = "requests.http", backend = "chat", agent = "vibe" },
+    ai = { target = "requests.http" },
     env_file = ".env", -- nearest file of this name feeds {{VAR}} (false disables)
     process_env = true, -- plain {{VAR}} falls back to the process environment
     cookies = true,
@@ -176,7 +231,18 @@ return {
       run_cursor = "<CR>", -- http buffers only
     },
   },
-  open_keys = { "headers", "dynamic" },
+  open_keys = {
+    "headers",
+    "dynamic",
+    "provider",
+    "api",
+    "acp",
+    "ai.provider",
+    "ai.api",
+    "ai.acp",
+    "ai.backend",
+    "ai.agent",
+  },
   schema = function(cfg, check)
     if require("slop.config").ai_enabled() then
       local backend = require("slop.services.ai.backend")
@@ -186,8 +252,8 @@ return {
         backend.schema("rest", cfg.ai, check, "ai.")
         check("ai.backend", cfg.ai.backend, function(v)
           return v == "chat" or v == "acp"
-        end, false, "'chat'|'acp'")
-        check("ai.agent", cfg.ai.agent, "string")
+        end, true, "'chat'|'acp'")
+        check("ai.agent", cfg.ai.agent, "string", true)
         check("ai.target", cfg.ai.target, "string")
       end
     end
@@ -222,6 +288,7 @@ return {
     check("result.size", cfg.result.size, "number")
   end,
   setup = setup,
+  teardown = teardown,
   commands = {
     pick = {
       desc = "pick a request (whole project)",
@@ -235,18 +302,14 @@ return {
       impl = function(args)
         A().run_cmd(args[1])
       end,
-      complete = function(lead)
-        local ok, reqs = pcall(function()
-          return require("slop.modules.rest.discover").requests(require("slop.core.project").root())
-        end)
-        local names = {}
-        for _, r in ipairs(ok and reqs or {}) do
-          if r.name and not r.name:find("%s") then
-            names[#names + 1] = r.name
-          end
-        end
-        return require("slop.core.util").complete_prefix(require("slop.core.util").uniq(names), lead)
+      complete = complete_request,
+    },
+    plan = {
+      desc = "plan [name]: preview dependencies without sending",
+      impl = function(args)
+        A().plan_cmd(args[1])
       end,
+      complete = complete_request,
     },
     last = {
       desc = "rerun the last request",
@@ -261,7 +324,7 @@ return {
       end,
       complete = function(lead)
         local ok, names = pcall(function()
-          local root = require("slop.core.project").root()
+          local root = A().root()
           local d = require("slop.modules.rest.discover").get(root)
           return require("slop.modules.rest.env").names(d.env_files)
         end)
@@ -269,7 +332,7 @@ return {
       end,
     },
     cookies = {
-      desc = "cookies [clear]: open or clear the cookie jar",
+      desc = "cookies [clear]: open or clear the selected environment's cookie jar",
       impl = function(args)
         if args[1] == "clear" then
           A().clear_cookies()

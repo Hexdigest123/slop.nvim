@@ -24,6 +24,7 @@ local vars = require("slop.modules.rest.vars")
 ---@field insecure? boolean
 ---@field headers? table<string, string>  default headers (added when absent)
 ---@field read_file? fun(path: string): string?
+---@field preview? boolean  keep a partial target for display even if expansion fails
 
 local function encode_url(url)
   return (url:gsub(" ", "%%20"))
@@ -75,9 +76,11 @@ function M.resolve(req, opts)
     headers[#headers + 1] = { name, value }
     has[name:lower()] = value
   end
-  for name, value in pairs(opts.headers or {}) do
+  local defaults = vim.tbl_keys(opts.headers or {})
+  table.sort(defaults)
+  for _, name in ipairs(defaults) do
     if not has[name:lower()] then
-      headers[#headers + 1] = { name, exp(value) }
+      headers[#headers + 1] = { name, exp(opts.headers[name]) }
       has[name:lower()] = headers[#headers][2]
     end
   end
@@ -117,15 +120,15 @@ function M.resolve(req, opts)
     end
   end
 
-  if #missing > 0 then
+  if #missing > 0 and not opts.preview then
     return nil, vars.unresolved_message(missing), missing
   end
   local meta = req.meta or {}
   local jar = opts.cookie_jar
-  if meta.no_cookie_jar then
+  if meta.no_cookie_jar or has.cookie then
     jar = nil
   end
-  return {
+  local resolved = {
     method = req.method,
     url = encode_url(url),
     version = req.version,
@@ -136,6 +139,10 @@ function M.resolve(req, opts)
     cookie_jar = jar or nil,
     insecure = opts.insecure,
   }
+  if #missing > 0 then
+    return resolved, vars.unresolved_message(missing), missing
+  end
+  return resolved
 end
 
 local follow_flag ---@type string?
@@ -202,9 +209,9 @@ function M.build_args(r, files, opts)
     vim.list_extend(args, { "--max-time", ("%g"):format(r.timeout / 1000) })
   end
   local jar = opts and opts.jar or r.cookie_jar
-  if jar then
+  if jar and not has_cookie then
     -- curl takes a -b argument with "=" in it as cookie DATA ("name=value"), not as a file: it would be sent
-    if not has_cookie and not jar:find("=", 1, true) then
+    if not jar:find("=", 1, true) then
       vim.list_extend(args, { "-b", jar })
     end
     vim.list_extend(args, { "-c", jar })
@@ -227,10 +234,12 @@ function M.build_args(r, files, opts)
   return args, stdin
 end
 
---- Pure: the final hop of a `curl -D` dump -> status, reason, version, headers.
+--- The final hop of a `curl -D` dump -> status, reason, version, headers.
+--- Record cookie changes from *every* hop separately; only final headers belong in the response.
 ---@param text string
+---@param cookies? table<string, table>  name -> hash and status of the hop that set the cookie
 ---@return integer status, string? reason, string? version, {[1]: string, [2]: string}[] headers
-function M.parse_headers(text)
+function M.parse_headers(text, cookies)
   local blocks, cur = {}, nil
   for line in ((text or ""):gsub("\r", "") .. "\n"):gmatch("(.-)\n") do
     if line:match("^HTTP/") then
@@ -240,6 +249,15 @@ function M.parse_headers(text)
       local n, v = line:match("^([^:]+):%s*(.-)%s*$")
       if n then
         cur.headers[#cur.headers + 1] = { n, v }
+        if cookies and n:lower() == "set-cookie" then
+          local name, value = v:match("^([^=;%s]+)%s*=%s*([^;]*)")
+          if name then
+            cookies[name] = {
+              digest = vim.fn.sha256(vim.trim(value)),
+              status = tonumber(cur.status:match("^HTTP/%S+%s+(%d+)")),
+            }
+          end
+        end
       end
     end
   end
@@ -287,12 +305,18 @@ M.REASONS = {
 --- anything of the request's own response did (the 302 of a redirect to a dead host, a body cut off half-way): it
 --- is there to be looked at, it is no successful response.
 ---@param r slop.rest.Resolved
----@param on_done fun(res: slop.rest.Response?, err: slop.rest.RunError?)
+---@param on_done fun(res: slop.rest.Response?, err: slop.rest.RunError?, cookies?: table<string,table>)
 ---@return slop.rest.RunHandle
 function M.execute(r, on_done)
   local base = vim.fn.tempname()
   local files = { headers = base .. ".h", body = base .. ".b" }
   local jar, cwd = r.cookie_jar, nil
+  for _, h in ipairs(r.headers) do
+    if h[1]:lower() == "cookie" then
+      jar = nil
+      break
+    end
+  end
   if jar and jar:find("=", 1, true) then
     -- (see build_args(): "=" makes a -b argument cookie data) the jar is named relative to its own directory
     cwd, jar = vim.fs.dirname(jar), vim.fs.basename(jar)
@@ -316,7 +340,7 @@ function M.execute(r, on_done)
         return
       end
       done = true
-      local jar_stat = r.cookie_jar and vim.uv.fs_lstat(r.cookie_jar)
+      local jar_stat = jar and vim.uv.fs_lstat(r.cookie_jar)
       if jar_stat and jar_stat.type == "file" then
         -- curl writes the jar with the umask (usually 0644): session cookies stay private (never through a
         -- symbolic link: chmod follows it)
@@ -334,7 +358,8 @@ function M.execute(r, on_done)
         local msg = ("curl was killed by signal %d"):format(signal)
         return on_done(nil, { kind = "curl", message = msg, code = code })
       end
-      local status, reason, version, headers = M.parse_headers(hdr)
+      local cookies = jar and {} or nil
+      local status, reason, version, headers = M.parse_headers(hdr, cookies)
       local failure ---@type slop.rest.RunError?
       if code ~= 0 then
         -- a status line in the dump does not make a failed transfer a response ("✓ 302 Found" for a redirect
@@ -370,7 +395,7 @@ function M.execute(r, on_done)
         size = tonumber(meta.size_download) or #body,
         content_type = type(ctype) == "string" and ctype or nil,
         url = type(meta.url_effective) == "string" and meta.url_effective or r.url,
-      }, failure)
+      }, failure, cookies)
     end,
   })
   return {

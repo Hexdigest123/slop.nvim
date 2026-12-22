@@ -55,6 +55,26 @@ describe("rest module", function()
         res.send(200, vim.json.encode({ auth = req.headers.authorization or "none", cookie = req.headers.cookie }), {
           ["Content-Type"] = "application/json; charset=utf-8",
         })
+      elseif req.path:match("^/as/") then
+        res.send(200, "ok", { ["Set-Cookie"] = "sid=" .. req.path:sub(5) .. "; Path=/" })
+      elseif req.path == "/rotate/create" then
+        res.send(303, "", { Location = "/rotate/result", ["Set-Cookie"] = "sid=rotated; Path=/; HttpOnly" })
+      elseif req.path == "/rotate/result" then
+        res.json(200, { id = 7 })
+      elseif req.path == "/rotate/fail/7" then
+        res.send(500, "try later", { ["Set-Cookie"] = "sid=error" .. #srv.requests .. "; Path=/; HttpOnly" })
+      elseif req.path == "/consume" then
+        res.send(200, "ok", { ["Set-Cookie"] = "nonce=; Path=/; Max-Age=0" })
+      elseif req.path:match("^/chain/") then
+        local name = req.path:match("^/chain/(.+)")
+        local value = tostring(#srv.requests)
+        local cookie = name .. "=" .. value .. "; Path=/"
+        if name == "me" then
+          cookie = "sid=admin; Path=/; HttpOnly; Max-Age=" .. (3600 + #srv.requests)
+        elseif name:match("^sticky") then
+          cookie = "AWSALB=" .. value .. "; Path=/; Max-Age=3600"
+        end
+        res.send(200, vim.json.encode({ id = value, cookie = req.headers.cookie }), { ["Set-Cookie"] = cookie })
       elseif req.path == "/fail" then
         res.send(500, "boom", { ["Content-Type"] = "text/plain" })
       elseif req.path == "/auth" then
@@ -191,8 +211,8 @@ describe("rest module", function()
     assert.equal("Bearer tok-bob", body.auth)
     assert.equal("sid=s1", body.cookie)
     -- jar lives in the project state dir, which is gitignored
-    assert.truthy(vim.uv.fs_stat(root .. "/.nvim/state/rest/cookies.txt"))
-    assert.matches("state/", h.read(root .. "/.nvim/.gitignore"))
+    assert.truthy(vim.uv.fs_stat(root .. "/.nvim/state/rest/cookies-none.txt"))
+    assert.equal("*\n", h.read(root .. "/.nvim/state/.gitignore"))
     -- second run: login response is in memory, only /me is sent
     run_and_wait(function()
       rest.run_cursor()
@@ -398,7 +418,7 @@ describe("rest module", function()
     rest.pick()
     local prompt = vim.api.nvim_get_current_buf()
     vim.api.nvim_buf_set_lines(prompt, 0, -1, false, { "beta" })
-    vim.api.nvim_exec_autocmds("TextChangedI", { buf = prompt })
+    vim.api.nvim_exec_autocmds("TextChangedI", { buffer = prompt })
     run_and_wait(function()
       h.feed("<CR>")
     end)
@@ -443,9 +463,9 @@ describe("rest module", function()
     assert.equal("/login", srv.requests[1].path)
     local spec = require("slop.core.registry").spec("rest")
     assert.are.same({ "named" }, spec.commands.run.complete("na", {}))
-    assert.truthy(vim.uv.fs_stat(root .. "/.nvim/state/rest/cookies.txt"))
+    assert.truthy(vim.uv.fs_stat(root .. "/.nvim/state/rest/cookies-none.txt"))
     vim.cmd("Slop rest cookies clear")
-    assert.falsy(vim.uv.fs_stat(root .. "/.nvim/state/rest/cookies.txt"))
+    assert.falsy(vim.uv.fs_stat(root .. "/.nvim/state/rest/cookies-none.txt"))
   end)
 
   it(":Slop rest run <name> in a non-http buffer does not run request-like lines of that buffer", function()
@@ -541,7 +561,13 @@ describe("rest module", function()
     assert.equal(1, #srv.requests)
     -- the password is fixed: the failed response must not count as "auth already ran"
     vim.api.nvim_buf_set_lines(0, 0, 1, false, { "@pw = right" })
+    local select = vim.ui.select
+    vim.ui.select = function(items, opts, cb)
+      assert.matches("POST auth", opts.prompt)
+      cb(items[2])
+    end
     run()
+    vim.ui.select = select
     assert.is_nil(entry.err)
     assert.are.same({ "/auth", "/auth", "/me" }, {
       srv.requests[1].path,
@@ -586,7 +612,7 @@ describe("rest module", function()
     end)
     local dir = root .. "/.nvim/state/rest"
     assert.equal(448, vim.uv.fs_stat(dir).mode % 512)
-    assert.equal(384, vim.uv.fs_stat(dir .. "/cookies.txt").mode % 512)
+    assert.equal(384, vim.uv.fs_stat(dir .. "/cookies-none.txt").mode % 512)
     assert.equal(384, vim.uv.fs_stat(dir .. "/history.json").mode % 512)
   end)
 
@@ -866,11 +892,292 @@ describe("rest module", function()
     }
   end
 
+  it("reuses explicit login and csrf when a target rolls the session expiry and curl reorders the jar", function()
+    local text = table.concat({
+      "@base = " .. srv.url,
+      "### login",
+      "POST {{base}}/as/admin",
+      "### csrf",
+      "GET {{base}}/chain/csrf",
+      "### me",
+      "# @depends login, csrf",
+      "GET {{base}}/chain/me",
+      "### customer",
+      "POST {{base}}/as/customer",
+    }, "\n")
+    vim.cmd.edit(http_file("multi.http", text))
+    run_named("login")
+    for _ = 1, 4 do
+      local e = run_named("me")
+      assert.is_nil(e.err)
+      local cookie = vim.json.decode(e.res.body).cookie
+      assert.matches("sid=admin", cookie)
+      assert.matches("csrf=2", cookie)
+      local lines = rest.plan("me")
+      assert.matches("cached", lines[1])
+      assert.matches("cached", lines[2])
+    end
+    assert.same({
+      "POST /as/admin",
+      "GET /chain/csrf",
+      "GET /chain/me",
+      "GET /chain/me",
+      "GET /chain/me",
+      "GET /chain/me",
+    }, sent())
+    run_named("customer")
+    assert.matches("repeat write", rest.plan("me")[1])
+    local original = vim.ui.select
+    local prompt
+    vim.ui.select = function(_, opts, cb)
+      prompt = opts.prompt
+      cb("Cancel")
+    end
+    rest.run("me")
+    vim.ui.select = original
+    assert.matches("POST login", prompt)
+    assert.equal(7, #srv.requests)
+    run_named("login")
+    -- Setting the same value again must retain ownership even without a jar diff.
+    run_named("login")
+    run_named("customer")
+    assert.matches("repeat write", rest.plan("me")[1])
+    run_named("login")
+    local path = require("slop.modules.rest.history").cookie_file(root, nil)
+    assert(os.remove(path))
+    assert.matches("repeat write", rest.plan("me")[1])
+  end)
+
+  it("rotating a sticky cookie on every hop never blocks a target or repeats the create", function()
+    local text = table.concat({
+      "@base = " .. srv.url,
+      "### login",
+      "POST {{base}}/chain/sticky-login",
+      "### create",
+      "# @depends login",
+      "POST {{base}}/chain/sticky-create",
+      "### show",
+      "# @depends login",
+      "GET {{base}}/chain/sticky-show/{{create.response.body.$.id}}",
+      "### health",
+      "GET {{base}}/chain/sticky-health",
+    }, "\n")
+    vim.cmd.edit(http_file("sticky.http", text))
+    run_named("login")
+    for i = 1, 3 do
+      if i == 2 then
+        run_named("health")
+      end
+      local e = run_named("show")
+      assert.is_nil(e.err)
+      assert.equal("show", e.req.name)
+      local lines = rest.plan("show")
+      assert.matches("cached", lines[1])
+      assert.matches("cached", lines[2])
+    end
+    assert.same({
+      "POST /chain/sticky-login",
+      "POST /chain/sticky-create",
+      "GET /chain/sticky-show/2",
+      "GET /chain/sticky-health",
+      "GET /chain/sticky-show/2",
+      "GET /chain/sticky-show/2",
+    }, sent())
+  end)
+
+  it("observes redirect-only and 500 session rotations without repeating either POST", function()
+    local text = table.concat({
+      "@base = " .. srv.url,
+      "### login",
+      "POST {{base}}/as/admin",
+      "### create",
+      "# @depends login",
+      "POST {{base}}/rotate/create",
+      "",
+      "{}",
+      "### show",
+      "# @depends login",
+      "GET {{base}}/rotate/fail/{{create.response.body.$.id}}",
+    }, "\n")
+    vim.cmd.edit(http_file("redirect.http", text))
+    run_named("login")
+    for _ = 1, 3 do
+      local e = run_named("show")
+      assert.equal("show", e.req.name, e.err)
+      assert.equal(500, e.res.status)
+      local lines = rest.plan("show")
+      assert.matches("cached", lines[1])
+      assert.matches("cached", lines[2])
+    end
+    assert.same({
+      "POST /as/admin",
+      "POST /rotate/create",
+      "GET /rotate/result",
+      "GET /rotate/fail/7",
+      "GET /rotate/fail/7",
+      "GET /rotate/fail/7",
+    }, sent())
+    assert.equal("sid=rotated", srv.requests[4].headers.cookie)
+    assert.equal("sid=error4", srv.requests[5].headers.cookie)
+    assert.equal("sid=error5", srv.requests[6].headers.cookie)
+  end)
+
+  it("allows a login to consume the nonce of an earlier dependency", function()
+    local text = table.concat({
+      "@base = " .. srv.url,
+      "### nonce",
+      "GET {{base}}/chain/nonce",
+      "### login",
+      "POST {{base}}/consume",
+      "### me",
+      "# @depends nonce, login",
+      "GET {{base}}/me",
+    }, "\n")
+    vim.cmd.edit(http_file("consume.http", text))
+    for _ = 1, 3 do
+      assert.is_nil(run_named("me").err)
+    end
+    assert.matches("nonce=1", srv.requests[2].headers.cookie)
+    assert.same({ "GET /chain/nonce", "POST /consume", "GET /me", "GET /me", "GET /me" }, sent())
+  end)
+
+  it("keeps an admin-created ID usable by the customer without reusing the admin login afterwards", function()
+    local text = table.concat({
+      "@base = " .. srv.url,
+      "### loginAdmin",
+      "POST {{base}}/as/admin",
+      "### loginCustomer",
+      "POST {{base}}/as/customer",
+      "### createAsAdmin",
+      "# @depends loginAdmin",
+      "POST {{base}}/echo/create",
+      "### readAsCustomer",
+      "# @depends createAsAdmin, loginCustomer",
+      "GET {{base}}{{createAsAdmin.response.body.$.path}}",
+      "### adminPage",
+      "# @depends loginAdmin",
+      "GET {{base}}/me",
+    }, "\n")
+    vim.cmd.edit(http_file("roles.http", text))
+    assert.is_nil(run_named("readAsCustomer").err)
+    assert.equal("sid=admin", srv.requests[2].headers.cookie)
+    assert.equal("sid=customer", srv.requests[4].headers.cookie)
+    assert.matches("repeat write", rest.plan("adminPage")[1])
+    -- If the customer login is already cached, an earlier admin login will displace it.
+    -- Include it in the confirmation before either write is sent.
+    assert.matches("repeat write", rest.plan("readAsCustomer")[3])
+    local choose = vim.ui.select
+    local prompted
+    vim.ui.select = function(_, opts, cb)
+      prompted = opts.prompt
+      cb("Cancel")
+    end
+    rest.run("readAsCustomer")
+    local mixed = prompted
+    rest.run("adminPage")
+    vim.ui.select = choose
+    assert.matches("POST loginCustomer", mixed)
+    assert.matches("POST loginAdmin", prompted)
+    assert.equal(4, #srv.requests)
+    run_named("loginAdmin")
+    assert.equal("sid=admin", vim.json.decode(run_named("adminPage").res.body).cookie)
+  end)
+
+  it("binds a cached write to the session it used and ignores unrelated jar entries", function()
+    local text = table.concat({
+      "@base = " .. srv.url,
+      "### admin",
+      "POST {{base}}/as/admin",
+      "### customer",
+      "POST {{base}}/as/customer",
+      "### create",
+      "POST {{base}}/echo/create",
+      "### show",
+      "GET {{base}}{{create.response.body.$.path}}",
+    }, "\n")
+    vim.cmd.edit(http_file("session.http", text))
+    run_named("admin")
+    local jar = require("slop.modules.rest.history").cookie_file(root, nil)
+    local original = h.read(jar)
+    local function extra(value)
+      local entries = {
+        "elsewhere.test\tFALSE\t/\tFALSE\t0\tsid\t" .. value,
+        "127.0.0.1\tFALSE\t/other\tFALSE\t0\tsid\t" .. value,
+        "127.0.0.1\tFALSE\t/\tFALSE\t0\tanalytics\t" .. value,
+      }
+      h.write(jar, original .. table.concat(entries, "\n") .. "\n")
+    end
+    extra("one")
+    run_named("create")
+    assert.matches("sid=admin", srv.requests[2].headers.cookie)
+    assert.matches("analytics=one", srv.requests[2].headers.cookie)
+    extra("two")
+    assert.matches("cached", rest.plan("show")[1])
+    assert.is_nil(run_named("show").err)
+    run_named("customer")
+    assert.matches("repeat write", rest.plan("show")[1])
+  end)
+
+  it("isolates cookie jars per environment; manual headers and failures leave sessions alone", function()
+    h.write(root .. "/http-client.env.json", '{"admin":{"who":"admin"},"customer":{"who":"customer"}}')
+    local legacy = root .. "/.nvim/state/rest/cookies.txt"
+    h.write(legacy, "# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tsid\tlegacy\n")
+    vim.cmd.edit(http_file(
+      "jar.http",
+      table.concat({
+        "### login",
+        "POST " .. srv.url .. "/as/{{who}}",
+        "### me",
+        "GET " .. srv.url .. "/me",
+        "### manual",
+        "GET " .. srv.url .. "/as/other",
+        "cOoKie: sid=manual",
+        "### down",
+        "GET http://127.0.0.1:1/",
+        "Cookie: sid=offline",
+      }, "\n")
+    ))
+    local hist = require("slop.modules.rest.history")
+    local function who()
+      return vim.json.decode(run_named("me").res.body).cookie
+    end
+    rest.env("admin")
+    assert.is_nil(who())
+    run_named("login")
+    assert.equal("sid=admin", who())
+    local admin = assert(hist.cookie_file(root, "admin"))
+    local before = h.read(admin)
+    rest.env("customer")
+    assert.is_nil(who())
+    run_named("login")
+    assert.equal("sid=customer", who())
+    local customer = assert(hist.cookie_file(root, "customer"))
+    assert.not_equal(admin, customer)
+    rest.env("admin")
+    assert.is_nil(run_named("manual").resolved.cookie_jar)
+    assert.equal("sid=manual", srv.requests[#srv.requests].headers.cookie)
+    assert.truthy(run_named("down").err)
+    assert.equal(before, h.read(admin))
+    assert.equal("sid=admin", who())
+    vim.cmd("Slop rest cookies")
+    assert.equal(admin, vim.api.nvim_buf_get_name(0))
+    vim.cmd.close()
+    vim.cmd("Slop rest cookies clear")
+    assert.is_nil(vim.uv.fs_stat(admin))
+    assert.truthy(vim.uv.fs_stat(customer))
+    assert.matches("legacy", h.read(legacy))
+    rest.env("customer")
+    assert.equal("sid=customer", who())
+  end)
+
   it("isolates chain results by environment and keeps a running chain on one selection", function()
-    h.write(root .. "/http-client.env.json", vim.json.encode({
-      dev = { base = srv.url .. "/dev" },
-      prod = { base = srv.url .. "/prod" },
-    }))
+    h.write(
+      root .. "/http-client.env.json",
+      vim.json.encode({
+        dev = { base = srv.url .. "/dev" },
+        prod = { base = srv.url .. "/prod" },
+      })
+    )
     vim.cmd.edit(http_file("api.http", table.concat(login_chain("{{base}}"), "\n")))
     rest.env("dev")
     local events = require("slop.core.events")
@@ -1043,7 +1350,7 @@ describe("rest module", function()
     h.write(victim, "ssh-ed25519 AAAA user@host\n")
     vim.uv.fs_chmod(victim, 420) -- 0644
     vim.fn.mkdir(root .. "/.nvim/state/rest", "p")
-    vim.uv.fs_symlink(victim, root .. "/.nvim/state/rest/cookies.txt")
+    vim.uv.fs_symlink(victim, root .. "/.nvim/state/rest/cookies-none.txt")
     local f = http_file("c.http", ('POST %s/login\n\n{"user": "c"}'):format(srv.url))
     vim.cmd.edit(f)
     run_and_wait(function()
@@ -1053,7 +1360,7 @@ describe("rest module", function()
     -- emptied the link's target)
     assert.equal("ssh-ed25519 AAAA user@host\n", h.read(victim))
     assert.equal(420, vim.uv.fs_stat(victim).mode % 512)
-    local jar = root .. "/.nvim/state/rest/cookies.txt"
+    local jar = root .. "/.nvim/state/rest/cookies-none.txt"
     assert.equal("file", vim.uv.fs_lstat(jar).type)
     assert.truthy(h.read(jar):find("s1", 1, true))
     -- a link to a directory: chmod 0600 through it made that directory unusable
@@ -1084,7 +1391,7 @@ describe("rest module", function()
     end)
     assert.equal(2, #srv.requests) -- (requests still run)
     assert.equal('{"mine": true}\n', h.read(elsewhere .. "/history.json"))
-    assert.is_nil(vim.uv.fs_stat(elsewhere .. "/cookies.txt"))
+    assert.is_nil(vim.uv.fs_stat(elsewhere .. "/cookies-none.txt"))
     assert.equal(493, vim.uv.fs_stat(elsewhere).mode % 512)
     local warned = vim.tbl_filter(function(n)
       return n.msg:find("cannot create the state folder", 1, true) ~= nil
@@ -1158,11 +1465,17 @@ describe("rest module", function()
     assert.falsy(vim.wo[win].winbar:find("✓", 1, true))
     assert.equal(e, select(2, api.results())) -- `fix` can work on it
     assert.is_nil(api.response(e.req, root)) -- nothing to chain from
-    -- as a dependency: the target is not sent with an unresolved token, the cause is named, login runs again
+    -- as a dependency: a repeat POST needs confirmation and the target cannot use a partial response
+    local choose = vim.ui.select
+    vim.ui.select = function(items, opts, cb)
+      assert.matches("POST login", opts.prompt)
+      cb(items[2])
+    end
     for _ = 1, 2 do
       e = run(10)
       assert.matches("^dependency 'login' failed: .*onnect", e.err)
     end
+    vim.ui.select = choose
     assert.are.same({ "/moved", "/moved", "/moved" }, {
       srv.requests[1].path,
       srv.requests[2].path,

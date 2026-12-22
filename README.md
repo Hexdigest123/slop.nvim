@@ -2,26 +2,44 @@
 
 My fun plugin where I just add slop features instead of relying on unmaintained third-party plugins.
 
-> [!WARNING]
-> **The shipped Mistral `codestral-latest` defaults stop working after December 31, 2026.** Choose a [shared provider](#choose-an-ai-provider) or use [local completion](#mix-providers-by-module).
+> [!NOTE]
+> **AI is opt-in.** Slop starts with no provider, model, or agent selected. Run `:Slop health` for setup links, or jump to the [LazyVim examples](#install-lazynvim--lazyvim). If you previously relied on a built-in model or agent, configure it explicitly after updating.
 
 ## Modules
 
-| Module     | What it does                                                     | Help                 |
-| ---------- | ---------------------------------------------------------------- | -------------------- |
-| `ask`      | Ask about the project and jump to code cited in the answer       | `:h slop-ask`        |
-| `complete` | AI ghost-text completion (or nvim-cmp source)                    | `:h slop-complete`   |
-| `commit`   | AI commit message as ghost text in `git commit` / `:Git commit`  | `:h slop-commit`     |
-| `edit`     | Select code, describe a change, review the inline diff           | `:h slop-edit`       |
-| `rest`     | Run requests from any `.http` file in the project                | `:h slop-rest`       |
-| `cloak`    | Mask secrets on screen and keep them away from the AI            | `:h slop-cloak`      |
-| `term`     | Floating terminal                                                | `:h slop-term`       |
-| `command`  | Search saved project commands and edit them on the `:!` line     | `:h slop-command`    |
-| `marks`    | Per-project file marks to jump between (like harpoon)            | `:h slop-marks`      |
-| `todo`     | Highlight and list TODO/FIX/HACK comments                        | `:h slop-todo`       |
-| `progress` | LSP and AI progress in a corner float (like fidget)              | `:h slop-progress`   |
-| `context`  | Sticky enclosing function/class lines at the top                 | `:h slop-context`    |
-| `doc`      | AI-written doc comments, reviewed as an inline diff              | `:h slop-doc`        |
+**Click a preview to watch a short, silent MP4.** All 15 demos use Neovim with a sample shipping project called Parcel. AI replies come from a local mock, REST runs against a local API, and all credentials are fictitious.
+
+[Install](#install-lazynvim--lazyvim) · [Configure AI](#choose-an-ai-provider) · [Use without AI](#use-slop-without-ai) · [Help](#help)
+
+| Demo | Module | What to try |
+| --- | --- | --- |
+| [<img src="media/previews/ask.webp" alt="Watch Ask preview sources and jump to a citation" width="220">](media/demos/ask.mp4?raw=true) | **Ask** · [0:11](media/demos/ask.mp4?raw=true)<br>[`:h slop-ask`](doc/slop-ask.txt) | Preview the selected code, ask a question, then jump to a cited line.<br>`:8,12Slop ask preview How is shipping priced?` |
+| [<img src="media/previews/complete.webp" alt="Watch an inline completion and inspect its sources" width="220">](media/demos/complete.mp4?raw=true) | **Complete** · [0:08](media/demos/complete.mp4?raw=true)<br>[`:h slop-complete`](doc/slop-complete.txt) | Accept ghost text with `<C-y>` and see which buffers contributed. Also supports nvim-cmp.<br>`:Slop complete sources` |
+| [<img src="media/previews/commit.webp" alt="Watch a staged diff become a commit subject" width="220">](media/demos/commit.mp4?raw=true) | **Commit** · [0:10](media/demos/commit.mp4?raw=true)<br>[`:h slop-commit`](doc/slop-commit.txt) | Inspect the staged diff and generate a commit message. Set `commit.auto = false` to preview before generation.<br>`:Slop commit preview` |
+| [<img src="media/previews/edit.webp" alt="Watch an inline change, pending reviews and acceptance" width="220">](media/demos/edit.mp4?raw=true) | **Edit** · [0:10](media/demos/edit.mp4?raw=true)<br>[`:h slop-edit`](doc/slop-edit.txt) | Describe a change to selected code, inspect the diff and jump between pending reviews.<br>`:Slop edit reviews` |
+| [<img src="media/previews/rest.webp" alt="Watch a two-step HTTP request chain" width="220">](media/demos/rest.mp4?raw=true) | **REST** · [0:08](media/demos/rest.mp4?raw=true)<br>[`:h slop-rest`](doc/slop-rest.txt) | Preview dependencies in a `.http` file, then run them and inspect the JSON response.<br>`:Slop rest plan` |
+| [<img src="media/previews/cloak.webp" alt="Watch Cloak mask shell exports and multiline secrets" width="220">](media/demos/cloak.mp4?raw=true) | **Cloak** · [0:08](media/demos/cloak.mp4?raw=true)<br>[`:h slop-cloak`](doc/slop-cloak.txt) | Mask sensitive exports in `.zshrc` and multiline values. Reveal a single line until the cursor moves.<br>`:Slop cloak preview_line` |
+| [<img src="media/previews/term.webp" alt="Watch two named terminal sessions retain their output" width="220">](media/demos/term.mp4?raw=true) | **Term** · [0:13](media/demos/term.mp4?raw=true)<br>[`:h slop-term`](doc/slop-term.txt) | Switch between project shells without stopping their jobs or losing scrollback.<br>`:Slop term use tests` |
+| [<img src="media/previews/command.webp" alt="Watch a saved command prompt for a quoted argument" width="220">](media/demos/command.mp4?raw=true) | **Command** · [0:09](media/demos/command.mp4?raw=true)<br>[`:h slop-command`](doc/slop-command.txt) | Find a named project command, enter an argument and review the editable `:!` line before running it.<br>`:Slop command` |
+| [<img src="media/previews/marks.webp" alt="Watch a named mark set and a jump between files" width="220">](media/demos/marks.mp4?raw=true) | **Marks** · [0:10](media/demos/marks.mp4?raw=true)<br>[`:h slop-marks`](doc/slop-marks.txt) | Group files by task, open the quick menu and jump back to your saved position.<br>`:Slop marks set shipping` |
+| [<img src="media/previews/todo.webp" alt="Watch TODOs filtered by author and Git changes" width="220">](media/demos/todo.mp4?raw=true) | **Todo** · [0:09](media/demos/todo.mp4?raw=true)<br>[`:h slop-todo`](doc/slop-todo.txt) | Highlight comments and filter the project list or quickfix by author and changed files.<br>`:Slop todo list author=ada changed` |
+| [<img src="media/previews/progress.webp" alt="Watch one running edit get cancelled and appear in history" width="220">](media/demos/progress.mp4?raw=true) | **Progress** · [0:10](media/demos/progress.mp4?raw=true)<br>[`:h slop-progress`](doc/slop-progress.txt) | Track LSP and AI work, cancel a supported Slop task and check the outcome in history.<br>`:Slop progress cancel` |
+| [<img src="media/previews/context.webp" alt="Watch pinned scope headers and the enclosing scope picker" width="220">](media/demos/context.mp4?raw=true) | **Context** · [0:09](media/demos/context.mp4?raw=true)<br>[`:h slop-context`](doc/slop-context.txt) | Keep enclosing lines visible while scrolling, then navigate to a parent scope.<br>`:Slop context pick` |
+| [<img src="media/previews/doc.webp" alt="Watch a parameter check and a reviewed documentation update" width="220">](media/demos/doc.mp4?raw=true) | **Doc** · [0:10](media/demos/doc.mp4?raw=true)<br>[`:h slop-doc`](doc/slop-doc.txt) | Compare LuaLS, LDoc or JSDoc parameters with the signature, review a generated comment and check again.<br>`:Slop doc check` |
+| [<img src="media/previews/hello.webp" alt="Watch Hello greet a user and run a module contract test" width="220">](media/demos/hello.mp4?raw=true) | **Hello** · [0:09](media/demos/hello.mp4?raw=true)<br>[`:h slop-hello`](doc/slop.txt) | Enable the example module and run its reusable lifecycle, keymap and event test. Disabled by default.<br>`:h slop-module-tests` |
+| [<img src="media/previews/color.webp" alt="Watch Color preview hex, RGB and translucent colors as you type" width="220">](media/demos/color.mp4?raw=true) | **Color** · [0:10](media/demos/color.mp4?raw=true)<br>[`:h slop-color`](doc/slop-color.txt) | Type `#FFFFFF` for black text on white or `#123AFE` for white text on blue. Change the alpha in `rgba()` to see the contrast adjust.<br>`:Slop color toggle` |
+
+The recordings use [Git LFS](https://git-lfs.com/). To download them in a local checkout, run `git lfs pull --include="media/demos/*.mp4"`. The plugin works without the videos.
+
+Inline reviews put the proposed text in the live buffer. Resolve them before `:wa`: if you save a preview and later reject it, write the restored buffer again to update the file on disk.
+
+REST now keeps separate cookie jars for each environment. Existing shared `cookies.txt` files are ignored, so log in again in each environment. Keep different accounts in separate environments. A chain can discover a cookie conflict after an earlier step has already run. See `:h slop-rest-chaining` for examples. Use `# @prompt-secret name` for sensitive values whose names don't identify them as credentials.
+
+### Secrets in shell files
+
+Cloak masks sensitive assignments such as `export SOME_KEY_KEY=some-value-value` in `.zshrc` and other shell files. It also masks multiline secrets. See `:h slop-cloak` for the supported patterns and limits. Masking protects the display and Slop's AI context. The buffer, file and ordinary yanks still contain the original value.
+
+For long-lived credentials, prefer a password manager and fetch them only when needed. If you use a private shell file, keep it outside version control, restrict access to your account (`chmod 600`), and source it only if you trust its contents. `source` runs shell code. Avoid automatically sourcing a project's `.env` from `.zshrc`; exported values are inherited by child processes.
 
 ## Requirements
 
@@ -32,23 +50,62 @@ My fun plugin where I just add slop features instead of relying on unmaintained 
 
 ## Install (lazy.nvim / LazyVim)
 
+In LazyVim, create `~/.config/nvim/lua/plugins/slop.lua`. This is a complete plugin spec:
+
 ```lua
-return { "hexdigest123/slop.nvim" }
+return {
+  "hexdigest123/slop.nvim",
+  lazy = false, -- Slop loads individual modules on demand
+  main = "slop",
+  opts = {
+    ui = { picker = "builtin" },
+    term = { layout = "split" }, -- "float", "split", or "vsplit"
+    marks = { keymaps = { menu = "<leader>jm" } },
+    commit = { auto = false }, -- generate only on request, once configured
+  },
+}
 ```
 
-Modules load on demand. After updating Slop, restart Neovim to pick up new modules and shortcuts.
+1. Run `:Lazy sync`, then restart Neovim. With standalone lazy.nvim, put the same spec in your plugin list.
+2. Run `:Slop health`. **Shared AI provider: undefined** is expected. Put the cursor on a help link and press `Ctrl-]` to open it.
+3. Try `:Slop term use tests` or `:Slop todo list`. Both work immediately. Use `:Slop modules` to inspect the rest.
 
-With no AI settings, Edit uses `vibe-acp` and the other AI features use Mistral (`MISTRAL_API_KEY`). To choose one provider for everything, put one of the `ai` blocks below in `opts`. With `vim.pack`, pass the same options to `require("slop").setup({...})`.
+Each key in `opts` configures one module or a shared setting. Remove the example keys to use the standard layout and shortcuts. Set a module to `false` to disable it, e.g. `todo = false`. Lazy calls `setup(opts)` for you. With `vim.pack`, pass that same `opts` table to `require("slop").setup(opts)`.
+
+### Enable AI for just one module
+
+For example, to try Ask with an Anthropic account, set `ANTHROPIC_API_KEY` in Neovim's environment and add this **inside `opts`** in the file above:
+
+```lua
+ask = {
+  provider = "api",
+  api = { service = "anthropic", model = "claude-sonnet-4-6" },
+},
+```
+
+Restart Neovim and check the **ask** section of `:Slop health`. The shared provider stays undefined. Open a source file and run `:Slop ask preview Where is the entry point?` to inspect the context. Press `q` to cancel or `Enter` to send. Completion and commit generation stay idle.
+
+To share that configuration across modules, change `ask = { ... }` to `ai = { ... }`. See [API and ACP examples](#choose-an-ai-provider) or [mix providers by module](#mix-providers-by-module).
 
 ### Use slop without AI
 
-Save this in your plugin configuration:
+You can leave AI unconfigured and still use local actions such as `:Slop doc check` and `:Slop commit preview`. To remove the AI modules and their shortcuts entirely, set `ai = false` in `opts`:
 
 ```lua
 return { "hexdigest123/slop.nvim", opts = { ai = false } }
 ```
 
-`ai = { enabled = false }` does the same and lets you keep provider settings. Both disable Ask, Complete, Commit, Edit, Doc and REST's AI actions. The HTTP client, terminal, project commands, marks, TODOs, cloak, context and LSP progress still work. `:Slop modules enable` cannot override the switch.
+`ai = { enabled = false }` does the same and lets you keep provider settings. Both disable Ask, Complete, Commit, Edit, Doc and REST's AI actions. The HTTP client, terminal, project commands, marks, TODOs, cloak, color, context and LSP progress still work. `:Slop modules enable` cannot override the switch.
+
+### Preview colors as you type
+
+Color is on by default. It highlights the entire literal and chooses black or white text for readability. Try `#123AFE`, `rgb(52 211 153)`, `rgba(255, 255, 255, .5)` or `oklch(70% .15 210)`. Translucent colors blend with your editor background. Numeric values work offline. For names and custom tokens, Slop uses the colors your language server reports to Neovim. See the [full format list](doc/slop-color.txt).
+
+Run `:Slop color toggle` to show or hide previews. To bind a key and skip specific filetypes, add this inside `opts`:
+
+```lua
+color = { keymaps = { toggle = "<leader>tc" }, exclude = { "gitcommit" } },
+```
 
 ### Project shell commands
 
@@ -58,22 +115,33 @@ Run `:Slop command edit` to open `.nvim/commands.txt` in the current project. Sa
 git status --short
 npm run build
 npm test
+@Test one :: npm test -- {{file}}
 ```
 
 Press `<leader>!` or run `:Slop command` and type to search. Press **Enter** to put the selection on the command line, for example `:!npm test`. Review or edit it, then press **Enter** again to run it or **Esc** to cancel.
 
+For the named `Test one` entry, enter a file when prompted. Slop quotes the answer as a shell argument and offers the same editable command line. Keep `{{file}}` outside shell quotes. Command arguments can appear in history, so avoid entering secrets.
+
+Check `:pwd` before running a command. The list belongs to the project of the current buffer, and `:!` uses Neovim's working directory. Escape `\!`, `\%` and `\#` for literal characters: Neovim expands them to the previous shell command, current file and alternate file respectively.
+
 ### Choose an AI provider
 
-**Anthropic API** — set `ANTHROPIC_API_KEY` in Neovim's environment.
+Use **one** of these configurations for shared AI. All models and commands below are examples. An API key in your environment or an installed agent alone never activates AI.
+
+**Anthropic API** — set `ANTHROPIC_API_KEY` in Neovim's environment. Here is a complete LazyVim file with automatic completion and automatic commit generation turned off:
 
 ```lua
 return {
   "hexdigest123/slop.nvim",
+  lazy = false,
+  main = "slop",
   opts = {
     ai = {
       provider = "api",
       api = { service = "anthropic", model = "claude-sonnet-4-6" },
     },
+    complete = false, -- remove this line for suggestions as you type
+    commit = { auto = false },
   },
 }
 ```
@@ -84,26 +152,26 @@ return {
 ai = {
   provider = "api",
   api = { service = "openrouter", model = "anthropic/claude-sonnet-4.6" },
-}
+},
 ```
 
 Slop fills in the endpoint and authentication headers for these services. `api_key = "WORK_API_KEY"` reads a different environment variable. You can also use a function that returns a key. Never paste the key itself into the config.
 
-**ACP (Agent Client Protocol)** — install and sign in to the agent first. Pick one command. Each argument is a separate string.
+**ACP (Agent Client Protocol)** — install and sign in to the agent first. Replace the `ai` block in the LazyVim file with one of these commands. Each argument is a separate string.
 
 ```lua
 -- OpenCode 2 (use "opencode" if that's your executable)
-ai = { provider = "acp", acp = { "opencode2", "acp" } }
+ai = { provider = "acp", acp = { "opencode2", "acp" } },
 
--- Mistral Vibe
-ai = { provider = "acp", acp = { "vibe-acp" } }
+-- Or, for Mistral Vibe:
+-- ai = { provider = "acp", acp = { "vibe-acp" } },
 ```
 
 The agent handles model selection and authentication. Use `acp = { cmd = { "vibe-acp" }, init_timeout = 90000 }` for additional options. Configure the agent's own file and command permissions too: slop can only reject actions the agent asks about.
 
 ### Mix providers by module
 
-`ask`, `edit`, `complete`, `commit`, `doc` and `rest` all accept the same `provider`, `api` and `acp` options. A module can select the other shared block or supply its own. For example, use OpenCode for most tasks, Anthropic for Doc, and a local Ollama model for completion (`ollama pull qwen2.5-coder:7b`):
+`ask`, `edit`, `complete`, `commit`, `doc` and `rest` all accept the same `provider`, `api` and `acp` options. A module can select the other shared block or supply its own. For example, replace the entire `opts` table above to use OpenCode for most tasks, Anthropic for Doc, and a local Ollama model for completion (`ollama pull qwen2.5-coder:7b`):
 
 ```lua
 opts = {
@@ -125,13 +193,17 @@ opts = {
 
 Completion runs as you type. A chat API or ACP agent can fill in the middle, but may be slow or expensive. `complete = false` disables it. Commit normally runs on opening an empty commit message; use `commit = { auto = false }` for manual generation.
 
-Run `:checkhealth slop` to check the selected providers. See `:h slop-ai` for advanced options and existing named configurations.
+Run `:Slop health` to check each module's provider, key variable or agent executable. If you use `ai.providers` or `ai.agents`, select each named entry explicitly. See `:h slop-ai` for examples.
 
 ### Ask about code
 
 Press **`<leader>aq`**, type **Where is the implementation of the clock?** and press **Enter**. Or run `:SlopAsk Where is the implementation of the clock?`.
 
+To ask about specific code, select it in Visual mode and press **`<leader>aq`**. You can also give either command a line range, for example `:10,20SlopAsk What does this do?` or `:10,20Slop ask`.
+
 Ask searches the project and includes nearby code, Tree-sitter scope, diagnostics and LSP symbols when available. It sends one request per question and streams the answer into a Markdown split. ACP agents can use their own tools to inspect the project.
+
+To inspect the local context first, use `:Slop ask preview Where is the implementation of the clock?`. Press **Enter** to recheck the context and send, or **q** to cancel. Without a project marker, API questions use only eligible source-buffer context; ACP needs a marked project.
 
 A response might say “The clock starts in `src/clock.lua:42:5`.” Once the answer finishes, press **Enter** on that line to jump to line 42, column 5. Use `]r` / `[r` to move between references, `gq` to open them in quickfix, and `q` to close. `:Slop ask open` brings the answer back.
 
@@ -166,7 +238,7 @@ Everything is documented in Neovim's help:
 | `:h slop`            | Setup, every config option, commands, keymaps, events, project folder |
 | `:h slop-ai`         | Global off switch, API and ACP examples, per-module overrides          |
 | `:h slop-<module>`   | One module: its keymaps, commands, options and examples               |
-| `:checkhealth slop`  | Per module: config errors, API keys (set or not), agents on `$PATH`   |
+| `:Slop health`       | AI setup links and per-module checks (also `:checkhealth slop`)        |
 | `:Slop modules`      | Which modules are enabled and loaded                                  |
 | `:Slop log`          | slop's log (raise detail with `opts = { log = { level = "debug" } }`) |
 

@@ -81,11 +81,37 @@ function M.instruction(preset, extra)
   return base .. "\n\nAdditional instructions from the user: " .. extra
 end
 
+-- Both turns attach files inline for API and plain ACP prompts, or as ACP resources.
+local function finish(out, instruction, files, embedded)
+  local acp = require("slop.services.ai.acp")
+  files = files or {}
+  if #files > 0 and embedded then
+    out[#out + 1] = "Files referenced by the user are attached."
+  elseif #files > 0 then
+    for _, f in ipairs(files) do
+      out[#out + 1] = ('<file path="%s">'):format(f.rel)
+      push(out, vim.split(f.text, "\n", { plain = true }))
+      out[#out + 1] = "</file>"
+    end
+  end
+  if #files > 0 then
+    out[#out + 1] = ""
+  end
+  out[#out + 1] = instruction
+  local text = table.concat(out, "\n")
+  local blocks = { acp.text(text) }
+  if embedded then
+    for _, f in ipairs(files) do
+      blocks[#blocks + 1] = acp.resource(vim.uri_from_fname(f.path), f.text, "text/plain")
+    end
+  end
+  return blocks, text
+end
+
 --- Build the content blocks of the first prompt.
 ---@param p slop.edit.PromptParts
 ---@return table[] blocks, string text  (text = the main text block, for logs/tests)
 function M.build(p)
-  local acp = require("slop.services.ai.acp")
   local out = {}
   push(out, PROTOCOL[p.sink] or PROTOCOL.diff)
   out[#out + 1] = ""
@@ -135,37 +161,19 @@ function M.build(p)
     push(out, p.after)
     out[#out + 1] = "</after>"
   end
-  local files = p.files or {}
-  if #files > 0 and not p.embedded then
-    for _, f in ipairs(files) do
-      out[#out + 1] = ""
-      out[#out + 1] = ('<file path="%s">'):format(f.rel)
-      push(out, vim.split(f.text, "\n", { plain = true }))
-      out[#out + 1] = "</file>"
-    end
-  elseif #files > 0 then
-    out[#out + 1] = ""
-    out[#out + 1] = "Files referenced by the user are attached."
-  end
   out[#out + 1] = ""
-  out[#out + 1] = "Instruction: " .. require("slop.core.secrets").redact_text(p.instruction, p.path)
-  local text = table.concat(out, "\n")
-  local blocks = { acp.text(text) }
-  if p.embedded then
-    for _, f in ipairs(files) do
-      blocks[#blocks + 1] = acp.resource(vim.uri_from_fname(f.path), f.text, "text/plain")
-    end
-  end
-  return blocks, text
+  local instruction = "Instruction: " .. require("slop.core.secrets").redact_text(p.instruction, p.path)
+  return finish(out, instruction, p.files, p.embedded)
 end
 
 --- Follow-up prompt in the same session (refine).
 ---@param instruction string
 ---@param sink? string
 ---@param buf? integer
+---@param files? slop.edit.FileText[]
+---@param embedded? boolean
 ---@return table[] blocks, string text
-function M.refine(instruction, sink, buf)
-  local acp = require("slop.services.ai.acp")
+function M.refine(instruction, sink, buf, files, embedded)
   instruction = require("slop.core.secrets").redact_text(instruction, buf)
   local text
   if sink == "float" then
@@ -179,7 +187,7 @@ function M.refine(instruction, sink, buf)
       "Keep the slop: prefix on both tags.",
     }, "\n")
   end
-  return { acp.text(text) }, text
+  return finish({}, text, files, embedded)
 end
 
 return M

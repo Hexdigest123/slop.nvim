@@ -44,6 +44,35 @@ describe("util", function()
     )
   end)
 
+  it("prefers the previous ordinary file window and keeps a fixed window intact", function()
+    local a = vim.api
+    local file = a.nvim_get_current_win()
+    vim.cmd("vnew")
+    local fixed, buf = a.nvim_get_current_win(), a.nvim_get_current_buf()
+    vim.wo.winfixbuf = true
+    assert.is_true(util.focus_file_window())
+    assert.equal(file, a.nvim_get_current_win())
+    assert.equal(buf, a.nvim_win_get_buf(fixed))
+    assert.is_true(vim.wo[fixed].winfixbuf)
+    a.nvim_win_close(fixed, true)
+  end)
+
+  it("reuses a directory browser, but never replaces a Slop result with a file", function()
+    local a = vim.api
+    local file = a.nvim_get_current_win()
+    vim.cmd("vnew")
+    local browser = a.nvim_get_current_win()
+    vim.bo.buftype = "acwrite"
+    a.nvim_buf_set_name(0, "oil:///test/")
+    assert.is_true(util.focus_file_window())
+    assert.equal(browser, a.nvim_get_current_win())
+    vim.bo.buftype = "nofile"
+    a.nvim_buf_set_name(0, "slop://test/result")
+    assert.is_true(util.focus_file_window())
+    assert.equal(file, a.nvim_get_current_win())
+    a.nvim_win_close(browser, true)
+  end)
+
   it("region marks track edits; tick_guard detects changes", function()
     local buf = vim.api.nvim_create_buf(false, true)
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "a", "b", "c", "d" })

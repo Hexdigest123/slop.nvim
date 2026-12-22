@@ -7,6 +7,8 @@
 local M = {}
 
 local api = vim.api
+local jobs, inputs = {}, {}
+local lifetime = 0
 
 local function log()
   return require("slop.core.log").scope("rest")
@@ -16,11 +18,18 @@ local function cfg()
 end
 
 local function enabled()
-  if require("slop.config").ai_enabled() then
-    return true
+  local reason
+  if not require("slop.config").ai_enabled() then
+    reason = "AI is disabled in your slop configuration"
+  else
+    local backend = require("slop.services.ai.backend")
+    if backend.resolve("rest", cfg()).provider then
+      return true
+    end
+    reason = backend.missing
   end
-  log().notify("AI is disabled in your slop configuration", vim.log.levels.WARN)
-  return false
+  log().notify(reason, vim.log.levels.WARN)
+  return false, reason
 end
 
 M.MAX_CONTEXT = 60000
@@ -30,7 +39,8 @@ M.SYNTAX = [[
 slop .http syntax (JetBrains/VS Code compatible subset):
 - Requests are separated by lines starting with "###"; the text after "###" is the request title.
 - "# @name camelCaseName" names a request (used for chaining). "# @depends a, b" lists requests to run first.
-- "# @prompt var description" asks the user for {{var}}. "# @no-redirect", "# @no-cookie-jar", "# @timeout 10s".
+- "# @prompt var description" asks for {{var}}. Use "# @prompt-secret var description" for credentials.
+- "# @no-redirect", "# @no-cookie-jar", "# @timeout 10s".
 - File variables: "@baseUrl = http://localhost:3000" (at the top of the file), used as {{baseUrl}}.
 - Request line: "METHOD url [HTTP/1.1]"; then "Header: value" lines; then a blank line; then the body.
 - Dynamic values: {{$uuid}}, {{$timestamp}}, {{$isoTimestamp}}, {{$randomInt 1 100}}, {{$processEnv NAME}}.
@@ -55,6 +65,8 @@ local SENSITIVE = {
   "secret",
   "password",
   "passwd",
+  "passphrase",
+  "passcode",
   "api[-_]?key",
   "apikey",
   "session",
@@ -73,6 +85,7 @@ local SENSITIVE_PARTS = {
   pw = true,
   pin = true,
   otp = true,
+  totp = true,
   key = true,
   cvv = true,
   cvc = true,
@@ -219,7 +232,7 @@ local function json_spans(text, add, deep)
         add(v + 1, ve, false, closed)
       end
       pos = closed and ve + 1 or ve
-    elseif sensitive and deep and (c == 91 or c == 123) and text:byte(v + 1) ~= 123 then
+    elseif sensitive and deep and (c == 91 or (c == 123 and text:byte(v + 1) ~= 123)) then
       pos = container(v)
     elseif sensitive and c and (c == 45 or (c >= 48 and c <= 57)) then
       local num = text:match(NUMBER, v)
@@ -237,9 +250,10 @@ end
 ---@param add fun(s: integer, e: integer)  0-based [s, e) in `line`
 ---@param data boolean
 local function line_spans(line, add, data)
-  local indent, hname, sep, hval = line:match("^(%s*)([%w%-_]+)(%s*:%s*)(.+)$")
-  if hname and (indent == "" or data) and M.sensitive(hname) and not header_template(hval) then
-    return add(#indent + #hname + #sep, #line)
+  local lead = line:match("^%s*#%s*") or line:match("^%s*//%s*") or line:match("^%s*")
+  local hname, hval, first = require("slop.core.secrets").http_header(line, #lead + 1)
+  if hname and hval ~= "" and (lead == "" or data) and M.sensitive(hname) and not header_template(hval) then
+    return add(first - 1, #line)
   end
   local vname, vsep, vval = line:match("^@([%w_%-%.]+)(%s*=%s*)(.+)$")
   if vname and M.sensitive(vname) and not template(vval) then
@@ -693,11 +707,39 @@ end
 ---@return string[]
 function M.extract(text)
   text = (text or ""):gsub("\r", "")
-  local block = text:match("```%s*http%s*\n(.-)\n```")
-    or text:match("```%s*rest%s*\n(.-)\n```")
-    or text:match("<slop:http>\n?(.-)\n?</slop:http>")
-    or text:match("```[%w_-]*%s*\n(.-)\n```")
-    or text
+  -- Inspect the entire answer before accepting any block: a preamble or an earlier complete
+  -- example can precede an unclosed fence when the provider omits its stop reason.
+  local first, http, rest, fence, start, lang
+  for pos, line in (text .. "\n"):gmatch("()([^\n]*)\n") do
+    if fence then
+      local close = line:match("^%s*(```+)%s*$")
+      if close and #close >= #fence then
+        local body = text:sub(start, pos - 2)
+        first = first or body
+        if lang == "http" then
+          http = http or body
+        elseif lang == "rest" then
+          rest = rest or body
+        end
+        fence = nil
+      end
+    else
+      fence, lang = line:match("^%s*(```+)%s*([%w_-]*)")
+      if not fence then
+        fence, lang = line:match("(```+)%s*(http)%s*$")
+        if not fence then
+          fence, lang = line:match("(```+)%s*(rest)%s*$")
+        end
+      end
+      if fence then
+        start = pos + #line + 1
+      end
+    end
+  end
+  if fence or (text:find("<slop:http>", 1, true) and not text:find("</slop:http>", 1, true)) then
+    return {}
+  end
+  local block = http or rest or text:match("<slop:http>\n?(.-)\n?</slop:http>") or first or text
   local lines = vim.split(block, "\n", { plain = true })
   while #lines > 0 and lines[#lines]:match("^%s*$") do
     lines[#lines] = nil
@@ -710,42 +752,149 @@ end
 
 -- Backend -------------------------------------------------------------------------------------------
 
+-- A job stays live until its preview is delivered (possibly after ModeChanged). Unloading or renaming
+-- a buffer ends its identity, even when Neovim later gives it the same name and buffer number.
+local function start(buf, cleanup)
+  local job = { cleanup = cleanup }
+  jobs[job] = true
+  job.watch = api.nvim_create_autocmd({ "BufUnload", "BufFilePost" }, {
+    group = require("slop.core.util").augroup("rest"),
+    buffer = buf,
+    once = true,
+    callback = function()
+      job.gone = true
+      job.watch = nil
+      if job.drop_mark then
+        job.drop_mark()
+      end
+    end,
+  })
+  return job
+end
+
+local function release(job)
+  jobs[job] = nil
+  if job.watch then
+    pcall(api.nvim_del_autocmd, job.watch)
+  end
+  if job.wait then
+    pcall(api.nvim_del_autocmd, job.wait)
+  end
+end
+
+function M.teardown()
+  lifetime = lifetime + 1
+  local pending, prompts = jobs, inputs
+  jobs, inputs = {}, {}
+  for job in pairs(pending) do
+    release(job)
+    if job.handle then
+      pcall(job.handle.cancel, job.handle)
+    end
+    if job.progress then
+      pcall(job.progress.finish, job.progress, "cancel", "cancelled")
+    end
+    if job.cleanup then
+      pcall(job.cleanup)
+    end
+  end
+  for handle in pairs(prompts) do
+    pcall(handle.close, handle)
+  end
+  local scratch = package.loaded["slop.core.ui.scratch"]
+  local buf = scratch and scratch.find("rest/ai-output")
+  if buf and vim.bo[buf].buftype == "nofile" and not vim.bo[buf].modifiable then
+    pcall(scratch.delete, "rest/ai-output")
+  end
+end
+
 ---@param system string
 ---@param user string
 ---@param root string
----@param cb fun(text: string?, err: string?)
-function M.ask(system, user, root, cb)
-  if not enabled() then
-    return cb(nil, "AI is disabled")
+---@param cb fun(text: string?, err: string?, kind: string?)
+---@param job? table
+function M.ask(system, user, root, cb, job)
+  local available, reason = enabled()
+  if not available then
+    return cb(nil, reason, "config")
   end
+  local standalone = not job
+  job = job or {}
+  jobs[job] = true
   local c = cfg()
   local progress
   pcall(function()
-    progress = require("slop.core.ui.spinner").progress({ title = "slop rest", message = "asking AI…" })
+    progress = require("slop.core.ui.spinner").progress({
+      title = "slop rest",
+      message = "asking AI…",
+      on_cancel = function()
+        local handle = job.handle
+        if not jobs[job] or not handle or job.cancelling or (handle.is_active and not handle:is_active()) then
+          return false
+        end
+        -- Dispatch only. The transport's callback owns the outcome, including a race with success.
+        job.cancelling = handle:cancel() ~= false
+        return job.cancelling
+      end,
+    })
   end)
-  local function done(text, err)
-    if progress then
-      pcall(progress.finish, progress, err and "failed" or "success", err and "failed" or "done")
+  job.progress = progress
+  local function done(text, err, kind)
+    if not jobs[job] or job.done then
+      return
     end
-    cb(text, err)
+    job.done, job.handle = true, nil
+    if progress then
+      local cancelled = kind == "cancelled"
+      local status = cancelled and "cancel" or err and "failed" or "success"
+      pcall(progress.finish, progress, status, cancelled and "cancelled" or err and "failed" or "done")
+    end
+    if standalone then
+      release(job)
+    end
+    cb(text, err, kind)
   end
-  local ok, err = pcall(function()
-    require("slop.services.ai.backend").request("rest", c, {
+  if not jobs[job] then
+    if progress then
+      progress:finish("cancel", "cancelled")
+    end
+    return
+  end
+  local ok, handle = pcall(function()
+    return require("slop.services.ai.backend").request("rest", c, {
       cwd = root,
+      progress_id = progress and progress.id,
       system = system,
       messages = { { role = "user", content = user } },
       temperature = 0.2,
       stream = false,
       on_done = function(text, e)
         if e then
-          return done(nil, type(e) == "table" and (e.message or vim.inspect(e)) or tostring(e))
+          if type(e) == "table" then
+            return done(nil, e.message or e.kind or "unknown error", e.kind)
+          end
+          return done(nil, tostring(e))
         end
         done(text)
       end,
     })
   end)
   if not ok then
-    done(nil, tostring(err))
+    done(nil, tostring(handle))
+  elseif jobs[job] and not job.done then
+    job.handle = handle
+  elseif not job.done and handle then
+    pcall(handle.cancel, handle)
+  end
+end
+
+local function stop_job(job, err, kind)
+  release(job)
+  job.cleanup()
+  if kind == "cancelled" then
+    log().notify("AI request cancelled", vim.log.levels.INFO)
+  else
+    log().notify("AI request failed: " .. err, vim.log.levels.ERROR)
   end
 end
 
@@ -783,23 +932,30 @@ end
 --- buffer there, and it may last). An answer takes seconds: the user types on meanwhile. A preview that came up
 --- in insert mode changed the text under the cursor, or (in another buffer) took the rest of the typing with it.
 ---@param fn fun()
-local function when_calm(fn)
+local function when_calm(job, fn)
+  if not jobs[job] then
+    return
+  end
   local mode = api.nvim_get_mode().mode
   if mode == "n" or mode == "nt" or mode == "t" then
+    release(job)
     return fn()
   end
   -- `once` is per pattern. Remove all three registrations before scheduling the one preview.
   local id
   id = api.nvim_create_autocmd("ModeChanged", {
+    group = require("slop.core.util").augroup("rest"),
     pattern = { "*:n", "*:nt", "*:t" },
     desc = "slop: rest AI answer waiting for normal mode",
     callback = function()
       api.nvim_del_autocmd(id)
+      job.wait = nil
       vim.schedule(function()
-        when_calm(fn)
+        when_calm(job, fn)
       end)
     end,
   })
+  job.wait = id
 end
 
 --- A window for the preview in `buf`. The user's window only shows it when they are still where they asked from
@@ -977,11 +1133,13 @@ function M.gen(opts)
     end)
   end
   local target, created = M.target_buf(root)
+  local target_name = api.nvim_buf_get_name(target)
   -- nothing generated: the buffer made for a missing target file goes again (unless the user started using it)
   local function discard()
     if
       created
-      and api.nvim_buf_is_valid(target)
+      and api.nvim_buf_is_loaded(target)
+      and api.nvim_buf_get_name(target) == target_name
       and not vim.bo[target].modified
       and vim.fn.bufwinid(target) == -1
       and api.nvim_buf_line_count(target) == 1
@@ -998,16 +1156,15 @@ function M.gen(opts)
   end
   local system = "You write .http request files.\n" .. M.SYNTAX .. "\n" .. M.RULES
   local from = origin()
-  M.ask(system, user, root, function(text, aerr)
+  local job = start(target, discard)
+  M.ask(system, user, root, function(text, aerr, kind)
     if aerr then
-      discard()
-      log().notify("AI request failed: " .. aerr, vim.log.levels.ERROR)
-      return
+      return stop_job(job, aerr, kind)
     end
     local lines = M.extract(text or "")
     local parsed = require("slop.modules.rest.parser").parse(lines)
     -- (the windows and the target's text are looked at when the preview is made, not when the answer arrived)
-    when_calm(function()
+    when_calm(job, function()
       if not require("slop.config").ai_enabled() then
         return discard()
       end
@@ -1015,8 +1172,8 @@ function M.gen(opts)
         discard()
         return raw_output(vim.split(text or "", "\n", { plain = true }), "gen")
       end
-      if not api.nvim_buf_is_valid(target) then
-        return
+      if job.gone or not api.nvim_buf_is_loaded(target) then
+        return raw_output(lines, "gen", "the target was unloaded or renamed")
       end
       local n = api.nvim_buf_line_count(target)
       local existing = api.nvim_buf_get_lines(target, 0, -1, false)
@@ -1031,33 +1188,79 @@ function M.gen(opts)
       vim.list_extend(new, lines)
       preview(target, { n, n }, new, "slop rest gen", from)
     end)
-  end)
+  end, job)
 end
 
 --- Ask for a description (core.ui.input, vim.ui.input fallback).
 ---@param cb fun(text: string)
 function M.describe(cb)
+  local epoch = lifetime
+  local handle
+  local function submit(text)
+    if handle then
+      inputs[handle] = nil
+    end
+    if epoch == lifetime and text and vim.trim(text) ~= "" then
+      cb(text)
+    end
+  end
   local ok = pcall(function()
-    require("slop.core.ui.input").open({
+    handle = require("slop.core.ui.input").open({
       title = "Describe the requests to generate",
       history = "rest.gen",
-      on_submit = function(text)
-        if text and vim.trim(text) ~= "" then
-          cb(text)
-        end
-      end,
+      on_submit = submit,
+      on_cancel = submit,
     })
   end)
-  if not ok then
-    vim.ui.input({ prompt = "Describe the requests: " }, function(text)
-      if text and vim.trim(text) ~= "" then
-        cb(text)
-      end
-    end)
+  if handle then
+    inputs[handle] = true
+  elseif not ok then
+    vim.ui.input({ prompt = "Describe the requests: " }, submit)
   end
 end
 
 -- fix -----------------------------------------------------------------------------------------------
+
+-- A server can echo the original request body as one JSON string: its keys are escaped, so a
+-- structural field matcher cannot see them. Carry the exact masked spans into response redaction,
+-- including the JSON-escaped representation of values which themselves contain quotes or backslashes.
+local function echo_values(values, masked_values)
+  local out, seen = {}, {}
+  local function remember(value)
+    if value ~= "" and not seen[value] then
+      seen[value] = true
+      out[#out + 1] = value
+    end
+  end
+  local function variants(value)
+    remember(value)
+    -- JSON permits both "/" and "\/". A server can wrap the complete request in another string.
+    local escaped = vim.json.encode(value):sub(2, -2)
+    remember(escaped)
+    if value:find("/", 1, true) then
+      remember((value:gsub("\\/", "/")))
+      remember((escaped:gsub("/", "\\/")))
+    end
+  end
+  local function add(value)
+    variants(value)
+    local scheme, token = value:match("^%s*(%a+)%s+(%S+)%s*$")
+    if scheme and scheme:lower() == "bearer" then
+      variants(token)
+    end
+  end
+  for _, value in ipairs(values) do
+    add(value)
+  end
+  for _, line in ipairs(masked_values) do
+    for _, span in ipairs(line) do
+      if #span.text >= 3 then
+        add(span.text)
+      end
+    end
+  end
+  return out
+end
 
 --- Build the user message for fix from a result entry. Pure apart from reading the block / secrets.
 ---@param entry table {req, res?, err?}
@@ -1069,7 +1272,6 @@ function M.fix_message(entry, block, values)
   local req = entry.req
   -- Keep the values from the actual run too: prompts, process variables and env files since changed on disk.
   values = vim.list_extend(vim.list_slice(values or {}), entry.hide or {})
-  local opts = { values = values }
   local parts = {}
   local res = entry.res
   -- (asked for a request whose latest run went through: the AI must not be told it failed)
@@ -1078,6 +1280,8 @@ function M.fix_message(entry, block, values)
     .. " Return the corrected request block (same title and @name)."
   local masked, masked_values = M.mask_lines(block, { src = req.file, core = true, values = values })
   parts[#parts + 1] = "Request block:\n```http\n" .. table.concat(masked, "\n") .. "\n```"
+  values = echo_values(values, masked_values)
+  local opts = { values = values }
   local warns = {}
   for _, w in ipairs(req.warnings or {}) do
     warns[#warns + 1] = ("line %d: %s"):format(w.lnum, w.msg)
@@ -1172,14 +1376,25 @@ function M.fix()
     end_col = #(block[#block] or ""),
     invalidate = true,
   })
-  M.ask(system, user, root, function(text, aerr)
+  local function drop_mark()
+    if okm and api.nvim_buf_is_loaded(buf) then
+      api.nvim_buf_del_extmark(buf, ns, mark)
+    end
+    okm = false
+  end
+  local job = start(buf, drop_mark)
+  job.drop_mark = drop_mark
+  M.ask(system, user, root, function(text, aerr, kind)
+    if aerr then
+      return stop_job(job, aerr, kind)
+    end
     -- (the block keeps being tracked until the preview is made)
-    when_calm(function()
+    when_calm(job, function()
       local range = { req.start - 1, req.stop }
-      local gone = false
-      if okm and api.nvim_buf_is_valid(buf) then
+      local gone = job.gone or not okm or not api.nvim_buf_is_loaded(buf)
+      if not gone then
         local pos = api.nvim_buf_get_extmark_by_id(buf, ns, mark, { details = true })
-        api.nvim_buf_del_extmark(buf, ns, mark)
+        drop_mark()
         gone = not pos[1] or pos[3].invalid == true
         if not gone then
           range = { pos[1], pos[3].end_row + 1 }
@@ -1188,20 +1403,16 @@ function M.fix()
       if not require("slop.config").ai_enabled() then
         return
       end
-      if aerr then
-        log().notify("AI request failed: " .. aerr, vim.log.levels.ERROR)
-        return
-      end
       local lines = M.extract(text or "")
       if #require("slop.modules.rest.parser").parse(lines).requests == 0 then
         return raw_output(vim.split(text or "", "\n", { plain = true }), "fix")
       end
-      if not api.nvim_buf_is_valid(buf) then
-        return
-      end
       if gone then
         local why = "the request block was deleted meanwhile"
         return raw_output(vim.split(text or "", "\n", { plain = true }), "fix", why)
+      end
+      if not vim.deep_equal(block, api.nvim_buf_get_lines(buf, range[1], range[2], false)) then
+        return raw_output(lines, "fix", "the request changed while waiting for the answer")
       end
       -- the AI only saw placeholders for the secrets of the block: the user's values go back in
       local restored, lost = M.restore(lines, block, mask.lines, mask.values)
@@ -1211,7 +1422,7 @@ function M.fix()
       end
       preview(buf, range, restored, "slop rest fix", from)
     end)
-  end)
+  end, job)
 end
 
 return M

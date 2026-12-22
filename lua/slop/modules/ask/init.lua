@@ -33,7 +33,12 @@ function M.cancel()
     if job.stop then
       pcall(job.stop)
     end
-    view().show("Question cancelled.")
+    if job.preview then
+      view().close_preview(job.preview_buf)
+      view().release(job.origin)
+    else
+      view().failed(job.question, "Question cancelled.")
+    end
     return true
   end
   return false
@@ -49,7 +54,7 @@ local function finish(job, text, failed)
   end
   current = nil
   if failed then
-    view().show(text)
+    view().failed(job.question, text, job.partial and redact(job.partial))
     notify(text)
     return
   end
@@ -63,24 +68,84 @@ local function finish(job, text, failed)
   view().show(text, true)
 end
 
-local function send(job, context)
+local function source_error(origin)
+  if not api.nvim_buf_is_loaded(origin.buf) then
+    return "The original buffer is gone. Ask a new question from a source buffer."
+  end
+  local secrets = require("slop.core.secrets")
+  if secrets.is_blocked(origin.buf) or (origin.effective ~= origin.path and secrets.is_blocked(origin.path)) then
+    return "This buffer is blocked by the secrets policy; nothing was sent."
+  end
+  if
+    api.nvim_buf_get_name(origin.buf) ~= origin.path
+    or secrets.effective_path(origin.buf) ~= origin.effective
+    or not require("slop.modules.ask.tools").same_project(origin)
+  then
+    return "The source or project changed. Ask again from a source buffer."
+  end
+end
+
+local function refuse(job, reason)
+  if job.preview then
+    M.cancel()
+    notify(reason)
+  else
+    finish(job, reason, true)
+  end
+end
+
+-- Check again after asynchronous lookups and before either transport can see the request.
+local function ready(job)
   if current ~= job then
     return
   end
-  -- A follow-up must not replay old snippets under a changed secrets policy or send them to a new provider.
-  if job.generation ~= require("slop.core.secrets").generation() then
-    return finish(job, "Configuration changed. Ask again to refresh the context.", true)
+  local err = source_error(job)
+  if err then
+    return refuse(job, err)
+  elseif job.generation ~= require("slop.core.secrets").generation() then
+    return refuse(job, "Configuration changed. Ask again to refresh the context.")
+  elseif job.preview and #job.history > 0 and view().origin(true) ~= job.origin then
+    return refuse(job, "The original conversation is gone. Nothing was sent.")
+  elseif job.selection and not require("slop.modules.ask.tools").selection_range(job) then
+    return refuse(job, "The selection was deleted or reloaded. Nothing was sent.")
+  elseif job.source_tick and job.source_tick ~= api.nvim_buf_get_changedtick(job.buf) then
+    return refuse(job, "The source changed. Preview the question again.")
+  elseif job.preview_tick and job.preview_tick ~= api.nvim_buf_get_changedtick(job.preview_buf) then
+    return refuse(job, "The preview was edited. Preview the question again.")
+  end
+  return true
+end
+
+local function send(job, context)
+  if not ready(job) then
+    return
   end
   local messages = require("slop.modules.ask.tools").messages(job.history)
   table.insert(messages, { role = "user", content = redact(context) })
+  if job.preview then
+    if not job.messages then
+      job.messages = messages
+      job.preview_tick = view().review(job.preview_buf, job.route.provider, system, messages)
+      return
+    end
+    if not vim.deep_equal(job.messages, messages) then
+      return refuse(job, "Project context changed. Preview the question again.")
+    end
+    job.preview, job.preview_tick = false, nil
+    view().close_preview(job.preview_buf)
+    view().open(job.origin, job.question)
+    if not ready(job) then
+      return
+    end
+  end
   view().show("Asking about the project…")
   -- Both transports supply the answer so far. Batch bursts and redact across chunk boundaries.
-  local partial
-  local function preview()
+  local pending
+  local function show_partial()
     if current == job then
-      view().show(redact(partial))
+      view().show(redact(job.partial))
     end
-    partial = nil
+    pending = false
   end
   local ok, handle = pcall(require("slop.services.ai.backend").request, "ask", job.cfg, {
     cwd = job.root,
@@ -94,10 +159,11 @@ local function send(job, context)
       if current ~= job then
         return
       end
-      if not partial then
-        vim.defer_fn(preview, 30)
+      job.partial = text
+      if not pending then
+        pending = true
+        vim.defer_fn(show_partial, 30)
       end
-      partial = text
     end,
     on_done = vim.schedule_wrap(function(text, err)
       if current ~= job then
@@ -105,6 +171,9 @@ local function send(job, context)
       end
       job.stop = nil
       if err then
+        if text and text:find("%S") then
+          job.partial = text
+        end
         local why = type(err) == "table" and err.message or tostring(err)
         return finish(job, "Ask failed: " .. redact(tostring(why)), true)
       end
@@ -113,7 +182,7 @@ local function send(job, context)
       end
       finish(job, text)
     end),
-  })
+  }, job.route)
   if not ok then
     return finish(job, "Ask failed: " .. redact(tostring(handle)), true)
   end
@@ -122,83 +191,201 @@ local function send(job, context)
   end
 end
 
-local function start(origin, question)
+local function collect(job, editor)
+  local context = { "Question: " .. job.question, editor }
+  if job.source_only then
+    return send(job, table.concat(context, "\n\n"))
+  end
+  local tools = require("slop.modules.ask.tools")
+  local terms = tools.terms(job.question, job.history)
+  tools.lsp(job, terms[1], function(symbols)
+    tools.search(job, terms, function(results)
+      context[3] = (terms[1] and "LSP workspace symbols:\n" or "LSP definition:\n") .. symbols
+      context[4] = "Project search:\n" .. results
+      send(job, table.concat(context, "\n\n"))
+    end)
+  end)
+end
+
+local function confirm(job)
+  if not job.preview or not job.messages or job.checking or not ready(job) then
+    return
+  end
+  if not job.route.provider then
+    return notify(require("slop.services.ai.backend").missing)
+  end
+  job.checking = true
+  -- Re-read the same sources, including other buffers, diagnostics, LSP and disk matches.
+  local tools = require("slop.modules.ask.tools")
+  local editor = tools.editor(job, tools.selection_range(job.origin))
+  collect(job, editor)
+end
+
+local function start(origin, question, range, preview)
   local config = require("slop.config")
   if not config.enabled("ask") then
     return
   end
-  if not api.nvim_buf_is_valid(origin.buf) then
-    return notify("The original buffer is gone. Ask a new question from a source buffer.")
+  local err = source_error(origin)
+  if err then
+    return notify(err)
   end
   local secrets = require("slop.core.secrets")
-  if secrets.is_blocked(origin.buf) then
-    return notify("This buffer is blocked by the secrets policy; nothing was sent.")
-  end
   if #origin.history > 0 and origin.generation ~= secrets.generation() then
     return notify("Configuration changed. Ask a new question from a source buffer.")
   end
   if #config.errors("ask") > 0 or #config.errors("ai") > 0 then
     return notify("Invalid AI configuration (see :checkhealth slop).")
   end
-  M.cancel()
   local tools = require("slop.modules.ask.tools")
+  local cfg = config.get("ask")
+  local route = require("slop.services.ai.backend").snapshot("ask", cfg)
+  if not preview and not route.provider then
+    return notify(require("slop.services.ai.backend").missing)
+  end
+  if origin.source_only and route.provider == "acp" then
+    -- Even an agent with permission requests disabled can use its own tools in the session cwd.
+    return notify("Ask with ACP requires a project marker. Nothing was sent.")
+  end
   origin.generation = secrets.generation()
   question = redact(question)
   local job = vim.tbl_extend("force", origin, {
-    cfg = config.get("ask"),
+    origin = origin,
+    cfg = cfg,
+    route = route,
     question = question,
+    preview = preview,
+    source_tick = preview and api.nvim_buf_get_changedtick(origin.buf) or nil,
   })
-  local terms = tools.terms(question)
-  local editor = tools.editor(job)
-  view().open(origin, question)
+  local editor, truncated = tools.editor(job, range)
+  if range and editor == "" then
+    return notify("Ask cannot include selections from this buffer. Nothing was sent.")
+  end
+  if origin.source_only and editor == "" then
+    return notify("No project marker or eligible source context. Nothing was sent.")
+  end
+  if truncated then
+    notify("Only the beginning of the selection fits in the Ask context.")
+  end
+  M.cancel()
+  if preview then
+    job.preview_buf = view().preview(
+      function()
+        confirm(job)
+      end,
+      M.cancel,
+      function()
+        if current == job and job.preview then
+          job.preview_buf = nil
+          M.cancel()
+        end
+      end
+    )
+  else
+    view().open(origin, question)
+  end
   current = job
-  tools.lsp(job, terms[1], function(symbols)
-    tools.search(job, terms, function(results)
-      send(
-        job,
-        table.concat({
-          "Question: " .. question,
-          editor,
-          (terms[1] and "LSP workspace symbols:\n" or "LSP definition:\n") .. symbols,
-          "Project search:\n" .. results,
-        }, "\n\n")
-      )
-    end)
-  end)
+  collect(job, editor)
+  return true
 end
 
-local function ask(origin, question)
+local function ask(origin, question, range, preview)
+  local backend = require("slop.services.ai.backend")
+  if not preview and not backend.resolve("ask", require("slop.config").get("ask")).provider then
+    return notify(backend.missing)
+  end
+  local tools = require("slop.modules.ask.tools")
+  if range then
+    tools.track_selection(origin, range)
+  end
+  -- A retry may start after the previous selection was deleted. Losing a selection
+  -- that was still present when the prompt opened must instead stop submission.
+  local expected = range or tools.selection_range(origin)
+  local function submit(text)
+    local active = tools.selection_range(origin)
+    if origin.selection and not active then
+      tools.untrack_selection(origin)
+      if range or expected then
+        return notify("The selection was deleted or reloaded while the prompt was open. Nothing was sent.")
+      elseif #origin.history > 0 and api.nvim_buf_is_loaded(origin.buf) then
+        return notify("The original selection is no longer available. Ask again without it or select new text.")
+      end
+    end
+    if not start(origin, text, active, preview) and range then
+      tools.untrack_selection(origin)
+    end
+  end
   if question and vim.trim(question) ~= "" then
-    return start(origin, vim.trim(question))
+    return submit(vim.trim(question))
   end
   prompt = require("slop.core.ui.input").open({
-    title = #origin.history > 0 and "Slop Ask · Follow-up" or "Slop Ask",
-    footer = "<Enter> ask · <C-c> cancel",
+    title = preview and "Slop Ask · Preview" or (#origin.history > 0 and "Slop Ask · Follow-up" or "Slop Ask"),
+    anchor = range and { buf = origin.buf, row = range[1], end_row = range[3] },
+    footer = preview and "<Enter> preview · <C-c> cancel" or "<Enter> ask · <C-c> cancel",
     submit_on_enter = true,
     on_submit = function(text)
       prompt = nil
-      start(origin, text)
+      submit(text)
     end,
     on_cancel = function()
       prompt = nil
+      if range then
+        tools.untrack_selection(origin)
+      end
     end,
   })
 end
 
 --- In the answer split, continue the conversation. Elsewhere, capture a fresh source before prompting.
-function M.ask(question)
+local function request(question, cmd, preview)
   if not require("slop.config").enabled("ask") then
     return
   end
+  local buf, cursor = api.nvim_get_current_buf(), api.nvim_win_get_cursor(0)
+  if current and current.preview_buf == buf then
+    return notify("Use <CR> to send the preview or q to cancel.")
+  end
+  local range, linewise = require("slop.core.util").take_visual_region(buf)
   local origin = view().origin()
-    or {
-      win = api.nvim_get_current_win(),
-      buf = api.nvim_get_current_buf(),
-      cursor = api.nvim_win_get_cursor(0),
-      root = require("slop.core.project").root(),
-      history = {},
-    }
-  return ask(origin, question)
+  if origin then
+    return ask(origin, question, nil, preview)
+  end
+  if cmd and cmd.range and cmd.range > 0 then
+    if
+      type(cmd.line1) ~= "number"
+      or type(cmd.line2) ~= "number"
+      or cmd.line1 % 1 ~= 0
+      or cmd.line2 % 1 ~= 0
+      or cmd.line1 < 1
+      or cmd.line2 < cmd.line1
+      or cmd.line2 > api.nvim_buf_line_count(buf)
+    then
+      return notify("Ask requires a valid line range.")
+    end
+    local last = api.nvim_buf_get_lines(buf, cmd.line2 - 1, cmd.line2, false)[1]
+    range, linewise = { cmd.line1 - 1, 0, cmd.line2 - 1, #last }, true
+  end
+  origin = require("slop.modules.ask.tools").source(buf)
+  origin.win = api.nvim_get_current_win()
+  origin.cursor = cursor
+  origin.linewise = linewise
+  origin.history = {}
+  return ask(origin, question, range, preview)
+end
+
+function M.ask(question, cmd)
+  return request(question, cmd, false)
+end
+
+--- Review a question and its context before sending. Optional lines are inclusive and 1-based.
+---@param question? string
+---@param lines? [integer, integer]
+function M.preview(question, lines)
+  local cmd
+  if lines then
+    cmd = { range = 2, line1 = lines[1], line2 = lines[2] }
+  end
+  return request(question, cmd, true)
 end
 
 --- Also allow an explicit follow-up after closing the split or jumping to a citation.
@@ -206,12 +393,22 @@ function M.followup(question)
   if not require("slop.config").enabled("ask") then
     return
   end
+  if current and current.preview_buf == api.nvim_get_current_buf() then
+    return notify("Use <CR> to send the preview or q to cancel.")
+  end
   local origin = view().origin(true)
   if not origin or #origin.history == 0 then
     return notify("No completed answer to follow up on.")
   end
-  if not view().origin() then
-    if require("slop.core.project").root() ~= origin.root then
+  local here = view().origin()
+  if here ~= origin then
+    local buf = here and here.buf or api.nvim_get_current_buf()
+    local source = here or require("slop.modules.ask.tools").source(buf)
+    if
+      source.root ~= origin.root
+      or source.source_only ~= origin.source_only
+      or (origin.source_only and buf ~= origin.buf)
+    then
       return notify("The last answer belongs to a different project.")
     end
     if require("slop.core.secrets").is_blocked(0) then
@@ -237,11 +434,9 @@ return {
   name = "ask",
   description = "Ask questions about the project and jump to cited code",
   services = { "ai" },
+  open_keys = { "provider", "api", "acp" },
   defaults = {
     enabled = true,
-    provider = "api",
-    api = {},
-    acp = {},
     max_tokens = 2048,
     timeout = 60000,
     keymaps = {
@@ -263,11 +458,23 @@ return {
     end
   end,
   setup = function()
+    local group = require("slop.core.util").augroup("ask")
     api.nvim_create_autocmd("BufHidden", {
-      group = require("slop.core.util").augroup("ask"),
+      group = group,
       pattern = "slop://ask",
       callback = function()
-        M.cancel()
+        if not current or not current.preview then
+          M.cancel()
+        end
+      end,
+    })
+    api.nvim_create_autocmd("BufUnload", {
+      group = group,
+      pattern = "slop://ask",
+      callback = function(ev)
+        if package.loaded["slop.modules.ask.view"] then
+          view().forget(ev.buf)
+        end
       end,
     })
   end,
@@ -281,14 +488,23 @@ return {
   commands = {
     run = {
       default = true,
-      desc = "ask a question",
-      impl = function(args)
-        M.ask(table.concat(args, " "))
+      desc = "[range] ask a question",
+      impl = function(args, cmd)
+        M.ask(table.concat(args, " "), cmd)
+      end,
+    },
+    preview = {
+      desc = "[range] review context before sending",
+      impl = function(args, cmd)
+        request(table.concat(args, " "), cmd, true)
       end,
     },
     followup = {
       desc = "ask a follow-up question",
-      impl = function(args)
+      impl = function(args, cmd)
+        if cmd and cmd.range and cmd.range > 0 then
+          return notify("Follow-ups use the original selection. Use :SlopAsk to ask about a new selection.")
+        end
         M.followup(table.concat(args, " "))
       end,
     },
@@ -297,7 +513,7 @@ return {
     quickfix = { desc = "send references to quickfix", nargs = 0, impl = M.quickfix },
   },
   keymaps = {
-    ask = { mode = "n", desc = "ask about the project", rhs = M.ask },
+    ask = { mode = { "n", "x" }, desc = "ask about the project or selection", rhs = M.ask },
     followup = key("ask a follow-up question", M.followup),
     jump = key("jump to reference", function()
       view().jump()

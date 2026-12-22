@@ -32,6 +32,7 @@ local api = vim.api
 ---@field persist_mode? boolean         restore the mode it was left in (default true)
 ---@field hide_on_leave? boolean        hide the float when focus leaves it (default false)
 ---@field close_on_exit? boolean|"success"  wipe buffer when the job exits (default true)
+---@field interactive_shell? boolean    protect tabs from completion and wait for output on plain shells
 ---@field on_open? fun(term: slop.Term)     after the job started (buffer exists)
 ---@field on_exit? fun(term: slop.Term, code: integer)
 
@@ -42,7 +43,7 @@ local api = vim.api
 
 ---@class slop.term.SendOpts
 ---@field submit? boolean               append <CR> (default true)
----@field paste? boolean|"auto"         bracketed paste; "auto" (default) = only for multi-line text
+---@field paste? boolean|"auto"         bracketed paste; "auto" (default) = multi-line or tabbed text
 ---@field dedent? boolean               strip common indent (default true)
 ---@field show? boolean                 show the terminal (without focusing it) after sending
 
@@ -62,8 +63,10 @@ local api = vim.api
 ---@field mode "t"|"n"                  remembered mode
 ---@field private _sizes table<string, integer>
 ---@field private _origin integer?
+---@field private _follow boolean       follow new output unless the user is reading earlier lines
 ---@field private _used integer
 ---@field private _job_cmd string|string[]  what jobstart() runs (`cmd` is for display)
+---@field private _input table           paste negotiation and pending sends for this job only
 local Term = {}
 Term.__index = Term
 
@@ -121,14 +124,15 @@ local function tab_slots()
   return slots[tab]
 end
 
---- Windows of the current tabpage showing this terminal.
+--- Windows showing this terminal. Toggling is local to a tab; stopping the job affects every tab.
+---@param all_tabs? boolean
 ---@return integer[]
-function Term:windows()
+function Term:windows(all_tabs)
   local out = {}
   if not (self.buf and api.nvim_buf_is_valid(self.buf)) then
     return out
   end
-  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+  for _, win in ipairs(all_tabs and api.nvim_list_wins() or api.nvim_tabpage_list_wins(0)) do
     if api.nvim_win_get_buf(win) == self.buf then
       out[#out + 1] = win
     end
@@ -147,7 +151,7 @@ function Term:layout_of(win)
   if float().is_float(win) then
     return "float"
   end
-  for layout, w in pairs(tab_slots()) do
+  for layout, w in pairs(slots[api.nvim_win_get_tabpage(win)] or {}) do
     if w == win then
       return layout
     end
@@ -187,10 +191,14 @@ local function remember_mode(t)
   t.mode = m:sub(1, 1) == "t" and "t" or "n"
 end
 
+local function remember_scroll(t, win)
+  t._follow = api.nvim_win_get_cursor(win)[1] >= api.nvim_buf_line_count(t.buf)
+end
+
 --- Only non-float window of the tab?
 local function is_last_window(win)
   local n = 0
-  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+  for _, w in ipairs(api.nvim_tabpage_list_wins(api.nvim_win_get_tabpage(win))) do
     if not float().is_float(w) then
       n = n + 1
     end
@@ -199,13 +207,22 @@ local function is_last_window(win)
 end
 
 --- A buffer to put in a last window instead of closing it.
-local function fallback_buf(t)
-  local alt = vim.fn.bufnr("#")
-  if alt > 0 and alt ~= t.buf and api.nvim_buf_is_valid(alt) and vim.bo[alt].buflisted then
+local function fallback_buf(win)
+  local function editable(b)
+    return b > 0
+      and api.nvim_buf_is_loaded(b)
+      and vim.bo[b].buflisted
+      and vim.bo[b].buftype == ""
+      and vim.bo[b].modifiable
+  end
+  local alt = api.nvim_win_call(win, function()
+    return vim.fn.bufnr("#")
+  end)
+  if editable(alt) then
     return alt
   end
   for _, b in ipairs(api.nvim_list_bufs()) do
-    if b ~= t.buf and vim.bo[b].buflisted and api.nvim_buf_is_loaded(b) and vim.bo[b].buftype ~= "terminal" then
+    if editable(b) then
       return b
     end
   end
@@ -247,9 +264,10 @@ end
 ---@param t slop.Term
 ---@param win integer
 local function close_window(t, win)
-  if not api.nvim_win_is_valid(win) then
+  if not api.nvim_win_is_valid(win) or api.nvim_win_get_buf(win) ~= t.buf then
     return
   end
+  remember_scroll(t, win)
   cancel_insert(t)
   local layout = t:layout_of(win)
   if layout == "split" then
@@ -259,7 +277,7 @@ local function close_window(t, win)
   end
   if is_last_window(win) then
     release_window(win)
-    api.nvim_win_set_buf(win, fallback_buf(t))
+    api.nvim_win_set_buf(win, fallback_buf(win))
     return
   end
   pcall(api.nvim_win_close, win, true)
@@ -271,6 +289,20 @@ local function restore_origin(t, was_current)
       api.nvim_set_current_win(t._origin)
     end
   end
+end
+
+local function close_windows(t, all_tabs)
+  local wins = t:windows(all_tabs)
+  local was_current = vim.tbl_contains(wins, api.nvim_get_current_win())
+  if was_current then
+    remember_mode(t)
+  end
+  for _, win in ipairs(wins) do
+    close_window(t, win)
+  end
+  t.win = nil
+  restore_origin(t, was_current)
+  return was_current
 end
 
 local function enter_mode(t, insert)
@@ -335,12 +367,7 @@ local function on_exit(t, code)
     return
   end
   if coe == true or (coe == "success" and code == 0) then
-    local wins = t:windows()
-    local was_current = vim.tbl_contains(wins, api.nvim_get_current_win())
-    for _, win in ipairs(wins) do
-      close_window(t, win)
-    end
-    restore_origin(t, was_current)
+    close_windows(t, true)
     unregister(t)
     if buf and api.nvim_buf_is_valid(buf) then
       pcall(api.nvim_buf_delete, buf, { force = true })
@@ -351,13 +378,13 @@ local function on_exit(t, code)
 end
 
 --- argv to start: Neovim's default `nvim.terminal` TermClose handler deletes a terminal whose argv (argv[0] resolved
---- to a full path) equals 'shell' when it exits with 0. For `close_on_exit = false` the same shell is started through
---- an equivalent path ("/bin/./zsh") so the buffer is kept; other terminals keep that default.
+--- to a full path) equals 'shell' when it exits with 0. That can close an entire tab before on_exit() can restore
+--- its last window. Use an equivalent path ("/bin/./zsh") so slop handles its own exits, even for close_on_exit=true.
 ---@param t slop.Term
 ---@return string|string[]
 local function job_argv(t)
   local cmd = t._job_cmd
-  if t.spec.close_on_exit ~= false or type(cmd) ~= "table" or not cmd[1] then
+  if type(cmd) ~= "table" or not cmd[1] then
     return cmd
   end
   local exe = vim.fn.exepath(cmd[1])
@@ -373,11 +400,39 @@ local function job_argv(t)
   return argv
 end
 
+--- Discard sends waiting for a prompt. A restart gets a separate tracker even if the same Term is reused.
+function M.cancel_pending(t)
+  local pending = t._input.pending
+  t._input.pending = nil
+  if pending and not pending.timer:is_closing() then
+    pending.timer:close()
+  end
+end
+
+-- A PTY exists before its line editor is ready. Observe the program setting/resetting DEC private mode
+-- 2004; a single control sequence can span stdout callbacks. Neovim still does the actual paste.
+local function watch_paste(input)
+  local tail = ""
+  return function(_, data)
+    local text = tail .. table.concat(data, "\n")
+    tail = text:sub(-7)
+    input.output = true
+    for mode in text:gmatch("\27%[%?2004([hl])") do
+      input.seen = true
+      input.ready = mode == "h"
+    end
+    if input.ready and input.pending then
+      vim.schedule(input.pending.flush)
+    end
+  end
+end
+
 ---@param t slop.Term
 ---@return boolean ok, string? err
 local function start(t)
   local buf = api.nvim_create_buf(false, true)
   local job_cmd = job_argv(t)
+  local input = {}
   local mode = api.nvim_get_mode().mode
   if terms[t.id] and terms[t.id] ~= t then
     t.id = next_id() -- restart of an unregistered terminal whose id was taken meanwhile
@@ -387,7 +442,9 @@ local function start(t)
       term = true,
       cwd = t.cwd,
       env = t.spec.env,
+      on_stdout = watch_paste(input),
       on_exit = function(job_id, code)
+        input.ended = true
         vim.schedule(function()
           local dead = dying[job_id] -- stopped by kill(): its buffer can go now
           dying[job_id] = nil
@@ -395,6 +452,7 @@ local function start(t)
             pcall(api.nvim_buf_delete, dead, { force = true })
           end
           if t.job == job_id then -- ignore the exit of a previous run (kill() + show())
+            M.cancel_pending(t)
             on_exit(t, code)
           end
         end)
@@ -414,7 +472,8 @@ local function start(t)
     -- the error comes through nvim_buf_call: keep the message, drop the Lua traceback / prefixes
     return false, (err:gsub("\nstack traceback:.*$", ""):gsub("^Lua: ", ""):gsub("^Vim:", ""))
   end
-  t.buf, t.job, t.exit_code = buf, job, nil
+  t.buf, t.job, t.exit_code, t._input = buf, job, nil, input
+  t._follow = true
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].buflisted = false
   vim.b[buf].slop_term = t.id
@@ -422,16 +481,16 @@ local function start(t)
     vim.bo[buf].filetype = "slopterm"
   end)
   local grp = group()
-  local ended = false -- the job of THIS run has exited (TermClose)
   api.nvim_create_autocmd("BufWipeout", {
     group = grp,
-    buf = buf,
+    buffer = buf,
     once = true,
     desc = "slop: unregister terminal",
     callback = function()
       -- (not for the buffer of an earlier run that kill() left to be deleted: `t` may be running again)
       if t.buf == buf then
         cancel_insert(t)
+        M.cancel_pending(t)
         t.buf = nil
         unregister(t)
       end
@@ -439,12 +498,10 @@ local function start(t)
   })
   api.nvim_create_autocmd("BufUnload", {
     group = grp,
-    buf = buf,
+    buffer = buf,
     desc = "slop: give the terminal's windows back",
     callback = function()
-      -- The buffer goes away under its windows: Neovim's own TermClose handler deletes a 'shell' terminal that
-      -- exited with 0 before on_exit() runs, or the user typed `:bd!` / `:bw!`. A window that stays open then
-      -- (the last one of its tab) gets another buffer.
+      -- The buffer goes away under its windows (e.g. `:bd!` / `:bw!`). The last window gets another buffer.
       for _, win in ipairs(vim.fn.win_findbuf(buf)) do
         release_window(win)
       end
@@ -452,10 +509,10 @@ local function start(t)
   })
   api.nvim_create_autocmd("TermClose", {
     group = grp,
-    buf = buf,
+    buffer = buf,
     desc = "slop: a kept terminal leaves Terminal mode",
     callback = function()
-      ended = true
+      input.ended = true
       local coe = t.spec.close_on_exit
       -- (right now, not in on_exit(), which runs a tick later: a key typed in between would wipe the buffer)
       if t.buf == buf and (coe == false or (coe == "success" and vim.v.event.status ~= 0)) then
@@ -465,13 +522,13 @@ local function start(t)
   })
   api.nvim_create_autocmd("TermEnter", {
     group = grp,
-    buf = buf,
+    buffer = buf,
     desc = "slop: show()'s startinsert took effect",
     callback = function()
       if insert_pending == t then
         insert_pending = nil
       end
-      if ended or (t.buf == buf and t.exit_code ~= nil) then
+      if input.ended or (t.buf == buf and t.exit_code ~= nil) then
         -- a kept terminal whose job exited stays in Normal mode: the first key typed in Terminal mode wipes it
         vim.cmd.stopinsert()
       end
@@ -479,12 +536,15 @@ local function start(t)
   })
   api.nvim_create_autocmd("WinLeave", {
     group = grp,
-    buf = buf,
+    buffer = buf,
     desc = "slop: terminal mode / hide on leave",
     callback = function()
       local win = api.nvim_get_current_win()
       cancel_insert(t) -- left (closed, or focus moved) in the tick show() ran in
       remember_mode(t)
+      if t.buf == buf then
+        remember_scroll(t, win)
+      end
       if t.spec.hide_on_leave and float().is_float(win) then
         vim.schedule(function()
           if api.nvim_win_is_valid(win) and api.nvim_get_current_win() ~= win and api.nvim_win_get_buf(win) == buf then
@@ -614,12 +674,24 @@ local function open_window(t, layout, enter)
   if win and api.nvim_win_is_valid(win) and vim.b[api.nvim_win_get_buf(win)].slop_term then
     -- occupied slot: swap the buffer. Switching buffers resets the window-local options, so everything a new window
     -- gets is applied again for THIS terminal (its wo, float size / border / title)
+    local previous = M.from_buf(api.nvim_win_get_buf(win))
+    if previous then
+      remember_scroll(previous, win)
+    end
+    if previous and win == api.nvim_get_current_win() then
+      cancel_insert(previous)
+      remember_mode(previous)
+    end
     api.nvim_set_option_value("winfixbuf", false, { win = win, scope = "local" })
     api.nvim_win_set_buf(win, t.buf)
+    if previous and previous.win == win then
+      previous.win = nil
+    end
     if layout == "float" then
       local fo = float_opts(t, enter)
       local h = float().get(win)
       if h then
+        h.buf = t.buf
         h.opts = fo -- the previous terminal's float options must not stick (also on VimResized)
         h:update()
       end
@@ -682,8 +754,12 @@ function M.show(term, opts)
   t.layout = layout
 
   local cur = api.nvim_get_current_win()
-  if vim.b[api.nvim_win_get_buf(cur)].slop_term == nil then
+  local here = M.from_buf(api.nvim_win_get_buf(cur))
+  if not here then
     t._origin = cur
+  elseif here ~= t then
+    -- Switching sessions in the same slot must keep the original file window.
+    t._origin = here._origin
   end
   local win
   for _, w in ipairs(t:windows()) do
@@ -705,6 +781,11 @@ function M.show(term, opts)
       return nil
     end
     win = res
+    -- Leave Neovim's restored reading position alone on a plain toggle.
+    -- A new job or a send to a hidden job needs a cursor on the last row.
+    if t._follow then
+      api.nvim_win_set_cursor(win, { api.nvim_buf_line_count(t.buf), 0 })
+    end
   end
   t.win = win
   if enter then
@@ -713,25 +794,15 @@ function M.show(term, opts)
   return t
 end
 
---- Hide every window of the current tabpage showing the terminal (job and scrollback persist).
+--- Hide the terminal (job and scrollback persist).
 ---@param term slop.Term|integer|string
-function M.hide(term)
+---@param all_tabs? boolean  default: current tab only
+function M.hide(term, all_tabs)
   local t = resolve(term)
   if not t then
     return
   end
-  local cur = api.nvim_get_current_win()
-  local wins = t:windows()
-  local was_current = vim.tbl_contains(wins, cur)
-  if was_current then
-    remember_mode(t)
-  end
-  for _, win in ipairs(wins) do
-    close_window(t, win)
-  end
-  t.win = nil
-  restore_origin(t, was_current)
-  if was_current then
+  if close_windows(t, all_tabs) then
     vim.cmd.stopinsert()
   end
 end
@@ -805,7 +876,7 @@ end
 --- Lines to send for `data` (trailing blank lines dropped, CR stripped, dedented) and whether to paste them.
 ---@param data string|string[]
 ---@param opts slop.term.SendOpts
----@return string[] lines, boolean paste
+---@return string[] lines, boolean paste, boolean sensitive
 local function prepare(data, opts)
   local lines = type(data) == "string" and vim.split(data, "\n", { plain = true }) or vim.list_extend({}, data)
   while #lines > 1 and lines[#lines] == "" do
@@ -821,7 +892,8 @@ local function prepare(data, opts)
   if paste == nil then
     paste = "auto"
   end
-  return lines, paste == true or (paste == "auto" and #lines > 1)
+  local sensitive = #lines > 1 or (lines[1] or ""):find("[\t\r\n]") ~= nil
+  return lines, paste == true or (paste == "auto" and sensitive), sensitive
 end
 
 --- Bytes of `data` for a program that enabled bracketed paste (pure; exposed for tests). send() pastes through
@@ -844,8 +916,7 @@ end
 
 --- Paste `lines` into the terminal buffer: Neovim's terminal paste, which wraps them in ESC[200~ / ESC[201~ only
 --- when the program enabled bracketed paste (other programs would get the escape sequences as input).
---- Without 'termpastefilter': by default it removes every TAB (and BS, ESC, DEL) from pasted text, and what is
---- sent must arrive as it is, like the lines that are typed (tab-indented code, a TAB in a string).
+--- Without 'termpastefilter': it can remove TAB (e.g. by default on 0.12) from tab-indented code or a string.
 ---@param buf integer
 ---@param lines string[]
 ---@return boolean pasted
@@ -866,12 +937,82 @@ local function paste(buf, lines)
   return ok
 end
 
---- Send text to the job (bracketed paste for multi-line text by default, when the program supports it; <CR>
---- appended).
+local function refuse(reason)
+  log().notify("input not sent: " .. reason, vim.log.levels.WARN)
+  return false
+end
+
+local function write(t, request)
+  local input, lines = t._input, request.lines
+  local bytes = request.submit and "\r" or ""
+  if request.paste then
+    if not input.ready then
+      -- A REPL can use plain input even when its parent shell used bracketed paste.
+      -- Never send an unsubmitted block as keystrokes. Tabs can trigger shell completion.
+      local shell = t.spec.interactive_shell or t.spec.cmd == nil
+      if not request.submit or (shell and not input.output) then
+        return refuse("terminal has not enabled bracketed paste")
+      end
+      if shell then
+        for _, line in ipairs(lines) do
+          if line:find("\t", 1, true) then
+            return refuse("pasting tabs requires bracketed paste in this shell")
+          end
+        end
+      end
+    end
+    if not paste(t.buf, lines) then
+      return refuse("terminal paste failed")
+    end
+  else
+    bytes = table.concat(lines, "\r") .. bytes
+  end
+  if bytes ~= "" and not pcall(api.nvim_chan_send, t.job, bytes) then
+    return refuse("terminal channel closed")
+  end
+  return true
+end
+
+-- Keep later sends behind a cold paste, including a separate <CR>. Never block the editor waiting for
+-- a shell's startup files. A plain program pays the grace period once, until it negotiates paste.
+local function deliver(t, request)
+  local input = t._input
+  if input.pending then
+    table.insert(input.pending, request)
+    return true
+  end
+  if not request.paste or input.ready or (input.plain and not input.seen) then
+    return write(t, request)
+  end
+  local pending = { request }
+  input.pending = pending
+  local function flush(timeout)
+    if t._input ~= input or input.pending ~= pending or (not input.ready and not timeout) then
+      return
+    end
+    M.cancel_pending(t)
+    if input.ended or not t.buf or not t:is_running() or t._input ~= input then
+      return
+    end
+    input.plain = not input.seen
+    for _, queued in ipairs(pending) do
+      if not write(t, queued) then
+        break -- e.g. do not submit an unrelated line after refusing a paste
+      end
+    end
+  end
+  pending.flush = flush
+  pending.timer = vim.defer_fn(function()
+    flush(true)
+  end, 750)
+  return true
+end
+
+--- Send text to the job, waiting for bracketed paste asynchronously when necessary.
 ---@param term slop.Term|integer|string
 ---@param data string|string[]
 ---@param opts? slop.term.SendOpts
----@return boolean sent
+---@return boolean accepted
 function M.send(term, data, opts)
   local t = resolve(term)
   if not t then
@@ -890,14 +1031,21 @@ function M.send(term, data, opts)
     log().warn("terminal %s has exited", t.name)
     return false
   end
-  local lines, as_paste = prepare(data, opts)
-  if as_paste and paste(t.buf, lines) then
-    if opts.submit ~= false then
-      api.nvim_chan_send(t.job, "\r")
-    end
-  else
-    api.nvim_chan_send(t.job, M.encode(data, vim.tbl_extend("force", opts, { paste = false })))
+  local lines, as_paste, sensitive = prepare(data, opts)
+  if opts.submit == false and sensitive and not as_paste then
+    return refuse("unsubmitted multiline or tabbed input requires paste")
   end
+  if as_paste then
+    for _, line in ipairs(lines) do
+      if line:find("\27[201~", 1, true) then
+        return refuse("text contains a bracketed paste terminator")
+      end
+    end
+  end
+  if not deliver(t, { lines = lines, paste = as_paste, submit = opts.submit ~= false }) then
+    return false
+  end
+  t._follow = true
   if opts.show and not t:is_visible() then
     M.show(t, { enter = false })
   end
@@ -918,13 +1066,9 @@ function M.kill(term)
   if not t then
     return
   end
-  local wins = t:windows()
-  local was_current = vim.tbl_contains(wins, api.nvim_get_current_win())
   cancel_insert(t) -- also when its windows were already gone
-  for _, win in ipairs(wins) do
-    close_window(t, win)
-  end
-  restore_origin(t, was_current)
+  M.cancel_pending(t)
+  close_windows(t, true)
   unregister(t)
   local buf, job = t.buf, t.job
   t.buf = nil

@@ -49,6 +49,43 @@ describe(":Slop", function()
     assert.are.same({ "term" }, complete("5Sl te"))
   end)
 
+  it("discovers the new commands without activating modules or reading credentials", function()
+    local calls = 0
+    require("slop").setup({
+      ai = {
+        api = {
+          service = "mistral",
+          model = "example",
+          api_key = function()
+            calls = calls + 1
+            return "test"
+          end,
+        },
+      },
+    })
+    local reg = require("slop.core.registry")
+    for name, action in pairs({
+      ask = "preview",
+      color = "toggle",
+      commit = "preview",
+      complete = "sources",
+      context = "pick",
+      doc = "check",
+      edit = "reviews",
+      marks = "set",
+      progress = "cancel",
+      rest = "plan",
+      term = "use",
+      todo = "list",
+    }) do
+      local loaded = reg.is_loaded(name)
+      local prefix = "Slop " .. name .. " "
+      assert.truthy(vim.tbl_contains(complete(prefix), action), prefix .. action)
+      assert.equal(loaded, reg.is_loaded(name), name)
+    end
+    assert.equal(0, calls)
+  end)
+
   it("completes the word at the cursor, not at the end of the line", function()
     local c = require("slop.core.commands")
     -- what Nvim passes a Lua completion: the whole line, the cursor position (bytes before it) and an
@@ -125,6 +162,28 @@ describe(":Slop", function()
     assert.matches("disabled", notes[#notes].msg)
     vim.cmd("Slop")
     assert.matches("usage", notes[#notes].msg)
+  end)
+
+  it("reports a broken runtimepath spec by field instead of suggesting enable", function()
+    local dir, rtp = h.tmpdir("bad-spec"), vim.o.runtimepath
+    local source = [[
+return {
+  name = "typo", description = "broken", defaults = { enabled = true },
+  setup = function() end, comands = {},
+}
+]]
+    h.write(dir .. "/lua/slop/modules/typo/init.lua", source)
+    vim.opt.runtimepath:prepend(dir)
+    local ok, err = pcall(vim.cmd, "Slop typo")
+    vim.o.runtimepath = rtp
+    assert.truthy(ok, err)
+    assert.matches("typo: unknown spec field 'comands'", notes[#notes].msg)
+    assert.falsy(notes[#notes].msg:match("enable"))
+    local reg = require("slop.core.registry")
+    assert.equal("failed", reg.status("typo"))
+    assert.is_false(reg.is_loaded("typo"))
+    vim.cmd("Slop typo")
+    assert.matches("unknown spec field 'comands'", notes[#notes].msg)
   end)
 
   it(":Slop modules enable loads, :Slop log opens the log", function()

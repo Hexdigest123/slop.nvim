@@ -152,7 +152,9 @@ local function run_turn(id, sid, actions)
     elseif a.final_no_newline then
       io.stdout:write(vim.json.encode({ jsonrpc = "2.0", id = id, result = { stopReason = "end_turn" } }))
       io.stdout:flush()
-      os.exit(0)
+      return vim.schedule(function()
+        os.exit(0)
+      end)
     elseif a.sleep then
       sleep(a.sleep)
     elseif a.wait_cancel then
@@ -168,7 +170,9 @@ local function run_turn(id, sid, actions)
       io.stdout:write(a.stdout_garbage .. "\n")
       io.stdout:flush()
     elseif a.exit then
-      os.exit(a.exit)
+      return vim.schedule(function()
+        os.exit(a.exit)
+      end)
     elseif a.error then
       prompts[sid] = nil
       send({ id = id, error = a.error })
@@ -207,7 +211,9 @@ local function handle(msg)
       if plan.init_exit then
         io.stderr:write("mock: fatal startup error\n")
         io.stderr:flush()
-        os.exit(plan.init_exit)
+        return vim.schedule(function()
+          os.exit(plan.init_exit)
+        end)
       end
       send({
         id = msg.id,

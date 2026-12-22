@@ -353,6 +353,137 @@ describe("doc target (other)", function()
     assert.matches("no treesitter parser", err)
   end)
 
+  it("C++: skips ambiguous local construction but retains prototypes and constructors", function()
+    vim.opt.rtp:append(vim.fn.expand("~/.local/share/nvim/site"))
+    local ok, added = pcall(vim.treesitter.language.add, "cpp")
+    if not (ok and added) then
+      return pending("no cpp parser installed")
+    end
+    local buf = scratch({
+      "struct C {",
+      "  C(int);",
+      "  void method(T);",
+      "};",
+      "C::C(int) {}",
+      "int proto(T);",
+      "void outer(std::mutex& mu) {",
+      "  std::lock_guard<std::mutex> lock(mu);",
+      "  std::lock_guard lock2(mu);",
+      "  C local(mu);",
+      "  int typed(int n);",
+      "  int empty();",
+      "  extern int imported(T);",
+      "  void callback(T);",
+      "  std::unique_lock<std::mutex> guard(mu, std::defer_lock);",
+      "  std::unique_lock<std::mutex> lock3(impl::mu, ::std::defer_lock);",
+      "  int typed_ref(const std::mutex&);",
+      "  int typed_name(std::string s);",
+      "}",
+      "int outside(std::string);",
+    }, "cpp")
+    for row, name in pairs({
+      [1] = "C",
+      [2] = "method",
+      [4] = "C::C",
+      [5] = "proto",
+      [7] = "outer",
+      [8] = "outer",
+      [9] = "outer",
+      [10] = "typed",
+      [11] = "empty",
+      [12] = "imported",
+      [13] = "callback",
+      [14] = "outer",
+      [15] = "outer",
+      [16] = "typed_ref",
+      [17] = "typed_name",
+      [19] = "outside",
+    }) do
+      assert.equal(name, assert(require("slop").doc.find(buf, { row, 2 }, "func")).name, "row " .. row)
+    end
+  end)
+
+  it("C++: finds reference returns and skips construction in labels and preprocessor branches", function()
+    vim.opt.rtp:append(vim.fn.expand("~/.local/share/nvim/site"))
+    local ok, added = pcall(vim.treesitter.language.add, "cpp")
+    if not (ok and added) then
+      return pending("no cpp parser installed")
+    end
+    local buf = scratch({
+      "Widget& get_widget(int index);",
+      "const Widget &&get_other();",
+      "struct C {",
+      "  Widget& member();",
+      "};",
+      "void outer(int argc, char **argv) {",
+      "  std::string name(argv[1]);",
+      "  int typed(int a[10]);",
+      "  switch (argc) {",
+      "  case 1:",
+      "    Locker lock(mu);",
+      "    break;",
+      "  }",
+      "#ifdef ENABLE",
+      "  Locker guard(mu);",
+      "#endif",
+      "  Foo product(a * b);",
+      "  Foo mask(a & b);",
+      "  Foo both(a && b);",
+      "  extern Foo prototype(Type *arg);",
+      "  Foo explicit_type(const Type &arg);",
+      "}",
+    }, "cpp")
+    for row, name in pairs({
+      [0] = "get_widget",
+      [1] = "get_other",
+      [3] = "member",
+      [6] = "outer",
+      [7] = "typed",
+      [10] = "outer",
+      [14] = "outer",
+      [16] = "outer",
+      [17] = "outer",
+      [18] = "outer",
+      [19] = "prototype",
+      [20] = "explicit_type",
+    }) do
+      assert.equal(name, assert(require("slop").doc.find(buf, { row, 5 }, "func")).name, "row " .. row)
+    end
+  end)
+
+  it("C++: follows friend and linkage headers without consuming a braced linkage block", function()
+    vim.opt.rtp:append(vim.fn.expand("~/.local/share/nvim/site"))
+    local ok, added = pcall(vim.treesitter.language.add, "cpp")
+    if not (ok and added) then
+      return pending("no cpp parser installed")
+    end
+    local buf = scratch({
+      "struct C {",
+      "  /// Old.",
+      "  template <typename T>",
+      "  friend int f(T v) { return 1; }",
+      "};",
+      "/** Old. */",
+      'extern "C"',
+      "int g(int);",
+      "/** Group. */",
+      'extern "C" {',
+      "  /** Member. */",
+      "  int h(int);",
+      "}",
+    }, "cpp")
+    local doc = require("slop").doc
+    for _, case in ipairs({ { "f", 1, 3 }, { "g", 5, 7 }, { "h", 10, 11 } }) do
+      for row = case[2], case[3] do
+        local t = assert(doc.find(buf, { row, 0 }))
+        assert.equal(case[1], t.name)
+        assert.same({ case[2], case[2] + 1 }, t.range)
+        assert.same({ case[2] + 1, case[3] }, t.rows)
+      end
+    end
+    assert.is_nil((doc.find(buf, { 9, 0 }, "func")))
+  end)
+
   it("languages without a table use the core.ts fallback", function()
     local langs = require("slop.modules.doc.langs")
     assert.equal("func", langs.fallback_kind("function_definition"))
@@ -415,6 +546,12 @@ describe("doc target (other)", function()
     -- Python's grammar uses `string` even for f-strings and bytes. Those are code, not an old doc.
     local body = def:field("body")[1]
     local statement = node("expression_statement", { 3, 4, 3, 18 })
+    statement.child_count = function()
+      return 1
+    end
+    statement.has_error = function()
+      return false
+    end
     statement.named_child = function()
       return node("string", { 3, 4, 3, 18 })
     end
@@ -427,7 +564,10 @@ describe("doc target (other)", function()
       end
     end
     for _, prefix in ipairs({ "f", "b", "rb", "FR", "r", "u", "" }) do
-      vim.api.nvim_buf_set_lines(buf, 3, 4, false, { '    ' .. prefix .. '"""Example."""' })
+      vim.api.nvim_buf_set_lines(buf, 3, 4, false, { "    " .. prefix .. '"""Example."""' })
+      statement.range = function()
+        return 3, 4, 3, 18 + #prefix
+      end
       t = assert(target.build(buf, def, def, "func", "python", langs.langs.python))
       assert.same({ 3, prefix:find("[bBfF]") and 3 or 4 }, t.range)
     end

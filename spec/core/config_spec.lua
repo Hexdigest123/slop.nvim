@@ -127,6 +127,24 @@ describe("config", function()
     assert.equal("single", config.get("ui").border)
   end)
 
+  it("a failing ConfigChanged listener cannot stop :Slop modules or the startup key refresh", function()
+    vim.api.nvim_create_autocmd("User", {
+      pattern = "SlopConfigChanged",
+      once = true,
+      callback = function()
+        error("config listener failed")
+      end,
+    })
+    h.source_plugin()
+    local ok, err = pcall(vim.cmd, "Slop modules enable hello")
+    assert.truthy(ok, err)
+    assert.is_true(require("slop.core.registry").is_loaded("hello"))
+    assert.equal("<Plug>(slop-hello-greet)", vim.fn.maparg(" sH", "n"))
+    assert.truthy(vim.wait(1000, function()
+      return notes[1] and notes[1].msg:match("SlopConfigChanged.*config listener failed")
+    end))
+  end)
+
   it("registers user modules from opts.modules", function()
     config.setup({
       modules = {
@@ -156,7 +174,7 @@ describe("config", function()
 
   it("never echoes option values in validation errors, notifications or the log", function()
     local key = "sk-FAKE0000-0000-NOTAREALKEY"
-    config.setup({ ai = { providers = { fim = { api_key = key } } } })
+    config.setup({ ai = { providers = { fim = { kind = "fim", model = "test", url = "local", api_key = key } } } })
     local errs = config.errors("ai")
     assert.are.same({ "ai.providers.fim.api_key: expected env var name|function|false, got string" }, errs)
     for _, n in ipairs(notes) do

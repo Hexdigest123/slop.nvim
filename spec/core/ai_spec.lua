@@ -16,6 +16,68 @@ describe("the global AI switch", function()
     reg = require("slop.core.registry")
   end)
 
+  it("stays quiet on insert and commit, gives setup guidance on demand and leaves drafts untouched", function()
+    local root = h.tmpdir("unconfigured")
+    h.write(root .. "/.git/COMMIT_EDITMSG", "\n# empty commit\n")
+    h.write(root .. "/sample.lua", "return 1\n")
+    vim.cmd.cd(root)
+    h.source_plugin()
+    local ai, sent = require("slop.services.ai"), 0
+    ai.chat = function()
+      sent = sent + 1
+    end
+    ai.complete_fim = ai.chat
+    vim.cmd.edit(root .. "/sample.lua")
+    vim.cmd("doautocmd InsertEnter")
+    local complete = slop.complete
+    local edits = require("slop.services.ai.context.edits")
+    assert.is_false(complete.is_enabled())
+    assert.equal("undefined", complete.status().provider)
+    assert.is_false(edits.is_attached())
+    vim.cmd.edit(root .. "/.git/COMMIT_EDITMSG")
+    vim.bo.filetype = "gitcommit"
+    local flushed = false
+    vim.schedule(function()
+      flushed = true
+    end)
+    assert.truthy(vim.wait(1000, function()
+      return flushed
+    end))
+    assert.is_nil(slop.commit.state())
+    assert.same({}, notes)
+    vim.api.nvim_set_current_line("my unsaved draft")
+    local buf = vim.api.nvim_get_current_buf()
+    for _, command in ipairs({
+      "Slop commit!",
+      "SlopAsk why?",
+      "Slop edit",
+      "Slop doc",
+      "Slop rest gen",
+      "Slop rest fix",
+    }) do
+      local count = #notes
+      vim.cmd(command)
+      assert.truthy(#notes > count, command)
+      assert.matches(":Slop health", notes[#notes], command)
+      assert.equal(buf, vim.api.nvim_get_current_buf())
+      assert.equal("my unsaved draft", vim.api.nvim_get_current_line())
+    end
+    assert.is_false(complete.trigger())
+    assert.matches(":Slop health", notes[#notes])
+    assert.equal(0, sent)
+    assert.is_nil(package.loaded["slop.services.ai.acp.client"])
+    assert.equal("GET", slop.rest.parse({ "GET /status" }).requests[1].method)
+    slop.setup({ complete = h.mock_api() })
+    assert.is_true(edits.is_attached())
+    assert.is_true(complete.is_enabled())
+    slop.setup({})
+    assert.is_false(edits.is_attached())
+    assert.is_false(complete.is_enabled())
+    assert.equal("undefined", complete.status().provider)
+    assert.equal(0, sent)
+    vim.cmd("enew!")
+  end)
+
   it("works before startup, wins over runtime overrides and leaves ordinary REST and LSP features enabled", function()
     vim.g.slop = { ai = false, ask = { enabled = true }, doc = { enabled = true } }
     h.source_plugin()
@@ -131,11 +193,7 @@ describe("the global AI switch", function()
   end)
 
   it("skips provider checks while disabled", function()
-    local report = h.nvim([[
-require("slop").setup({ ai = false })
-vim.cmd("checkhealth slop")
-io.stdout:write(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"))
-]])
+    local report = h.checkhealth('require("slop").setup({ ai = false })')
     assert.matches("AI is disabled", report)
     assert.falsy(report:find("MISTRAL_API_KEY", 1, true))
     assert.falsy(report:find("vibe-acp", 1, true))

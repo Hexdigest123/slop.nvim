@@ -18,6 +18,7 @@
 local M = {}
 
 local api = vim.api
+local sources = require("slop.services.ai.context.sources")
 
 M.opts = {
   max_events = 8,
@@ -29,9 +30,9 @@ M.opts = {
   ring_min_lines = 3,
 }
 
-local snapshots = {} ---@type table<integer, {tick: integer, lines: string[]}>
-local events = {} ---@type {buf: integer, path: string, diff: string, time: number}[]
-local ring = {} ---@type {path: string, buf: integer, srow: integer, lines: string[], set: table, n: integer, time: number}[]
+local snapshots = {} ---@type table<integer, {tick: integer, lines: string[], id: table}>
+local events = {} ---@type {buf: integer, path: string, id: table, diff: string, time: number}[]
+local ring = {} ---@type {path: string, id: table, buf: integer, srow: integer, lines: string[], set: table, n: integer, time: number}[]
 local timers = {} ---@type table<integer, uv.uv_timer_t>
 local attached = false
 
@@ -42,6 +43,9 @@ local function trackable(buf)
   if vim.bo[buf].buftype ~= "" or api.nvim_buf_get_name(buf) == "" then
     return false
   end
+  if vim.b[buf].completion == false or vim.b[buf].slop_complete == false then
+    return false
+  end
   local bytes = api.nvim_buf_get_offset(buf, api.nvim_buf_line_count(buf))
   if bytes > M.opts.max_buffer_bytes then
     return false
@@ -49,17 +53,24 @@ local function trackable(buf)
   if require("slop.services.ai.context").git_message(buf) then
     return false
   end
-  return not require("slop.core.secrets").is_blocked(buf)
+  local config = require("slop.config")
+  return #config.errors("complete") == 0 and sources.allowed(buf, config.get("complete"))
 end
 
 --- Take a baseline snapshot of `buf` (if it has none).
 ---@param buf integer
 ---@param force? boolean
 function M.snapshot(buf, force)
-  if (snapshots[buf] and not force) or not trackable(buf) then
+  if not trackable(buf) then
+    snapshots[buf] = nil
     return
   end
-  snapshots[buf] = { tick = api.nvim_buf_get_changedtick(buf), lines = api.nvim_buf_get_lines(buf, 0, -1, false) }
+  local id = sources.identity(buf)
+  if not force and snapshots[buf] and vim.deep_equal(snapshots[buf].id, id) then
+    return
+  end
+  snapshots[buf] =
+    { id = id, tick = api.nvim_buf_get_changedtick(buf), lines = api.nvim_buf_get_lines(buf, 0, -1, false) }
 end
 
 --- The first whole lines of `text` within `limit` bytes (at least two: a hunk header and one line of it).
@@ -118,19 +129,26 @@ function M.flush(buf)
   if not snap or not api.nvim_buf_is_valid(buf) then
     return
   end
-  local tick = api.nvim_buf_get_changedtick(buf)
-  if tick == snap.tick then
-    return
-  end
   if not trackable(buf) then
     -- renamed to a blocked file, or grown past max_buffer_bytes (a diff of megabytes takes seconds): untracked
     snapshots[buf] = nil
     return
   end
+  -- :saveas, a retargeted symlink or cloak.attach() may change the rules
+  -- for a buffer even without a text change. Never diff across identities.
+  local id = sources.identity(buf)
+  if not vim.deep_equal(id, snap.id) then
+    M.snapshot(buf, true)
+    return
+  end
+  local tick = api.nvim_buf_get_changedtick(buf)
+  if tick == snap.tick then
+    return
+  end
   local cur = api.nvim_buf_get_lines(buf, 0, -1, false)
   local a = table.concat(snap.lines, "\n") .. "\n"
   local b = table.concat(cur, "\n") .. "\n"
-  snapshots[buf] = { tick = tick, lines = cur }
+  snapshots[buf] = { id = id, tick = tick, lines = cur }
   if a == b then
     return
   end
@@ -143,7 +161,7 @@ function M.flush(buf)
   -- break, so every rule still sees whole lines. redact_diff is hunk-aware (it sees the lines without their
   -- "+"/"-"/" " prefix: the PEM rule and the path's providers apply); the diff has no file header, `path` names
   -- its file (a header made up from the name would be split wrongly at a " b/" in it).
-  local path = api.nvim_buf_get_name(buf)
+  local path = id.path
   local head = head_lines(diff, 16 * M.opts.max_event_chars)
   local redacted = require("slop.core.secrets").redact_diff(head, {
     path = path,
@@ -155,7 +173,7 @@ function M.flush(buf)
   if diff == "" then
     return
   end
-  events[#events + 1] = { buf = buf, path = path, diff = diff, time = vim.uv.now() }
+  events[#events + 1] = { buf = buf, path = path, id = id, diff = diff, time = vim.uv.now() }
   while #events > M.opts.max_events do
     table.remove(events, 1)
   end
@@ -177,7 +195,7 @@ local function schedule_flush(buf)
   )
 end
 
----@return {buf: integer, path: string, diff: string, time: number}[]
+---@return {buf: integer, path: string, id: table, diff: string, time: number}[]
 function M.events()
   return events
 end
@@ -208,9 +226,11 @@ function M.ring_add(buf, srow, lines)
       table.remove(ring, i)
     end
   end
+  local id = sources.identity(buf)
   ring[#ring + 1] = {
     buf = buf,
-    path = api.nvim_buf_get_name(buf),
+    id = id,
+    path = id.path,
     srow = srow,
     lines = lines,
     set = set,
@@ -276,7 +296,7 @@ function M.attach()
   end
   attached = true
   local group = api.nvim_create_augroup("slop.ai.context", { clear = true })
-  api.nvim_create_autocmd({ "BufEnter", "InsertEnter", "BufReadPost" }, {
+  api.nvim_create_autocmd({ "BufEnter", "InsertEnter", "BufReadPost", "BufFilePost" }, {
     group = group,
     desc = "slop: ai context baseline",
     callback = function(ev)

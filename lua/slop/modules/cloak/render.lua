@@ -22,6 +22,8 @@ local api = vim.api
 ---@class slop.cloak.BufState
 ---@field path string
 ---@field rules slop.cloak.Rule[]
+---@field keys? table<integer, slop.secrets.Span[]>
+---@field multiline? "shell"|"dotenv"  a quoted assignment may continue on the next line
 ---@field display boolean        display providers of core.secrets may add spans
 ---@field has_spans? boolean     a span was drawn (display-only buffers get side effects only then)
 ---@field tick integer
@@ -233,6 +235,28 @@ local function cells_of(text)
   return out, half
 end
 
+--- Neovim anchors an overlay whose start scrolled off the left at the first visible cell. Remove the
+--- invisible cells too, or the end of the overlay covers the public text that follows the secret.
+local function visible_mask(s, leftcol)
+  local skip = math.max(0, leftcol - s.vcol)
+  if skip >= s.width then
+    return nil
+  end
+  local text = s.text
+  local pad = s.width - api.nvim_strwidth(text) -- exact conceal masks used as overlays during the first frame
+  if pad > 0 then
+    text = text .. (" "):rep(pad)
+  end
+  if skip == 0 then
+    return text
+  elseif not text:find("[\128-\255%c]") then
+    return text:sub(skip + 1)
+  end
+  local cells, half = cells_of(text)
+  local first = skip + 1
+  return (cells[first] == "" and half[first] or "") .. table.concat(cells, "", first)
+end
+
 --- A span's mask as one overlay per character of the masked text. An overlay ends with its screen row: in a window
 --- that wraps, a single one leaves the rows below the first unmasked.
 ---@param line string
@@ -340,23 +364,34 @@ function M.buf_state(buf, win)
   end
   local path = path_of(buf, win)
   local key = require("slop.core.secrets").generation() .. "\0" .. path
+  local patterns = require("slop.modules.cloak.patterns")
+  local keys = patterns.private_keys(buf, path, S.cfg)
   local st = S.bufs[buf]
-  if st ~= nil and S.bufs_key[buf] == key then
+  if st ~= nil and S.bufs_key[buf] == key and (st and st.keys or nil) == keys then
     return st or nil
   end
   -- An unnamed buffer's fallback path (fzf-lua preview) needs a window. A window-less lookup (apply_buf,
   -- is_cloaked) would read "" and clobber what on_win found, rebuilding the state on every redraw.
-  if st ~= nil and win == nil and path == "" then
+  if st and win == nil and path == "" and st.path ~= "" then
     return st or nil
   end
   S.bufs_key[buf] = key
   local rules = path ~= "" and S.rules(path) or {}
   local display = path ~= "" and has_display_providers()
-  if #rules == 0 and not display then
+  if #rules == 0 and not display and not keys then
     S.bufs[buf] = false
     return nil
   end
-  st = { path = path, rules = rules, display = display, tick = -1, rows = {}, drawn = {} }
+  st = {
+    path = path,
+    rules = rules,
+    keys = keys,
+    multiline = patterns.multiline(rules),
+    display = display,
+    tick = -1,
+    rows = {},
+    drawn = {},
+  }
   S.bufs[buf] = st
   return st
 end
@@ -366,7 +401,7 @@ end
 ---@return boolean
 function M.is_cloaked(buf)
   local st = M.buf_state(buf)
-  return st ~= nil and #st.rules > 0
+  return st ~= nil and (#st.rules > 0 or st.keys ~= nil)
 end
 
 --- Display state of a buffer (global flag, per-buffer override).
@@ -374,6 +409,11 @@ end
 ---@return boolean
 function M.is_enabled(buf)
   buf = (buf == nil or buf == 0) and api.nvim_get_current_buf() or buf
+  -- A pinned Context header is a copy of the source, including its per-buffer display override.
+  local src = api.nvim_buf_is_valid(buf) and vim.b[buf].slop_context_source
+  if type(src) == "number" and api.nvim_buf_is_valid(src) then
+    buf = src
+  end
   local o = api.nvim_buf_is_valid(buf) and vim.b[buf].slop_cloak_enabled
   if o == true or o == false then
     return o
@@ -395,7 +435,10 @@ local function affected(buf, st)
     return false
   end
   ---@cast st slop.cloak.BufState
-  return #st.rules > 0 or st.has_spans == true
+  -- The shell builtin covers ordinary scripts too. Leave those alone until a credential is drawn;
+  -- an explicit nobuflisted policy still protects hidden buffers before any of their rows are drawn.
+  local shell_only = #st.rules == 1 and st.multiline == "shell" and not S.cfg.nobuflisted
+  return (#st.rules > 0 and not shell_only) or st.keys ~= nil or st.has_spans == true
 end
 
 --- Spans (with mask text) of one row, cached per changedtick.
@@ -409,7 +452,7 @@ local function row_spans(buf, st, row, line)
     return cached
   end
   local cfg = S.cfg or {}
-  local spans = require("slop.modules.cloak.patterns").compute(st.rules, { line }, row, cfg)
+  local spans = require("slop.modules.cloak.patterns").compute(st.rules, { line }, row, cfg, buf, st.keys)
   if st.display then
     local extra = require("slop.core.secrets").spans(st.path, { line }, row, { display = true })
     for _, e in ipairs(extra) do
@@ -434,13 +477,14 @@ local function row_spans(buf, st, row, line)
   local ts, vts, ctl = st.ts or vim.bo[buf].tabstop, st.vts, st.ctl
   local exact = render_mode() == "conceal"
   local out = {}
+  local col, cells = 0, 0
   for _, s in ipairs(spans) do
     local ec = math.min(s.end_col, #line)
     if ec > s.col then
-      local vcol = M.width(line:sub(1, s.col), 0, ts, vts, ctl)
+      local vcol = cells + M.width(line:sub(col + 1, s.col), cells, ts, vts, ctl)
       local w = M.width(line:sub(s.col + 1, ec), vcol, ts, vts, ctl)
-      out[#out + 1] =
-        { col = s.col, end_col = ec, text = M.mask(s.prefix or "", w, exact), width = w, vcol = vcol }
+      col, cells = ec, vcol + w
+      out[#out + 1] = { col = s.col, end_col = ec, text = M.mask(s.prefix or "", w, exact), width = w, vcol = vcol }
     end
   end
   if #out > 0 then
@@ -475,12 +519,57 @@ local schedule_win -- forward
 ---@field hl string
 ---@field conceal boolean        conceal marks (else overlays)
 ---@field wrap integer|false     overlays in a window that wraps: the width of its text area
+---@field leftcol integer        cells scrolled off the left of this window
 
 ---@type table<integer, slop.cloak.Drawing>
 local drawing = {} -- window -> what on_line draws for it in the current redraw
 
+-- Editing an opening or closing delimiter changes masks on rows Neovim would otherwise leave untouched.
+-- Invalidate synchronously, including when a previously ordinary buffer acquires its first key.
+local watched = {}
+local function watch(buf)
+  if watched[buf] then
+    return
+  end
+  watched[buf] = api.nvim_buf_attach(buf, false, {
+    on_lines = function(_, b, tick, first, _, last)
+      if not S.active then
+        watched[b] = nil
+        return true
+      end
+      M.end_reveal(nil, b) -- a row number may now refer to a different secret (e.g. after dd)
+      local st = S.bufs[b]
+      local keys = S.cfg.builtin_patterns and require("slop.core.secrets")._keys_changed(b, tick, first, last)
+      if keys or (st and st.multiline) then
+        if st and st.multiline then
+          require("slop.modules.cloak.patterns").changed(b, tick, first)
+        end
+        if keys and render_mode() == "conceal" then
+          api.nvim_buf_clear_namespace(b, ns_conceal(), 0, -1)
+        end
+        api.nvim__redraw({ buf = b, valid = false, flush = false })
+        if st and st.keys then
+          vim.schedule(function()
+            if S.active and api.nvim_buf_is_valid(b) and not M.is_cloaked(b) then
+              M.refresh(b) -- the last key is gone: restore completion and window options
+            end
+          end)
+        end
+      end
+    end,
+    on_reload = function()
+      M.end_reveal(nil, buf)
+    end,
+    on_detach = function()
+      M.end_reveal(nil, buf)
+      watched[buf] = nil
+    end,
+  })
+end
+
 local function on_win(_, win, buf)
   drawing[win] = nil
+  watch(buf)
   local st = M.buf_state(buf, win)
   if not shown(buf, st) then
     return false
@@ -498,6 +587,7 @@ local function on_win(_, win, buf)
     st.tick, st.tabs, st.ts, st.vts, st.ctl, st.rows, st.drawn = tick, tabs, ts, vts, ctl, {}, {}
   end
   local conceal = render_mode() == "conceal" and vim.wo[win].conceallevel >= 1
+  local info = not conceal and vim.fn.getwininfo(win)[1]
   drawing[win] = {
     buf = buf,
     st = st,
@@ -508,7 +598,8 @@ local function on_win(_, win, buf)
     conceal = conceal,
     -- overlays in a window that wraps (until schedule_win sets 'nowrap', or with `nowrap = false`): the width of
     -- its text area, beyond which a line needs one overlay per character
-    wrap = not conceal and vim.wo[win].wrap and (api.nvim_win_get_width(win) - vim.fn.getwininfo(win)[1].textoff),
+    wrap = not conceal and vim.wo[win].wrap and (info.width - info.textoff),
+    leftcol = info and info.leftcol or 0,
   }
   if affected(buf, st) then
     schedule_win(win, buf)
@@ -516,6 +607,34 @@ local function on_win(_, win, buf)
   -- the rows are drawn in on_line: on_win's top..bot spans closed folds (100k rows after `zM`), which are
   -- never drawn and must not be fetched or matched
   return true
+end
+
+--- Other decoration providers may run first. Share this redraw's masks so a background highlight
+--- cannot reveal a hidden value through the overlay, regardless of provider order.
+function M.masked_spans(win, buf, row, line)
+  local d = drawing[win]
+  if not d or d.buf ~= buf then
+    return
+  end
+  local st = d.st
+  local had = st.has_spans
+  local spans = row_spans(buf, st, row, line)
+  -- The first span of a display-only buffer also enables the window and completion safeguards.
+  if not had and st.has_spans and affected(buf, st) then
+    schedule_win(win, buf)
+  end
+  return spans
+end
+
+-- Keep CursorLine and Visual under ordinary masks. An overlapping highlight (e.g. a native
+-- documentColor mark) can encode the masked value in its background, so cover it completely.
+local function mask_mode(buf, row, s)
+  local marks = api.nvim_buf_get_extmarks(buf, -1, { row, s.col }, { row, s.end_col - 1 }, {
+    overlap = true,
+    type = "highlight",
+    limit = 1,
+  })
+  return #marks == 0 and "combine" or "replace"
 end
 
 local function on_line(_, win, buf, row)
@@ -528,7 +647,6 @@ local function on_line(_, win, buf, row)
   if not line then
     return
   end
-  local had = st.has_spans
   if d.conceal then
     local nsc = ns_conceal()
     local rev = revealed_any(buf, row)
@@ -539,7 +657,7 @@ local function on_line(_, win, buf, row)
         api.nvim_buf_del_extmark(buf, nsc, m[1])
       end
       if not rev then
-        for _, s in ipairs(row_spans(buf, st, row, line)) do
+        for _, s in ipairs(M.masked_spans(win, buf, row, line)) do
           pcall(api.nvim_buf_set_extmark, buf, nsc, row, s.col, {
             end_col = s.end_col,
             conceal = "",
@@ -554,7 +672,7 @@ local function on_line(_, win, buf, row)
     end
   elseif not revealed(win, buf, row) then
     local nso = ns()
-    local spans = row_spans(buf, st, row, line)
+    local spans = M.masked_spans(win, buf, row, line)
     -- a line that does not fit the window continues on the next screen row, where one overlay cannot follow
     local wraps = false
     if d.wrap and #spans > 0 then
@@ -562,33 +680,31 @@ local function on_line(_, win, buf, row)
       wraps = spans.line_width > d.wrap
     end
     for _, s in ipairs(spans) do
+      local mode = mask_mode(buf, row, s)
       if wraps then
         s.pieces = s.pieces or pieces(line, s, st)
         for _, p in ipairs(s.pieces) do
           pcall(api.nvim_buf_set_extmark, buf, nso, row, p[1], {
             virt_text = { { p[2], d.hl } },
             virt_text_pos = "overlay",
-            hl_mode = "combine",
+            hl_mode = mode,
             ephemeral = true,
             priority = 200,
           })
         end
       else
-        -- conceal-mode masks are exact (cloak_length): as an overlay it must still cover the whole value
-        local pad = s.width - api.nvim_strwidth(s.text)
-        pcall(api.nvim_buf_set_extmark, buf, nso, row, s.col, {
-          virt_text = { { pad > 0 and s.text .. (" "):rep(pad) or s.text, d.hl } },
-          virt_text_pos = "overlay",
-          hl_mode = "combine",
-          ephemeral = true,
-          priority = 200,
-        })
+        local text = visible_mask(s, d.leftcol)
+        if text then
+          pcall(api.nvim_buf_set_extmark, buf, nso, row, s.col, {
+            virt_text = { { text, d.hl } },
+            virt_text_pos = "overlay",
+            hl_mode = mode,
+            ephemeral = true,
+            priority = 200,
+          })
+        end
       end
     end
-  end
-  -- row_spans() may just have found the first span of a display-only buffer: it gets the side effects now
-  if not had and st.has_spans and affected(buf, st) then
-    schedule_win(win, buf)
   end
 end
 
@@ -814,6 +930,7 @@ end
 ---@param buf? integer  0 = current buffer
 function M.invalidate(buf)
   buf = buf == 0 and api.nvim_get_current_buf() or buf
+  require("slop.modules.cloak.patterns").forget(buf)
   if buf then
     S.bufs[buf], S.bufs_key[buf] = nil, nil
     if api.nvim_buf_is_valid(buf) then
@@ -857,11 +974,12 @@ end
 
 -- Preview line --------------------------------------------------------------------------------
 
---- End reveal(s): of one window, or all.
+--- End reveal(s): one window, one buffer across all windows, or all.
 ---@param win? integer
-function M.end_reveal(win)
+---@param buf? integer
+function M.end_reveal(win, buf)
   for w, r in pairs(S.reveal) do
-    if win == nil or w == win then
+    if (win == nil or w == win) and (buf == nil or r.buf == buf) then
       for _, id in ipairs(r.ids) do
         pcall(api.nvim_del_autocmd, id)
       end
@@ -878,7 +996,7 @@ function M.end_reveal(win)
 end
 
 --- Reveal `count` rows from the cursor in the current window until the cursor leaves them / the window /
---- the buffer. No-op when the buffer is not cloaked or display is off (cloak.nvim parity).
+--- the buffer, or the text changes. No-op when the buffer is not cloaked or display is off.
 ---@param count? integer
 ---@return boolean revealed
 function M.preview_line(count)
@@ -887,6 +1005,7 @@ function M.preview_line(count)
   if not shown(buf, st) then
     return false
   end
+  watch(buf) -- preview_line() can run even before the buffer's first redraw
   M.end_reveal(win)
   local row = api.nvim_win_get_cursor(win)[1] - 1
   local n = math.max((count or 1), 1)
@@ -895,7 +1014,7 @@ function M.preview_line(count)
   local group = require("slop.core.util").augroup("cloak")
   r.ids[#r.ids + 1] = api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
     group = group,
-    buf = buf,
+    buffer = buf,
     desc = "slop: cloak re-cloak previewed line",
     callback = function()
       local cw = api.nvim_get_current_win()
@@ -907,7 +1026,7 @@ function M.preview_line(count)
   })
   r.ids[#r.ids + 1] = api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, {
     group = group,
-    buf = buf,
+    buffer = buf,
     desc = "slop: cloak re-cloak previewed line",
     callback = function()
       M.end_reveal(win)
@@ -935,7 +1054,7 @@ local function set_on_leave()
     group = require("slop.core.util").augroup("cloak"),
     desc = "slop: cloak_on_leave",
     callback = function(ev)
-      if M.is_cloaked(ev.buf) and not M.is_enabled(ev.buf) then
+      if not vim.b[ev.buf].slop_context_float and M.is_cloaked(ev.buf) and not M.is_enabled(ev.buf) then
         vim.b[ev.buf].slop_cloak_enabled = nil
         M.set_enabled(true)
       end
@@ -980,6 +1099,7 @@ function M.start(cfg, rules_for)
     callback = function(ev)
       S.bufs[ev.buf], S.bufs_key[ev.buf], S.completion[ev.buf], S.unlisted[ev.buf] = nil, nil, nil, nil
       S.orig[ev.buf] = nil
+      require("slop.modules.cloak.patterns").forget(ev.buf)
     end,
   })
   -- nobuflisted: a cloaked buffer that only enters the buffer list (:badd, :args, a session), or that `:edit` lists

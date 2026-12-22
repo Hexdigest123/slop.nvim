@@ -107,12 +107,12 @@ function M.system(target, style, instructions)
     "- Be concise and accurate; never invent behaviour the code does not show.",
     "- If an existing doc comment is given, return its complete updated replacement: keep what is still correct "
       .. "(and its wording), fix what is outdated, add what is missing.",
-    "- `<redacted>` marks a hidden secret; never guess it.",
+    "- `" .. secrets.placeholder() .. "` marks a hidden secret; never guess it.",
   }
   if instructions and vim.trim(instructions) ~= "" then
     parts[#parts + 1] = "Extra instructions: " .. secrets.redact_text(vim.trim(instructions))
   end
-  return table.concat(parts, "\n")
+  return (secrets.redact_text(table.concat(parts, "\n"), target.buf))
 end
 
 ---@param lines string[]
@@ -152,7 +152,7 @@ end
 --- User message: path, filetype, target, budgeted context, the item's code and its existing doc (all redacted).
 ---@param target slop.doc.Target
 ---@param opts slop.doc.MessageOpts
----@return string
+---@return string text, string? name  safe for progress messages too
 function M.message(target, opts)
   local secrets = require("slop.core.secrets")
   local buf = target.buf
@@ -160,8 +160,16 @@ function M.message(target, opts)
   local ft = target.filetype or bft
   local fence = ft ~= "" and ft or "text"
   local path = api.nvim_buf_get_name(buf)
-  local root = require("slop.core.project").root(buf)
-  local rel = path ~= "" and require("slop.core.project").relpath(path, root) or "[No Name]"
+  -- vim.fs.relpath expands environment variables. A literal '$' in a filename must stay literal.
+  local rel = "[No Name]"
+  if path ~= "" and not path:find("[$%c]") then
+    local project = require("slop.core.project")
+    local candidate = vim.fs.relpath(project.root(buf), path) or vim.fs.basename(path)
+    local _, masked = secrets.redact_text(candidate, buf)
+    if masked == 0 then
+      rel = candidate
+    end
+  end
   local filetype = bft ~= "" and bft or "none"
   if ft ~= bft then
     filetype = ("%s, the item is embedded %s code"):format(filetype, ft)
@@ -174,11 +182,21 @@ function M.message(target, opts)
   end
   local s, e = target.rows[1], target.rows[2]
   local lc = api.nvim_buf_line_count(buf)
+  local code, cut = budget(get(s, e + 1), opts.max_chars)
+  -- Computed names can include string literals. Never reconstruct a name which a source-aware
+  -- provider removed (its rules can depend on the row or surrounding declaration).
+  local name = target.name
+  if name then
+    local _, masked = secrets.redact_text(name, buf)
+    if masked > 0 or name:find("%c") or not table.concat(code, "\n"):find(name, 1, true) then
+      name = nil
+    end
+  end
   local parts = {
     ("File: %s (filetype %s)"):format(rel, filetype),
     ("Document the %s%s (lines %d-%d)."):format(
       KIND_LABEL[target.kind] or target.kind,
-      target.name and (" `" .. target.name .. "`") or "",
+      name and (" `" .. name .. "`") or "",
       s + 1,
       e + 1
     ),
@@ -205,7 +223,6 @@ function M.message(target, opts)
       parts[#parts + 1] = "Surrounding code (context only):\n" .. block(body)
     end
   end
-  local code, cut = budget(get(s, e + 1), opts.max_chars)
   if cut then
     code[#code + 1] = "… (truncated)"
   end
@@ -214,7 +231,8 @@ function M.message(target, opts)
     parts[#parts + 1] = "Existing doc comment (update it):\n"
       .. block((secrets.redact_lines(buf, target.doc, target.range[1])))
   end
-  return table.concat(parts, "\n\n")
+  -- Also cover interpolated metadata (filetype, fence names, etc.) in the final payload.
+  return (secrets.redact_text(table.concat(parts, "\n\n"), buf)), name
 end
 
 -- Answer --------------------------------------------------------------------------------------------
@@ -229,73 +247,56 @@ local function trim_blank(lines)
   return lines
 end
 
---- The answer as lines, without <think> blocks and carriage returns.
+-- A docstring or block comment can itself contain fenced examples. Once the doc has started,
+-- a fence belongs to it; an example alone must never replace a truncated surrounding doc.
 ---@param text string
----@return string[]
-local function answer_lines(text)
-  text = (text or ""):gsub("\r", ""):gsub("<think>.-</think>", "")
-  return vim.split(text, "\n", { plain = true })
-end
-
---- Strip <think> blocks and take the first code fence (else the whole text).
----@param text string
----@return string[]
-function M.unfence(text)
-  local lines = answer_lines(text)
+---@param begins fun(line: string): boolean
+---@return string[][] candidates, string? err
+local function candidates(text, begins)
+  -- Only leading reasoning blocks are metadata. A doc can describe literal <think> tags.
+  text = (text or ""):gsub("\r", "")
+  local start = 1
+  while text:find("^%s*<think>", start) do
+    local _, last = text:find("</think>", start, true)
+    if not last then
+      return {}, "the AI answer has an unterminated reasoning block"
+    end
+    start = last + 1
+  end
+  local lines = trim_blank(vim.split(text:sub(start), "\n", { plain = true }))
+  if #lines == 0 then
+    return {}, "the AI answer is empty (a reasoning model may need a higher max_tokens)"
+  end
+  local out = {}
   for i, l in ipairs(lines) do
     if l:match("^%s*```") then
-      local close = #lines + 1
       for j = i + 1, #lines do
         if lines[j]:match("^%s*```%s*$") then
-          close = j
-          break
+          out[#out + 1] = trim_blank(vim.list_slice(lines, i + 1, j - 1))
+          if #out >= 8 then
+            break
+          end
         end
       end
-      return trim_blank(vim.list_slice(lines, i + 1, close - 1))
+      return out, #out == 0 and "the AI answer has an unterminated code fence" or nil
+    elseif begins(vim.trim(l)) then
+      break
     end
   end
-  return trim_blank(lines)
-end
-
--- how many fences of an answer are tried as its opening / closing one
-local MAX_FENCES = 4
-
---- What the doc in an answer may be, most likely first. The model usually wraps it in a code fence, but a doc can
---- hold fenced examples of its own (a Python docstring, a block comment without ` * ` leaders): the wrapper then
---- ends at a later bare fence than the first one, and without a wrapper the first fence is the doc's own. So: the
---- text between a fence and each bare fence after it, the text from a fence to the end (unterminated), and the
---- whole text. M.parse() takes the first that is a doc.
----@param text string
----@return string[][]
-function M.candidates(text)
-  local lines = answer_lines(text)
-  local out = {}
-  local function add(s, e)
-    local c = trim_blank(vim.list_slice(lines, s, e))
-    if #c > 0 then
-      out[#out + 1] = c
-    end
-  end
-  local opened = 0
-  for i, l in ipairs(lines) do
-    if opened < MAX_FENCES and l:match("^%s*```") then
-      opened = opened + 1
-      local closed = 0
-      for j = i + 1, #lines do
-        if closed < MAX_FENCES and lines[j]:match("^%s*```%s*$") then
-          closed = closed + 1
-          add(i + 1, j - 1)
-        end
-      end
-      add(i + 1, #lines)
-    end
-  end
-  add(1, #lines)
-  return out
+  return { lines }
 end
 
 local function starts(s, prefix)
   return prefix ~= "" and s:sub(1, #prefix) == prefix
+end
+
+local function matches(text, patterns)
+  for _, pattern in ipairs(patterns or {}) do
+    if text:match(pattern) then
+      return true
+    end
+  end
+  return false
 end
 
 --- The leading comment of `lines` (line comments / block comments) and how many of `lines` it takes (0: none).
@@ -303,9 +304,19 @@ end
 --- become one bare leader line (`---`, `//`), so that the doc stays a single block above the item.
 ---@param lines string[]
 ---@param syntax slop.doc.Syntax
----@return string[] doc, integer n
+---@return string[] doc, integer n, string? err
 local function comment_prefix(lines, syntax)
   local open, close = syntax.block and syntax.block[1], syntax.block and syntax.block[2]
+  local function block(t)
+    if open == "--[[" then
+      local equals = t:match("^%-%-%[(=*)%[")
+      if equals then
+        return "--[" .. equals .. "[", "]" .. equals .. "]"
+      end
+    elseif open and starts(t, open) then
+      return open, close
+    end
+  end
   --- The leader a line comment starts with, as written: `---` for the leader `--`, `///` for `//`.
   ---@param t string  trimmed line
   ---@return string?
@@ -325,34 +336,37 @@ local function comment_prefix(lines, syntax)
   local bare ---@type string?  indentation + leader of the line comment before (nil after a block comment)
   while i <= #lines do
     local t = vim.trim(lines[i])
+    local opening, closing = block(t)
     if t == "" then
       local j = i
       while j <= #lines and vim.trim(lines[j]) == "" do
         j = j + 1
       end
       local nt = vim.trim(lines[j] or "")
-      local line_next = leader_of(nt) ~= nil and not (open and starts(nt, open))
-      if n == 0 or not (line_next or (open and starts(nt, open))) then
+      local line_next = leader_of(nt) ~= nil and not block(nt)
+      if n == 0 or not (line_next or block(nt)) then
         break
       end
       if bare and line_next then
         doc[#doc + 1] = bare
       end
       i = j
-    elseif open and starts(t, open) then
-      local rest = t:sub(#open + 1)
+    elseif matches(t, syntax.skip) then
+      return {}, 0, "the proposed comment starts with a file directive, inner doc or attribute"
+    elseif opening then
+      local rest = t:sub(#opening + 1)
       local j = i
       while true do
-        local cpos = rest:find(close, 1, true)
+        local cpos = rest:find(closing, 1, true)
         if cpos then
-          if vim.trim(rest:sub(cpos + #close)) ~= "" then
-            return doc, n
+          if vim.trim(rest:sub(cpos + #closing)) ~= "" then
+            return {}, 0
           end
           break
         end
         j = j + 1
         if j > #lines then
-          return doc, n -- unterminated block
+          return {}, 0 -- unterminated block
         end
         rest = lines[j]
       end
@@ -364,6 +378,9 @@ local function comment_prefix(lines, syntax)
       local leader = leader_of(t)
       if not leader then
         break
+      end
+      if matches(t, syntax.unsafe_line) then
+        return {}, 0, "the proposed line comment could change the following code"
       end
       doc[#doc + 1] = lines[i]
       bare = lines[i]:match("^%s*") .. leader
@@ -401,6 +418,9 @@ local function docstring_prefix(lines)
   local i = 1
   while true do
     local cpos = rest:find(d, 1, true)
+    while cpos and #(rest:sub(1, cpos - 1):match("\\*$")) % 2 == 1 do
+      cpos = rest:find(d, cpos + 1, true) -- an escaped quote cannot close the string
+    end
     if cpos then
       if vim.trim(rest:sub(cpos + #d)) ~= "" then
         return 0
@@ -422,7 +442,7 @@ local function norm(l)
 end
 
 --- Does `l` echo the item's code? Its text (without a trailing `{`, `;` or `:`) equals a line of the item, or
---- one is a prefix of the other (`int f(int a);` for `int f(int a) { ... }`).
+--- it is a prefix of one (`int f(int a);` for `int f(int a) { ... }`).
 ---@param l string
 ---@param code string[]  normalized item lines
 ---@return boolean
@@ -432,7 +452,7 @@ local function echoed(l, code)
     return false
   end
   for _, c in ipairs(code) do
-    if c == t or (#t >= 6 and #c >= 6 and (c:sub(1, #t) == t or t:sub(1, #c) == c)) then
+    if c == t or (#t >= 6 and c:sub(1, #t) == t) then
       return true
     end
   end
@@ -481,7 +501,43 @@ function M.reindent(lines, indent, docstring)
   return out
 end
 
---- Parse a model answer into doc lines for `target`. Code fences, <think> blocks and echoed code are dropped; the
+-- A line leader alone cannot tell whether the answer ends the comment too early or consumes
+-- the declaration below it. Parse the proposed text with a complete, known next statement.
+-- In particular, Rust block comments nest, and Lua long comments have variable delimiters.
+local probes = {
+  lua = "local x",
+  c = "int x;",
+  cpp = "int x;",
+  php = "function f() {}",
+  php_only = "function f() {}",
+  rust = "fn f() {}",
+  javascript = "const x = 1;",
+  typescript = "const x = 1;",
+  tsx = "const x = 1;",
+  java = "class X {}",
+}
+
+local function standalone(lang, lines)
+  local prefix = lang == "php" and "<?php\n" or ""
+  local row = #lines + (prefix == "" and 0 or 1)
+  local text = prefix .. table.concat(lines, "\n") .. "\n" .. probes[lang] .. "\n"
+  local parser = vim.treesitter.get_string_parser(text, lang)
+  local root = parser:parse(false)[1]:root()
+  if root:has_error() then
+    return false
+  end
+  for node in root:iter_children() do
+    local r, c = node:range()
+    if r == row and c == 0 then
+      return not node:type():find("comment", 1, true)
+    elseif not node:type():find("comment", 1, true) and not (r == 0 and node:type() == "php_tag") then
+      return false
+    end
+  end
+  return false
+end
+
+--- Parse a model answer into doc lines for `target`. Code fences, leading <think> blocks and echoes are dropped; the
 --- rest must be comment lines (python: one docstring), else an error is returned.
 ---@param text string
 ---@param target slop.doc.Target
@@ -489,22 +545,43 @@ end
 ---@param syntax? slop.doc.Syntax
 ---@return string[]? lines, string? err
 function M.parse(text, target, code, syntax)
-  if #M.unfence(text) == 0 then
-    return nil,
-      "the AI answer is empty (a reasoning model may have spent max_tokens thinking: raise the provider's max_tokens)"
-  end
   if not target.docstring and not syntax then
     return nil,
       ("no comment syntax known for filetype '%s' (set 'commentstring')"):format(
         target.filetype or vim.bo[target.buf].filetype
       )
   end
-  local known = {}
+  local choices, problem = candidates(text, function(l)
+    if target.docstring then
+      return docstring_open(l) ~= nil
+    end
+    for _, leader in ipairs(syntax.line) do
+      if starts(l, leader) then
+        return true
+      end
+    end
+    return syntax.block ~= nil and starts(l, syntax.block[1])
+  end)
+  if problem then
+    return nil, problem
+  end
+  local known, exact = {}, {}
   for _, l in ipairs(code) do
+    exact[vim.trim(l)] = true -- short echoed lines like `}` also count
     local n = norm(l)
     if #n >= 3 then
       known[#known + 1] = n
     end
+  end
+
+  local function echoes_only(lines, first)
+    for i = first, #lines do
+      local line = vim.trim(lines[i])
+      if line ~= "" and not exact[line] and not echoed(line, known) then
+        return false
+      end
+    end
+    return true
   end
 
   ---@param lines string[]
@@ -521,8 +598,7 @@ function M.parse(text, target, code, syntax)
     if n == 0 then
       return nil, "the AI answer is not a docstring"
     end
-    local rest = trim_blank(vim.list_slice(lines, n + 1))
-    if #rest > 0 and not echoed(rest[1], known) then
+    if not echoes_only(lines, n + 1) then
       return nil, "the AI answer contains code after the docstring"
     end
     return M.reindent(vim.list_slice(lines, 1, n), target.indent, true)
@@ -534,28 +610,33 @@ function M.parse(text, target, code, syntax)
     ---@cast syntax slop.doc.Syntax
     -- tool directives (`// eslint-disable-next-line`) stay above the item in the buffer: drop an echoed copy
     lines = trim_blank(vim.tbl_filter(function(l)
-      local t = vim.trim(l)
-      for _, pat in ipairs(syntax.directives or {}) do
-        if t:match(pat) then
-          return false
-        end
-      end
-      return true
+      return not matches(vim.trim(l), syntax.directives)
     end, lines))
-    local doc, n = comment_prefix(lines, syntax)
+    local doc, n, err = comment_prefix(lines, syntax)
     if n == 0 then
-      return nil, "the AI answer is not a comment"
+      return nil, err or "the AI answer is not a comment or has an invalid block delimiter"
     end
-    local rest = trim_blank(vim.list_slice(lines, n + 1))
-    if #rest > 0 and not echoed(rest[1], known) then
+    for _, l in ipairs(doc) do
+      if matches(vim.trim(l), syntax.unsafe) then
+        return nil, "the proposed comment could change the following code"
+      end
+    end
+    if not echoes_only(lines, n + 1) then
       return nil, "the AI answer contains code after the comment"
     end
-    return M.reindent(doc, target.indent)
+    doc = M.reindent(doc, target.indent)
+    if probes[target.lang] then
+      local ok, safe = pcall(standalone, target.lang, doc)
+      if not ok or not safe then
+        return nil, "the parser could not verify a standalone comment before the declaration"
+      end
+    end
+    return doc
   end
 
   -- the first reading of the answer that is a doc; else what was wrong with the likeliest one
   local first_err
-  for _, lines in ipairs(M.candidates(text)) do
+  for _, lines in ipairs(choices) do
     local doc, err
     if target.docstring then
       doc, err = docstring(lines)

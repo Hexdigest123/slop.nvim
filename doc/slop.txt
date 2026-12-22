@@ -19,6 +19,7 @@ CONTENTS                                                       *slop-contents*
       term ................................................... |slop-term|
       command ............................................... |slop-command|
       cloak .................................................. |slop-cloak|
+      color .................................................. |slop-color|
       ask ...................................................... |slop-ask|
       complete ............................................... |slop-complete|
       commit ................................................. |slop-commit|
@@ -45,6 +46,7 @@ lazy.nvim: >lua
     return { "hexdigest123/slop.nvim" }
 <
 The shipped `lazy.lua` makes lazy call `require("slop").setup({})`.
+For a complete LazyVim plugin file see |slop-ai-lazyvim|.
 
 vim.pack: >lua
     vim.pack.add({ "https://github.com/hexdigest123/slop.nvim" })
@@ -52,7 +54,7 @@ vim.pack: >lua
 <
 There is no need to lazy-load slop itself. If you do (e.g. lazy.nvim
 `event = "VeryLazy"`), the modules that load when a file is read (cloak,
-todo, context) are loaded right away for the files already open, and the
+color, todo, context) load right away for the files already open, and the
 modules of a filetype (rest, commit) for the buffers that already have it.
 The same goes for a module that a later `setup()` call enables.
 
@@ -109,14 +111,18 @@ agents can never edit, move or delete a blocked file (see
 detectors off (|slop-secrets|).
 
 Every module is configured under its name, e.g. `opts.term = { ... }`.
-`opts.<module> = false` (or `{ enabled = false }`) disables it; a later
-`setup()` that disables a loaded module unloads it, like `:Slop modules
-disable`.
+`opts.<module> = false` (or `{ enabled = false }`) disables it. A later
+`setup()` that disables a loaded module calls its `teardown()`, just like
+`:Slop modules disable`. Both withdraw access through `require("slop")`
+and show `disabled` in `:Slop modules`. For a user module without teardown,
+slop warns that a restart is needed to finish unloading it. Re-enabling
+such a module reuses the existing setup. See |slop-module|.
 User modules: `opts.modules = { mine = require("my.slop_module") }`, a table
 of name = spec (the spec is used as it is, see |slop-module|).
 
-To disable all AI features, save `ai = false` in your configuration.
-To choose an API or an ACP command once for all modules, see |slop-ai|.
+No AI provider, model or agent is preselected. Run `:Slop health` for
+setup links. See |slop-ai| to configure one module or share an API or ACP
+command. To disable the AI modules entirely, set `ai = false`.
 
 API providers (service `ai`) read their API key from `<SERVICE>_API_KEY`
 (e.g. `MISTRAL_API_KEY`). Override per provider with `api_key`, either the
@@ -127,7 +133,8 @@ NAME of another environment variable or a function returning the key: >lua
 A string `api_key` is always a variable name: a key pasted there is
 rejected as an invalid option (and never echoed). The result of an
 `api_key` function is cached for 5 minutes, so a password manager is not
-asked on every keystroke. A key is used without the white space around it
+asked on every keystroke. Failed lookups are retried after one minute.
+A key is used without the white space around it
 (the line end a command such as `pass show` prints after it). A value with
 white space inside (several lines: a whole password entry) is no key: the
 request fails with a configuration error and nothing of the value is sent.
@@ -143,7 +150,7 @@ file is always read). See |slop-health|.
 
 :[range]Slop {module} [subcommand] [args]
         Run a module subcommand (the module loads on first use).
-:SlopAsk [question]                       Ask about the project (|slop-ask|).
+:[range]SlopAsk [question]                Ask about the project (|slop-ask|).
 :Slop health                                         Run `:checkhealth slop`.
 :Slop log [clear]                        Open the log (`q` closes) or clear it.
 :Slop modules [enable|disable {name}]     List modules or toggle one.
@@ -158,6 +165,9 @@ when the key is free and you have not mapped the `<Plug>` yourself. Change
 or disable a default key in the module's `keymaps` table: >lua
     require("slop").setup({ term = { keymaps = { toggle = "<C-\\>", split = false } } })
 <
+If you explicitly choose an occupied global key, slop warns and preserves
+the existing mapping. Several conflicts are grouped; `:Slop log` has the
+details. Choose a free key or map the `<Plug>` action directly.
 The `<Plug>` mappings of slop's startup keys exist right away; the others
 (buffer-local and filetype keys, and the keys of modules without a startup
 entry, see |slop-module|) are created when the module first loads. The
@@ -190,21 +200,43 @@ SlopRedacted, plus module groups named `Slop<Module><Thing>`.
 
 slop fires `User` autocmds named `Slop<Module><Event>` with `ev.data`, e.g.
 `SlopTermOpen`. Core events: `SlopConfigChanged`, `SlopModuleLoaded`
-`{ name }`, `SlopModuleDisabled` `{ name }`. An error in your handler does
-not interrupt slop. `SlopModuleLoaded` of a module that loads because a
-file is being read fires right after that read.
+`{ name }`, `SlopModuleDisabled` `{ name }`. `SlopModuleLoaded` of a module
+that loads because a file is being read fires right after that read.
+
+To subscribe with individual error reports, use: >lua
+    require("slop.core.events").on("hello", "Greet", function(data)
+      print(data.text)
+    end)
+<
+Returning `true` unsubscribes. A Lua callback error leaves the command and
+later listeners running. slop reports errors after the command. For raw
+`User` autocmds it reports the last nonempty |v:errmsg| left by the handlers
+and restores the previous value. This can include a caught error; later
+handlers can overwrite earlier errors. A Vimscript |:throw| can skip later
+listeners for that event; slop catches it so the command can finish.
+
+Dispatch uses |:silent!| to contain errors, which also affects Ex commands
+inside handlers. slop restores ordinary messages with |:unsilent| unless
+you used `:silent Slop`. Outside synchronous `:Slop` dispatch (for example
+`:silent lua ...`), slop cannot detect an enclosing |:silent| and listener
+messages may still appear.
 
 ==============================================================================
 8. PROJECT FOLDER                                               *slop-project*
 
-The project root is found with `vim.fs.root()` and `project.root_markers`,
-falling back to the current directory. `<root>/.nvim/` holds project files:
-hand-written files (`commit.md`, `rules.md`, `commands.txt`) and generated
-state in `<root>/.nvim/state/`. slop ignores `state/` in `.nvim/.gitignore`
-whenever it writes state. A `.nvim/.gitignore`, `state/` or `state/<module>`
-that is a symbolic link is not followed: the first is replaced by a regular
-file, the others are refused (a cloned repository could point them at your
-files).
+slop searches for `project.root_markers` with `vim.fs.root()`, starting
+from the buffer's file, then the current directory. Help buffers start at
+the current directory. If no marker is found, slop uses that directory.
+
+`project.dir` (default `.nvim`) is relative to this root. It holds files
+you maintain (`commit.md`, `rules.md`, `commands.txt`) and generated state
+under `state/`. When writing state, slop creates `.nvim/state/.gitignore`
+with a `*` rule that ignores the generated files and the ignore file
+itself. slop never writes the parent `.nvim/.gitignore`.
+
+slop refuses symbolic links in any component of `project.dir` and along
+the paths to files beneath it. A linked `state/.gitignore` is replaced
+with a regular file without following the link.
 
 ==============================================================================
 9. SECRETS                                                      *slop-secrets*
@@ -256,7 +288,11 @@ Hiding/revealing cloaks on screen never turns redaction off.
 ==============================================================================
 10. HEALTH                                                       *slop-health*
 
-`:checkhealth slop` checks Neovim, `git`/`curl`, the configuration of every
+`:Slop health` runs `:checkhealth slop`. When the shared AI provider is
+undefined, press CTRL-] on |slop-ai-lazyvim|, |slop-ai-api|, |slop-ai-acp|
+or |slop-ai-overrides| to open the setup instructions.
+
+The report checks Neovim, `git`/`curl`, the configuration of every
 namespace (also of a disabled module you configured: a mistake may be what
 disables it), each enabled module and service (e.g. which API key
 environment variable is used and whether it is set). Option values and
@@ -271,14 +307,29 @@ Add `lua/slop/modules/<name>/init.lua` returning a spec: >lua
       description = "what it does",
       defaults = { enabled = true, keymaps = { run = "<leader>xm" } },
       schema = function(cfg, check) check("keymaps", cfg.keymaps, "table") end,
-      setup = function(cfg) end,          -- once, on first use
+      setup = function(cfg)               -- once per load
+        require("slop.core.util").augroup("mine")
+      end,
+      teardown = function()
+        pcall(vim.api.nvim_del_augroup_by_name, "slop.mine")
+      end,
       commands = { run = { impl = function(args, cmd) end } },
       keymaps = { run = { mode = "n", desc = "run mine", rhs = function() end } },
       health = function() vim.health.ok("fine") end,
       api = {},                           -- require("slop").mine
     }
 <
-See `lua/slop/modules/hello/` for a complete example.
+See `lua/slop/modules/hello/` for a complete example. After fixing a
+runtimepath file that failed to import or validate, use
+`:Slop modules enable mine` to retry it.
+
+In `teardown()`, stop jobs and timers, remove autocmds and clear transient
+state. It may run after a partially failed setup. After teardown, the next
+load runs `setup()` again. A caller may still have an old API reference:
+guard actions that need a live module. A later `require("slop").setup()`
+can change settings while the module stays loaded. Check
+`#require("slop.config").errors("mine") == 0` before using new settings.
+`health()` must work before the first load.
 
 A command entry may also set `default = true` (run by `:Slop mine` with no
 or an unknown subcommand) and `nargs = 0` (takes no arguments: when words
@@ -305,81 +356,143 @@ autocmds in `require("slop.core.util").augroup("mine")`. A handler that
 fails on the replayed event is reported; it never stops the command that
 fired the event (the file is still read).
 
+Testing a module                                        *slop-module-tests*
+
+In a checkout, put a `*_spec.lua` file under `spec/`. Call the helper
+once per example with a runtimepath name or a self-contained spec: >lua
+    local contract = require("module_contract")
+    contract("hello", {
+      config = { silent = true },
+      keymap = "greet",
+      event = {
+        name = "Greet", data = { text = "Hello, world!", count = 1 },
+      },
+    })
+<
+For a personal module, the runner uses a clean configuration. If you saved
+the `mine` example as `~/.config/nvim/lua/my/slop_module.lua`, put this in
+`spec/mine_spec.lua` (adjust the config directory as needed): >lua
+    vim.opt.runtimepath:append(vim.fn.expand("~/.config/nvim"))
+    require("module_contract")("mine", {
+      loader = "my.slop_module", keymap = "run",
+    })
+<
+Run `./scripts/test spec/mine_spec.lua` from the checkout root. `loader`
+requires the file afresh after the test resets slop, so a top-level
+`local config = require("slop.config")` sees the test options. You can
+also pass a function returning a new spec, e.g.
+`loader = function() return dofile("/path/to/module.lua") end`.
+
+The helper enables the module with `config`, validates the spec and options,
+checks that repeated access runs setup once, then disables and re-enables
+the module. It checks that `teardown()` leaves no autocmds in the module's
+`slop.<name>` group. `keymap` tests a global normal-mode action
+and presses its `<Plug>`. Use `exercise = function(api) ... end` for a Lua
+action. `event` expects one synchronous event during the action, with an
+optional `data` assertion. Omit the options for just the lifecycle checks.
+
+Run the Hello and custom `wave` examples from the checkout root: >
+    ./scripts/test spec/modules/hello/contract_spec.lua
+<
+The helper lives in `spec/module_contract.lua` and needs no plugin setup
+in your own Neovim configuration.
+
 ==============================================================================
 12. MODULES
 
 ------------------------------------------------------------------------------
 TERM                                                               *slop-term*
 
-Toggled float/split terminal. See |slop-term.txt|.
+Floating or split terminal. Start a named session with |:Slop-term-use|.
+See |slop-term.txt|.
 
 ------------------------------------------------------------------------------
 COMMAND                                                         *slop-command*
 
 Search project shell commands and put one on the |:!| command line.
-See |slop-command.txt|.
+For labels and prompted arguments see |slop-command-args| in |slop-command.txt|.
 
 ------------------------------------------------------------------------------
 CLOAK                                                             *slop-cloak*
 
-Mask secrets on screen; feeds |slop-secrets|. See |slop-cloak.txt|.
+Mask secrets on screen, including shell assignments (|slop-cloak-shell|)
+and multiline private keys. Supplies rules to |slop-secrets|.
+See |slop-cloak.txt|.
+
+------------------------------------------------------------------------------
+COLOR                                                             *slop-color*
+
+Preview color literals as you type. `#FFFFFF` has black text on white;
+`#123AFE` has white text on blue. See |slop-color.txt| for formats and
+|:Slop-color-toggle| to switch the highlights off and on.
 
 ------------------------------------------------------------------------------
 ASK                                                                 *slop-ask*
 
-Ask a project question and jump to code with <CR>. See |slop-ask.txt|.
+Ask a project question and jump to code with <CR>. Review sources with
+|:Slop-ask-preview| before sending. See |slop-ask.txt|.
 
 ------------------------------------------------------------------------------
 COMPLETE                                                       *slop-complete*
 
-AI fill-in-the-middle completion as ghost text. See |slop-complete.txt|.
+AI fill-in-the-middle completion as ghost text. Inspect context with
+|slop-complete-sources|. See |slop-complete.txt|.
 
 ------------------------------------------------------------------------------
 COMMIT                                                           *slop-commit*
 
-AI commit messages in gitcommit buffers. See |slop-commit.txt|.
+AI commit messages in gitcommit buffers. Inspect the prepared prompt
+with |:Slop-commit-preview|. See |slop-commit.txt|.
 
 ------------------------------------------------------------------------------
 REST                                                               *slop-rest*
 
-HTTP client for `.http` files. See |slop-rest.txt|.
+HTTP client for `.http` files. Preview a request chain before sending it
+with `:Slop rest plan` (|slop-rest-plan|). See |slop-rest.txt|.
 
 ------------------------------------------------------------------------------
 EDIT                                                               *slop-edit*
 
-AI edits of a selection through an API or an ACP agent. See |slop-edit.txt|.
+AI edits of a selection through an API or an ACP agent. Find pending
+reviews with |:Slop-edit-reviews|. See |slop-edit.txt|.
 
 ------------------------------------------------------------------------------
 MARKS                                                             *slop-marks*
 
-Per-project list of files to jump between (like harpoon).
-See |slop-marks.txt|.
+Per-project lists of files to jump between. See |:Slop-marks-set| and
+|slop-marks.txt|.
 
 ------------------------------------------------------------------------------
 TODO                                                               *slop-todo*
 
-Highlight and list TODO/FIX/HACK/... comments. See |slop-todo.txt|.
+Highlight and list TODO/FIX/HACK/... comments. Filter by author or changed
+files with |:Slop-todo-list|. See |slop-todo.txt|.
 
 ------------------------------------------------------------------------------
 PROGRESS                                                       *slop-progress*
 
-LSP, Neovim and slop AI progress in a corner float.
-See |slop-progress.txt|.
+LSP, Neovim and slop AI progress in a corner float. Stop supported tasks
+with |:Slop-progress-cancel|. See |slop-progress.txt|.
 
 ------------------------------------------------------------------------------
 CONTEXT                                                         *slop-context*
 
-Sticky enclosing-scope lines at the top of the window.
-See |slop-context.txt|.
+Sticky enclosing-scope lines at the top of the window. Choose a parent
+with |:Slop-context-pick|. See |slop-context.txt|.
 
 ------------------------------------------------------------------------------
 DOC                                                                 *slop-doc*
 
-AI-written doc comments, reviewed as an inline diff. See |slop-doc.txt|.
+AI-written doc comments, reviewed as an inline diff. Check parameter
+names locally with |:Slop-doc-check|. See |slop-doc.txt|.
 
 ------------------------------------------------------------------------------
 HELLO                                                             *slop-hello*
 
-Example module (disabled by default): `:Slop hello greet [target]`.
+Example module (disabled by default). Try `:Slop modules enable hello`,
+then `:Slop hello greet [target]` or `<leader>sH`. Each greeting fires
+`User SlopHelloGreet` with `{ text, count }`. `:Slop modules disable hello`
+resets the count. Invalid settings suspend greetings until corrected.
+See |slop-module-tests| for the contract tests.
 
  vim:tw=78:ts=8:noet:ft=help:norl:

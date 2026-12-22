@@ -17,7 +17,7 @@ local M = {}
 ---                                          starts on a later row: `const f =⏎  (a) => ...`
 ---@field wrap_any? table<string, true>      parents climbed on any row (decorators, templates)
 ---@field attrs? table<string, true>         preceding sibling node types that belong to the item (#[derive])
----@field check? table<string, fun(node: TSNode): boolean>  extra test for a node type
+---@field check? table<string, fun(node: TSNode, buf: integer): boolean>  extra test for a node type
 ---@field docstring? boolean                 the doc lives inside the body (python)
 
 local function set(list)
@@ -45,22 +45,93 @@ local function has_child(node, types)
   return false
 end
 
+-- C++ parses `Guard lock(mu);` as a prototype with an unnamed parameter of type `mu`.
+-- In a block, prefer the enclosing function for this ambiguous form. Constructors and
+-- class/namespace declarations are outside this context.
+local function local_construction(node, decl, buf)
+  local parent = node:parent()
+  -- Case labels and preprocessing branches don't create a declaration scope.
+  while parent do
+    local kind = parent:type()
+    if kind ~= "case_statement" and kind ~= "labeled_statement" and not kind:match("^preproc_") then
+      break
+    end
+    parent = parent:parent()
+  end
+  if not parent or parent:type() ~= "compound_statement" then
+    return false
+  end
+  for child in node:iter_children() do
+    if child:type() == "storage_class_specifier" or child:type() == "primitive_type" then
+      local text = vim.treesitter.get_node_text(child, buf)
+      if text == "extern" or text == "void" then
+        return false
+      end
+    end
+  end
+  local ambiguous = false
+  for param in decl:field("parameters")[1]:iter_children() do
+    if param:named() and param:type() ~= "comment" then
+      -- `lock(mu, std::defer_lock)` has one bare name and one qualified name.
+      if param:type() ~= "parameter_declaration" then
+        return false
+      end
+      local arg = param:child(0)
+      if not arg or (arg:type() ~= "type_identifier" and arg:type() ~= "qualified_identifier") then
+        return false
+      end
+      -- `argv[1]` can parse as an unnamed array parameter; expressions such
+      -- as `a * b` and `a && b` can parse as pointer/reference parameters.
+      -- Without symbol information these have the same tree. Prefer the
+      -- surrounding function, but keep unambiguous forms such as T arg[1].
+      local suffix = param:child(1)
+      if suffix then
+        local kind = suffix:type()
+        local binary = (kind == "pointer_declarator" or kind == "reference_declarator")
+          and suffix:named_child_count() == 1
+          and suffix:named_child(0):type() == "identifier"
+        if param:child_count() ~= 2 or (kind ~= "abstract_array_declarator" and not binary) then
+          return false
+        end
+      end
+      ambiguous = true
+    end
+  end
+  return ambiguous
+end
+
+--- C++ reference_declarator can hold its child without a `declarator` field.
+--- Use the same path for prototype detection and for recovering its name.
+function M.declarator(node)
+  local ok, fields = pcall(node.field, node, "declarator")
+  if ok and fields and fields[1] then
+    return fields[1]
+  end
+  if node:type() == "reference_declarator" then
+    for child in node:iter_children() do
+      if child:named() and child:type() ~= "comment" then
+        return child
+      end
+    end
+  end
+end
+
 --- C/C++ declaration whose declarator (through pointers/references) is a function: a prototype.
 ---@param node TSNode
+---@param buf integer
+---@param cpp? boolean
 ---@return boolean
-local function is_prototype(node)
-  local ok, d = pcall(node.field, node, "declarator")
-  local decl = ok and d and d[1] or nil
+local function is_prototype(node, buf, cpp)
+  local decl = M.declarator(node)
   while decl do
     local t = decl:type()
     if t == "function_declarator" then
-      return true
+      return not cpp or not local_construction(node, decl, buf)
     end
     if t ~= "pointer_declarator" and t ~= "reference_declarator" then
       return false
     end
-    local fok, inner = pcall(decl.field, decl, "declarator")
-    decl = fok and inner and inner[1] or nil
+    decl = M.declarator(decl)
   end
   return false
 end
@@ -152,8 +223,12 @@ local cpp = vim.tbl_extend("force", c, {
   class = { "class_specifier", "struct_specifier", "union_specifier" },
   type = { "enum_specifier", "type_definition", "alias_declaration", "concept_definition" },
   wrap = set({ "type_definition", "declaration" }),
-  wrap_any = set({ "template_declaration" }),
+  -- A braced `extern "C" { ... }` has a declaration_list between the wrapper and its members.
+  wrap_any = set({ "template_declaration", "friend_declaration", "linkage_specification" }),
   check = vim.tbl_extend("force", c.check, {
+    declaration = function(node, buf)
+      return is_prototype(node, buf, true)
+    end,
     field_declaration = is_prototype,
     class_specifier = c_body,
   }),
@@ -267,6 +342,8 @@ end
 ---@field skip? string[]                     Lua patterns of comment lines that are never part of a doc (shebang)
 ---@field directives? string[]               Lua patterns of tool directives (`// eslint-disable-next-line`): they
 ---                                          belong to the item below them, the doc goes above them
+---@field unsafe? string[]                   trimmed lines that may change the meaning of the following code
+---@field unsafe_line? string[]              extra restrictions on line comments only
 
 --- License headers are never a doc comment (matched against every line of a comment).
 M.license = { "SPDX%-License%-Identifier", "^[%p%s]*[Cc]opyright%f[%W]" }
@@ -330,6 +407,12 @@ local HASH_DIRECTIVES = {
 }
 
 local SLASH = { line = { "//" }, block = { "/*", "*/" }, directives = SLASH_DIRECTIVES }
+-- Splicing happens before C/C++ comments are lexed. In a block, only a star followed by a
+-- splice could form a new `*/` across lines. Include the trigraph form of a backslash.
+local C_SLASH = vim.tbl_extend("force", SLASH, {
+  unsafe_line = { "\\$", "%?%?/$" },
+  unsafe = { "%*\\$", "%*%?%?/$" },
+})
 local HASH = { line = { "#" }, skip = { "^#!" }, directives = HASH_DIRECTIVES }
 
 ---@type table<string, slop.doc.Syntax>
@@ -349,12 +432,13 @@ M.syntax = {
     block = { "/*", "*/" },
     directives = vim.list_extend(vim.deepcopy(SLASH_DIRECTIVES), GO_DIRECTIVES),
   },
-  rust = { line = { "//" }, block = { "/*", "*/" }, skip = { "^//!" }, directives = SLASH_DIRECTIVES },
-  java = SLASH,
+  rust = { line = { "//" }, block = { "/*", "*/" }, skip = { "^//!", "^/%*!" }, directives = SLASH_DIRECTIVES },
+  -- Java translates Unicode escapes before lexing; these can form newlines and block delimiters.
+  java = vim.tbl_extend("force", SLASH, { unsafe = { "\\u+000[aAdD]", "\\u+002[aAfF]" } }),
   kotlin = SLASH,
-  c = SLASH,
-  cpp = SLASH,
-  objc = SLASH,
+  c = C_SLASH,
+  cpp = C_SLASH,
+  objc = C_SLASH,
   cs = SLASH,
   swift = SLASH,
   scala = SLASH,
@@ -364,6 +448,7 @@ M.syntax = {
     line = { "//", "#" },
     block = { "/*", "*/" },
     skip = { "^#!", "^#%[" },
+    unsafe_line = { "%?>" }, -- ends PHP mode in a line comment, but is plain text in a block
     directives = vim.list_extend(vim.deepcopy(SLASH_DIRECTIVES), {
       "^//%s*phpcs:",
       "^#%s*phpcs:",

@@ -5,9 +5,16 @@ local scratch = require("slop.core.ui.scratch")
 local tools = require("slop.modules.ask.tools")
 local ns = require("slop.core.util").ns("ask")
 local log = require("slop.core.log").scope("ask")
-local answer
+local answer, last
 
-local function references(root, lines, row_offset)
+local function reference_path(origin, rel)
+  if origin.source_only and vim.fs.joinpath(origin.root, (rel:gsub("^%./", ""))) ~= origin.path then
+    return
+  end
+  return tools.path(origin.root, rel)
+end
+
+local function references(origin, lines, row_offset)
   local refs = {}
   for row, line in ipairs(lines) do
     local offset = 1
@@ -24,7 +31,7 @@ local function references(root, lines, row_offset)
       -- Backticks delimit filenames containing spaces. Also accept an unquoted path in prose.
       local rel = line:sub(b + 1, b + 1) == "`" and prefix:match("`([^`]+)$") or prefix:match("([^%s`'\"%(%)*<>|]+)$")
       lnum, col = tonumber(lnum), tonumber(col) or 1
-      if rel and lnum > 0 and lnum < 2 ^ 31 and col > 0 and col < 2 ^ 31 and tools.path(root, rel) then
+      if rel and lnum > 0 and lnum < 2 ^ 31 and col > 0 and col < 2 ^ 31 and reference_path(origin, rel) then
         refs[#refs + 1] = { rel = rel, lnum = lnum, col = col, row = row_offset + row, first = a - #rel - 1, last = b }
       end
       offset = b + 1
@@ -44,16 +51,28 @@ local function add_question(lines, question)
   lines[#lines + 1] = ""
 end
 
+-- A preview never takes ownership of an existing conversation's selection.
+function M.release(origin)
+  if not (answer and answer.origin == origin) and not (last and last.origin == origin) then
+    tools.untrack_selection(origin)
+  end
+end
+
 function M.open(origin, question)
   local question_row = 1
+  local restore
   if origin then
+    local old = answer
     answer = { origin = origin, refs = {}, prefix = {} }
+    if old then
+      M.release(old.origin)
+    end
     -- Keep a single answer at the top. On follow-up, quote the questions and link only the answers.
     if #origin.history > 0 then
       for _, turn in ipairs(origin.history) do
         add_question(answer.prefix, turn.question)
         local lines = split(turn.answer)
-        vim.list_extend(answer.refs, references(origin.root, lines, #answer.prefix))
+        vim.list_extend(answer.refs, references(origin, lines, #answer.prefix))
         vim.list_extend(answer.prefix, lines)
         answer.prefix[#answer.prefix + 1] = ""
       end
@@ -62,6 +81,11 @@ function M.open(origin, question)
     end
   elseif not answer or not scratch.find("ask") then
     return log.notify("No answer yet", vim.log.levels.INFO)
+  elseif answer.failed and last and last.origin ~= answer.origin then
+    local failed = answer
+    answer = last
+    M.release(failed.origin)
+    restore = true
   end
   local buf = scratch.open("ask", {
     layout = "split",
@@ -86,14 +110,35 @@ function M.open(origin, question)
     M.show("Searching the project…")
     -- Leave room below the cursor for the answer, even after a long exchange.
     vim.fn.winrestview({ topline = question_row, lnum = #answer.prefix + 1, col = 0 })
+  elseif restore then
+    local history = answer.origin.history
+    M.show(history[#history].answer)
+    api.nvim_win_set_cursor(0, { #answer.prefix + 1, 0 })
   end
   return buf
 end
 
 function M.origin(anywhere)
   if answer and (anywhere or api.nvim_get_current_buf() == answer.buf) and scratch.find("ask") == answer.buf then
-    return answer.origin
+    return (anywhere and last or answer).origin
   end
+end
+
+function M.failed(question, message, partial)
+  if not answer then
+    return
+  end
+  answer.failed = true
+  if #answer.origin.history == 0 then
+    add_question(answer.prefix, question)
+  end
+  if last and last.origin ~= answer.origin then
+    message = message .. "\nUse :Slop ask open to recover the last completed answer."
+  end
+  if partial and partial:find("%S") then
+    message = "**Partial answer (incomplete)**\n\n" .. partial .. "\n\n" .. message
+  end
+  M.show(message)
 end
 
 function M.show(text, final)
@@ -104,7 +149,12 @@ function M.show(text, final)
   api.nvim_buf_clear_namespace(answer.buf, ns, 0, -1)
   scratch.set_lines(answer.buf, vim.list_extend(vim.list_slice(answer.prefix), lines))
   if final then
-    vim.list_extend(answer.refs, references(answer.origin.root, lines, #answer.prefix))
+    local old = last
+    last = answer
+    if old then
+      M.release(old.origin)
+    end
+    vim.list_extend(answer.refs, references(answer.origin, lines, #answer.prefix))
   end
   for _, r in ipairs(answer.refs) do
     api.nvim_buf_set_extmark(answer.buf, ns, r.row - 1, r.first, { end_col = r.last, hl_group = "SlopAskReference" })
@@ -144,7 +194,7 @@ function M.jump()
     end
   end
   local origin = answer.origin
-  local path = ref and tools.path(origin.root, ref.rel)
+  local path = ref and reference_path(origin, ref.rel)
   if not path then
     return log.notify("No valid project reference on this line", vim.log.levels.WARN)
   end
@@ -161,7 +211,7 @@ function M.jump()
     end
     vim.cmd("normal! m'")
     if api.nvim_buf_get_name(0) ~= path then
-      vim.cmd.edit({ args = { path }, magic = { file = false, bar = false } })
+      vim.cmd.edit({ args = { path }, mods = { hide = true }, magic = { file = false, bar = false } })
     end
     api.nvim_win_set_cursor(0, { ref.lnum, ref.col - 1 })
     vim.cmd("normal! zv")
@@ -174,7 +224,7 @@ end
 function M.quickfix()
   local items, seen = {}, {}
   for _, r in ipairs(answer and answer.refs or {}) do
-    local path = tools.path(answer.origin.root, r.rel)
+    local path = reference_path(answer.origin, r.rel)
     local key = ("%s:%d:%d"):format(r.rel, r.lnum, r.col)
     if path and not seen[key] then
       seen[key] = true
@@ -192,8 +242,73 @@ function M.close()
   scratch.close("ask")
 end
 
+local preview_name = "ask/preview"
+
+function M.preview(confirm, cancel, closed)
+  local buf = scratch.open(preview_name, {
+    layout = "split",
+    size = 0.5,
+    filetype = "text",
+    enter = true,
+    bo = { modeline = false, bufhidden = "wipe" },
+    wo = {
+      wrap = true,
+      linebreak = true,
+      conceallevel = 0,
+      foldenable = false,
+      number = false,
+      relativenumber = false,
+    },
+    winbar = " Slop Ask preview  ·  q cancel",
+  })
+  scratch.set_lines(buf, { "Gathering context…" })
+  vim.keymap.set("n", "<CR>", confirm, { buffer = buf, desc = "Send reviewed Ask question" })
+  vim.keymap.set("n", "q", cancel, { buffer = buf, desc = "Cancel Ask preview" })
+  vim.keymap.set("n", "<C-c>", cancel, { buffer = buf, desc = "Cancel Ask preview" })
+  api.nvim_create_autocmd("BufUnload", { buffer = buf, once = true, callback = closed })
+  return buf
+end
+
+function M.review(buf, provider, system, messages)
+  local lines = {
+    not provider and "Local preview only. AI provider is undefined. Run :Slop health to configure one."
+      or provider == "acp" and "ACP: the agent may inspect additional files after confirmation."
+      or "API request",
+    "",
+    "System:",
+    system,
+  }
+  for _, message in ipairs(messages) do
+    vim.list_extend(lines, { "", message.role .. ":", message.content })
+  end
+  scratch.set_lines(buf, lines)
+  scratch.set_winbar(
+    buf,
+    provider and " Slop Ask preview  ·  <CR> send  ·  q cancel" or " Slop Ask preview  ·  q close"
+  )
+  return api.nvim_buf_get_changedtick(buf)
+end
+
+function M.close_preview(buf)
+  if buf and scratch.find(preview_name) == buf then
+    scratch.delete(preview_name)
+  end
+end
+
+-- Hiding keeps the conversation; deleting the buffer also discards its backup and marks.
+function M.forget(buf)
+  if not answer or (buf and answer.buf ~= buf) then
+    return
+  end
+  tools.untrack_selection(answer.origin)
+  if last then
+    tools.untrack_selection(last.origin)
+  end
+  answer, last = nil, nil
+end
+
 function M.reset()
-  answer = nil
+  M.forget()
   scratch.delete("ask")
 end
 

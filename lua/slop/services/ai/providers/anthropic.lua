@@ -40,7 +40,7 @@ function M.parse_chat(body)
       out[#out + 1] = block.text
     end
   end
-  return table.concat(out)
+  return table.concat(out), type(body) == "table" and body.stop_reason or nil
 end
 
 function M.delta(ev)
@@ -57,6 +57,8 @@ function M.delta(ev)
   if t == "content_block_delta" and type(obj.delta) == "table" then
     local text = obj.delta.text
     return type(text) == "string" and text ~= "" and text or nil
+  elseif t == "message_delta" and type(obj.delta) == "table" then
+    return nil, nil, nil, obj.delta.stop_reason
   elseif t == "message_stop" then
     return nil, true
   elseif t == "error" then

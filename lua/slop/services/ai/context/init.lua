@@ -19,6 +19,7 @@
 local M = {}
 
 local api = vim.api
+local sources = require("slop.services.ai.context.sources")
 
 M.DEFAULT_BUDGET = 16000
 M.shares = { prefix = 0.35, suffix = 0.15, stable = 0.35, volatile = 0.15 }
@@ -40,6 +41,8 @@ M.window = { before = 3000, after = 1000 } -- max raw lines read around the curs
 ---@field ring? boolean
 ---@field diagnostics? boolean
 ---@field budget? integer|"auto"          characters (auto = 16000)
+---@field complete? table                validated completion options for source filtering
+---@field report? table                  private collector; raw identities stay out of the returned context
 
 -- Pure helpers ----------------------------------------------------------------------------------
 
@@ -136,13 +139,17 @@ end
 --- Pack text blocks (priority order) into `max` chars; returns the kept blocks in priority order.
 ---@param blocks string[]
 ---@param max integer
+---@param on_keep? fun(i: integer)
 ---@return string[] kept, integer used
-function M.pack(blocks, max)
+function M.pack(blocks, max, on_keep)
   local out, used = {}, 0
-  for _, b in ipairs(blocks) do
+  for i, b in ipairs(blocks) do
     if b ~= "" and used + #b + 1 <= max then
       out[#out + 1] = b
       used = used + #b + 1
+      if on_keep then
+        on_keep(i)
+      end
     end
   end
   return out, used
@@ -180,24 +187,6 @@ function M.apply_spans(lines, spans, first_row, placeholder)
   return out
 end
 
--- Path helpers ----------------------------------------------------------------------------------
-
-local function relpath(path, buf)
-  if path == "" then
-    return path
-  end
-  local ok, root = pcall(function()
-    return require("slop.core.project").root(buf)
-  end)
-  if ok and root then
-    local okr, rel = pcall(require("slop.core.project").relpath, path, root)
-    if okr and rel then
-      return rel
-    end
-  end
-  return vim.fn.fnamemodify(path, ":~:.")
-end
-
 --- "Indentation: 2 spaces" | "Indentation: tabs" hint for prompts.
 ---@param buf integer
 ---@return string
@@ -231,16 +220,17 @@ local function scope_block(buf, row, col, cut_row)
   if not ok or type(scopes) ~= "table" then
     return {}
   end
+  local secrets = require("slop.core.secrets")
   local lines = {}
   for _, s in ipairs(scopes) do
     if s.range[1] < cut_row then
-      vim.list_extend(lines, s.header)
+      local header = secrets.redact_lines(buf, s.header, s.range[1])
+      vim.list_extend(lines, header)
     end
   end
   if #lines == 0 then
     return {}
   end
-  lines = require("slop.core.secrets").redact_lines(buf, lines)
   table.insert(lines, 1, "Enclosing scope of the code below:")
   return lines
 end
@@ -290,51 +280,46 @@ local function snippet_block(rel, lines)
   return out
 end
 
-local function edits_blocks(buf)
+local function edits_blocks(report, eligible)
   local ev = require("slop.services.ai.context.edits").events()
   local secrets = require("slop.core.secrets")
   local out = {}
   for i = #ev, 1, -1 do -- most recent first (priority)
     local e = ev[i]
-    -- the buffer's current name counts too: one renamed to a blocked file (:saveas .env) is a secrets file now
-    if api.nvim_buf_is_valid(e.buf) and not secrets.is_blocked(e.path) and not secrets.is_blocked(e.buf) then
+    if eligible(e.buf, e.id) then
       -- redacted when it was recorded; again with the rules of now. redact_diff is hunk-aware: it sees the lines
       -- without their "+"/"-"/" " prefix, so the PEM rule and the path's providers apply (redact_text would miss
       -- a pasted key). The diff has no file header: `path` names its file, for both sides.
       local diff = secrets.redact_diff(e.diff, { path = e.path })
-      local lines = { "File: " .. relpath(e.path, buf) }
+      local lines = { "File: " .. (sources.path(report, e.id) or "[file]") }
       vim.list_extend(lines, vim.split(diff:gsub("\n$", ""), "\n", { plain = true }))
-      out[#out + 1] = lines
+      out[#out + 1] = { buf = e.buf, lines = lines }
     end
   end
   return out
 end
 
----@param buf integer
+---@param report table
 ---@param win_first integer
 ---@param win_last integer
 ---@param taken {buf: integer, srow: integer, erow: integer}[]  neighbour snippets that are in the prompt
----@return string[][]
-local function ring_blocks(buf, win_first, win_last, taken)
+---@param eligible function
+---@return {buf: integer, lines: string[]}[]
+local function ring_blocks(report, win_first, win_last, taken, eligible)
   local ring = require("slop.services.ai.context.edits").ring()
   local secrets = require("slop.core.secrets")
   local out = {}
   for i = #ring, 1, -1 do
     local c = ring[i]
-    local overlaps = c.buf == buf and c.srow <= win_last and (c.srow + #c.lines) >= win_first
+    local overlaps = c.buf == report.buf and c.srow <= win_last and (c.srow + #c.lines) >= win_first
     -- most of the chunk is in a neighbour snippet already: the same lines twice only use up the budget
     for _, t in ipairs(taken) do
       local shared = math.min(c.srow + #c.lines - 1, t.erow) - math.max(c.srow, t.srow) + 1
       overlaps = overlaps or (t.buf == c.buf and shared * 2 > #c.lines)
     end
-    if
-      not overlaps
-      and api.nvim_buf_is_valid(c.buf)
-      and not secrets.is_blocked(c.path)
-      and not secrets.is_blocked(c.buf)
-    then
+    if not overlaps and eligible(c.buf, c.id) then
       local lines = secrets.redact_lines(c.path, c.lines, c.srow)
-      out[#out + 1] = snippet_block(relpath(c.path, buf), lines)
+      out[#out + 1] = { buf = c.buf, lines = snippet_block(sources.path(report, c.id) or "[file]", lines) }
     end
   end
   return out
@@ -510,9 +495,10 @@ function M.fim(buf, row, col, opts)
     return text
   end
 
-  local name = api.nvim_buf_get_name(buf)
-  local rel = relpath(name, buf)
+  local report = opts.report or sources.new(buf)
+  local rel = sources.path(report, report.origin) or ""
   local cs = vim.bo[buf].commentstring
+  local eligible = sources.filter(buf, opts.complete, report)
 
   -- suffix (15%)
   local suffix_take, suffix_done = M.take_head(suffix_lines, share.suffix)
@@ -543,37 +529,42 @@ function M.fim(buf, row, col, opts)
     stable[#stable + 1] = parts.diagnostics
   end
   local neighbor_blocks = {}
-  local snippet_of = {} ---@type table<string, slop.ai.Snippet>  block text -> its snippet
+  local snippet_of = {} ---@type slop.ai.Snippet[]
   if opts.neighbors ~= false then
     local ref = table.concat(vim.list_slice(prefix_lines, math.max(1, #prefix_lines - 59)), "\n")
-    local ok, snips = pcall(require("slop.services.ai.context.neighbors").snippets, buf, ref)
+    local ok, snips = pcall(require("slop.services.ai.context.neighbors").snippets, buf, ref, { eligible = eligible })
     if ok then
       -- priority: best first; output order: best last
       for i = #snips, 1, -1 do
-        local b = block(snippet_block(relpath(snips[i].path, buf), snips[i].lines))
-        neighbor_blocks[#neighbor_blocks + 1], snippet_of[b] = b, snips[i]
+        local path = sources.path(report, sources.identity(snips[i].buf)) or "[file]"
+        neighbor_blocks[#neighbor_blocks + 1] = block(snippet_block(path, snips[i].lines))
+        snippet_of[#snippet_of + 1] = snips[i]
       end
     end
   end
-  local kept_stable, stable_used = M.pack(vim.list_extend(vim.list_slice(stable), neighbor_blocks), share.stable)
+  local stable_kept = {}
+  local _, stable_used = M.pack(vim.list_extend(vim.list_slice(stable), neighbor_blocks), share.stable, function(i)
+    stable_kept[i] = true
+  end)
   -- restore output order: stable blocks in their order, neighbours ascending (best last)
-  local kept_set = {}
-  for _, b in ipairs(kept_stable) do
-    kept_set[b] = true
-  end
+  sources.add(report, "buffer", buf)
   local out_blocks = {}
-  for _, b in ipairs(stable) do
-    if kept_set[b] then
+  for i, b in ipairs(stable) do
+    if stable_kept[i] then
       out_blocks[#out_blocks + 1] = b
+      if b == parts.scope or b == parts.diagnostics then
+        sources.add(report, b == parts.scope and "scope" or "diagnostics", buf)
+      end
     end
   end
   local kept_neighbors = {}
   local taken = {} -- the buffer rows the kept snippets show (a ring chunk of the same rows adds nothing)
   for i = #neighbor_blocks, 1, -1 do
-    if kept_set[neighbor_blocks[i]] then
+    if stable_kept[#stable + i] then
       kept_neighbors[#kept_neighbors + 1] = neighbor_blocks[i]
       out_blocks[#out_blocks + 1] = neighbor_blocks[i]
-      local s = snippet_of[neighbor_blocks[i]]
+      local s = snippet_of[i]
+      sources.add(report, "neighbor", s.buf)
       taken[#taken + 1] = { buf = s.buf, srow = s.srow, erow = s.srow + #s.lines - 1 }
     end
   end
@@ -583,16 +574,18 @@ function M.fim(buf, row, col, opts)
   local volatile = {}
   local edit_kept = {}
   if opts.recent_edits ~= false then
-    local eb = edits_blocks(buf)
+    local eb = edits_blocks(report, eligible)
     if #eb > 0 then
       local intro = "These are recently edited files. Do not suggest code that has been deleted."
       local outro = "End of recent edits"
       local budget = share.volatile - #intro - #outro - 4 * #(cs or "")
       local blocks = {}
-      for _, lines in ipairs(eb) do
-        blocks[#blocks + 1] = table.concat(lines, "\n")
+      for _, edit in ipairs(eb) do
+        blocks[#blocks + 1] = table.concat(edit.lines, "\n")
       end
-      local kept = M.pack(blocks, math.max(0, budget))
+      local kept = M.pack(blocks, math.max(0, budget), function(i)
+        sources.add(report, "recent_edit", eb[i].buf)
+      end)
       if #kept > 0 then
         local lines = { intro }
         for i = #kept, 1, -1 do -- oldest first in the prompt
@@ -610,10 +603,13 @@ function M.fim(buf, row, col, opts)
   end
   if opts.ring ~= false then
     local rb = {}
-    for _, lines in ipairs(ring_blocks(buf, first, last, taken)) do
-      rb[#rb + 1] = block(lines)
+    local chunks = ring_blocks(report, first, last, taken, eligible)
+    for _, chunk in ipairs(chunks) do
+      rb[#rb + 1] = block(chunk.lines)
     end
-    local kept, used = M.pack(rb, share.volatile - volatile_used)
+    local kept, used = M.pack(rb, share.volatile - volatile_used, function(i)
+      sources.add(report, "ring", chunks[i].buf)
+    end)
     volatile_used = volatile_used + used
     local ring_out = {}
     for i = #kept, 1, -1 do

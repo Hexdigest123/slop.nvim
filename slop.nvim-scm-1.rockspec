@@ -10,4 +10,4 @@ description = {
 }
 dependencies = { "lua >= 5.1" }
 test_dependencies = { "nlua" }
-build = { type = "builtin", copy_directories = { "doc", "plugin" } }
+build = { type = "builtin", copy_directories = { "autoload", "doc", "plugin" } }

@@ -38,6 +38,7 @@ local util = require("slop.core.util")
 ---@field eof? boolean                     pure deletion at the end of the buffer (internal)
 ---@field seq? integer                     undo number of the change that rejected it (internal)
 ---@field order? integer                   when it was rejected, among the rejects of its review (internal)
+---@field rank? integer                    document order across reviews, to break ties between adjacent deletions
 ---@field text? string[]                   its lines as last seen in the buffer (internal)
 ---@field pad? integer[]                   rows between it and the two ends of the region, then (internal)
 ---@field ctx? table                       deleted lines: the lines they were between, then (internal)
@@ -477,6 +478,22 @@ local function region_opts(id, e, ec)
   return { id = id, end_row = e, end_col = ec or 0, right_gravity = true, end_right_gravity = false, strict = false }
 end
 
+-- A deletion at EOF lives at the last byte, logically one row below it.
+-- Another review (or undo) can move the same point back inside the file.
+local function place_region(hd, first, last)
+  local buf = hd.buf
+  local lc = api.nvim_buf_line_count(buf)
+  hd._region_eof = first == last and first >= lc or nil
+  if hd._region_eof then
+    hd._region = api.nvim_buf_set_extmark(buf, ns_track(), lc - 1, #get_line(buf, lc - 1), {
+      id = hd._region,
+      right_gravity = true,
+    })
+  else
+    hd._region = api.nvim_buf_set_extmark(buf, ns_track(), math.min(first, lc - 1), 0, region_opts(hd._region, last))
+  end
+end
+
 --- Put the marks at the rows noted for them. Not inside on_bytes (see above): before rows are read. Only marks
 --- are touched, never the text.
 ---@param buf integer
@@ -489,15 +506,13 @@ local function sync(buf)
   st.fix = {}
   for _, f in pairs(fix) do
     local hd, h = f.hd, f.h
-    if hd._done then
-      -- (closed since)
-    elseif not h then
+    if not hd._done and not h then
       if hd._region and not hd._region_eof then
         local o = region_opts(hd._region, f.er or f.e, f.ec)
         pcall(api.nvim_buf_set_extmark, buf, ns_track(), f.s, f.sc or 0, o)
         hd._locate = f.locate or hd._locate
       end
-    elseif h.state == "pending" and h.mark and not h.eof then
+    elseif not hd._done and h and h.state == "pending" and h.mark and not h.eof then
       if f.lost then
         -- (only the text around it can tell where it is: relocate())
         h.locate = { gone = true, seq = f.lost, row = f.row }
@@ -1011,13 +1026,13 @@ end
 local function rows_of(hd)
   local out = {}
   for _, h in ipairs(hd._hunks) do
-    if h.mark and not h.eof then
-      local s, e = mark_rows(hd.buf, h.mark)
+    if h.mark then
+      local s, e = mark_rows(hd.buf, h.mark, h.eof)
       out[h.index] = s and { s, e, h.state == "accepted" and h.lost or nil } or nil
     end
   end
-  if hd._region and not hd._region_eof then
-    local s, e = mark_rows(hd.buf, hd._region)
+  if hd._region then
+    local s, e = mark_rows(hd.buf, hd._region, hd._region_eof)
     out[0] = s and { s, e, hd._vague } or nil
   end
   return out
@@ -1033,15 +1048,20 @@ local function recall(buf, st)
   local ut = undotree(buf)
   local back = ut.seq_cur ~= ut.seq_last or (ut.seq_last == st.seq_last and ut.seq_cur ~= st.seq_cur)
   st.seq_last, st.seq_cur = ut.seq_last, ut.seq_cur
+  local lc = back and api.nvim_buf_line_count(buf) or 0
   for _, hd in ipairs(back and by_buf[buf] or {}) do
     local seen = not hd._done and hd._seen[ut.seq_cur]
     for index, r in pairs(seen or {}) do
       local h = hd._hunks[index]
       if index == 0 then
-        pcall(api.nvim_buf_set_extmark, buf, ns_track(), r[1], 0, region_opts(hd._region, r[2]))
+        place_region(hd, r[1], r[2])
         hd._locate, hd._vague = nil, r[3]
-      elseif h.mark and not h.eof then
-        set_rows(buf, h, r[1], r[2])
+      elseif h.mark then
+        if h.eof or (r[1] == r[2] and r[1] >= lc) then
+          hd:_place(h, r[1], r[2] - r[1])
+        else
+          set_rows(buf, h, r[1], r[2])
+        end
         h.locate = nil
         if r[3] and h.state == "pending" then
           lose(hd, h, r[3]) -- (the change that rewrote it beyond tracking was redone)
@@ -1268,9 +1288,8 @@ local function changed(buf, st, r0, c0, dr1, dc1, b1, dr2, dc2, b2)
     plan(st, t, sp, undone, change)
   end
   local old, new = dr1 > 0 or dc1 > 0, dr2 > 0 or dc2 > 0
-  if (old and new) or c0 ~= 0 or dc1 ~= 0 or dc2 ~= 0 then
-    -- (a replacement, or not whole rows)
-  elseif old then
+  local whole_rows = not (old and new) and c0 == 0 and dc1 == 0 and dc2 == 0
+  if whole_rows and old then
     -- whole rows deleted: alone the marks follow, but it may be half of a replacement or of a move
     local b = r0 + dr1
     if prev and prev.ins and prev.row == b then
@@ -1293,7 +1312,7 @@ local function changed(buf, st, r0, c0, dr1, dc1, b1, dr2, dc2, b2)
       end
       st.prev = { epoch = st.epoch, nr = nr, r0 = r0, n = dr1, bytes = b1, items = items }
     end
-  elseif prev and not prev.ins then
+  elseif whole_rows and prev and not prev.ins then
     local a, b, n = prev.r0, prev.r0 + prev.n, prev.n
     if a == r0 then
       -- rows put where rows were just deleted (Vp): a replacement of those
@@ -1321,7 +1340,7 @@ local function changed(buf, st, r0, c0, dr1, dc1, b1, dr2, dc2, b2)
         st.fix[t.h or t.hd] = { hd = t.hd, h = t.h, s = s, e = math.max(s, e), locate = t.f and t.f.locate }
       end
     end
-  elseif not own then
+  elseif whole_rows and not own then
     st.prev = { epoch = st.epoch, nr = nr, ins = true, row = r0, n = dr2 }
   end
   if not st.waiting then
@@ -1631,16 +1650,9 @@ function Handle:_track()
   self._seen, self._seen_n, self._locate, self._text, self._vague = {}, 0, nil, nil, nil
   if self._region then
     pcall(api.nvim_buf_del_extmark, buf, track, self._region)
+    self._region = nil
   end
-  local lc = api.nvim_buf_line_count(buf)
-  self._region_eof = nil
-  if len == 0 and s >= lc then
-    -- an empty preview at the end: the region is the point after the last line (like the hunk's), not that line
-    self._region_eof = true
-    self._region = api.nvim_buf_set_extmark(buf, track, lc - 1, #get_line(buf, lc - 1), { right_gravity = true })
-  else
-    self._region = api.nvim_buf_set_extmark(buf, track, math.min(s, lc - 1), 0, region_opts(nil, math.min(s + len, lc)))
-  end
+  place_region(self, s, s + len)
 end
 
 --- A review inside a closed fold would not be seen: open the folds over its pending hunks.
@@ -1847,6 +1859,93 @@ function Handle:accept(index)
   return true
 end
 
+-- Replacing rows also touches the newline on one side. Two adjacent reviews
+-- can therefore share an extmark position (especially two deletions at EOF).
+-- Keep the positions of *other* reviews across our edits. Their text belongs
+-- outside the replacement even when Neovim moves both marks to its last byte.
+-- Recompute document order on show; keep only numbers on live hunks.
+local function preserve_neighbors(self, s, e, reverting)
+  local buf = self.buf
+  local pins, positions = {}, {}
+  local before = api.nvim_buf_line_count(buf)
+  sync(buf)
+  for _, hd in ipairs(by_buf[buf] or {}) do
+    if hd ~= self and hd._active then
+      for _, h in ipairs(hd._hunks) do
+        if h.state == "pending" and h.mark then
+          local a, b = mark_rows(buf, h.mark, h.eof)
+          if a then
+            local pin = { hd = hd, h = h, a = a, b = b }
+            pins[#pins + 1] = pin
+            positions[#positions + 1] = pin
+          end
+        end
+      end
+      if hd._region and not hd._vague then
+        local a, b = mark_rows(buf, hd._region, hd._region_eof)
+        if a then
+          pins[#pins + 1] = { hd = hd, a = a, b = b }
+        end
+      end
+    end
+  end
+  if not reverting then
+    table.sort(positions, function(x, y)
+      if x.a ~= y.a then
+        return x.a < y.a
+      end
+      return (x.h.rank or 0) < (y.h.rank or 0)
+    end)
+    local offset = 0
+    for i, p in ipairs(positions) do
+      if p.a < e then
+        offset = i
+        p.h.rank = i
+      else
+        p.h.rank = i + #self._hunks
+      end
+    end
+    for i, h in ipairs(self._hunks) do
+      h.rank = offset + i
+    end
+  end
+  return function()
+    if #pins == 0 then
+      return
+    end
+    sync(buf)
+    local lc = api.nvim_buf_line_count(buf)
+    local delta = lc - before
+    for _, p in ipairs(pins) do
+      local a, b, hd, h = p.a, p.b, p.hd, p.h
+      local below = a >= e
+      if a == b and a == s and s == e and reverting then
+        below = ((h or hd._hunks[1]).rank or 0) > (reverting.rank or 0)
+      end
+      if below then
+        a, b = a + delta, b + delta
+      elseif a <= s and b >= e and b > s then
+        b = b + delta
+      elseif b > s then
+        -- A real overlap is handled by the takeover plan, not an adjacency.
+        a = nil
+      end
+      if a and a >= 0 and b >= a and b <= lc and not hd._done then
+        local eof = a == b and a == lc
+        if h then
+          if (h.eof or false) ~= eof then
+            hd:_place(h, a, b - a)
+          elseif not eof then
+            set_rows(buf, h, a, b)
+          end
+        else
+          place_region(hd, a, b)
+        end
+      end
+    end
+  end
+end
+
 ---@param h slop.diff.Hunk
 function Handle:_revert(h)
   local s, e = self:_rows(h)
@@ -1866,7 +1965,9 @@ function Handle:_revert(h)
         end
       end
     end
+    local restore = preserve_neighbors(self, s, e, h)
     replace_rows(self.buf, s, e, h.old_lines)
+    restore()
     for _, o in ipairs(twins) do
       local row = o.index > h.index and s + #h.old_lines or s
       set_rows(self.buf, o, row, row)
@@ -1969,9 +2070,14 @@ function Handle:reject_all()
           views[win] = api.nvim_win_call(win, vim.fn.winsaveview)
         end
       end
+      local range = self:_range()
+      local restore = range and preserve_neighbors(self, range[1], range[2], self._hunks[1])
       local ok, err = pcall(api.nvim_buf_call, buf, function()
         vim.cmd("silent undo")
       end)
+      if ok and restore then
+        restore()
+      end
       for win, view in pairs(views) do
         pcall(api.nvim_win_call, win, function()
           vim.fn.winrestview(view)
@@ -2222,6 +2328,25 @@ function M.list(buf)
   return vim.list_slice(by_buf[buf] or {})
 end
 
+--- All active reviews, ordered by buffer and creation. No proposal text is copied.
+---@return {buf: integer, range: integer[]?, handle: slop.diff.Handle, count: integer}[]
+function M.pending()
+  local result = {}
+  local bufs = vim.tbl_keys(by_buf)
+  table.sort(bufs)
+  for _, buf in ipairs(bufs) do
+    if util.buf_valid(buf) then
+      settle(buf)
+      for _, hd in ipairs(M.list(buf)) do
+        if hd:is_active() and hd:_pending_count() > 0 then
+          result[#result + 1] = { buf = buf, handle = hd, count = hd:_pending_count(), range = hd:range() }
+        end
+      end
+    end
+  end
+  return result
+end
+
 --- Close (reject pending) every handle of `buf`, or of all buffers.
 ---@param buf? integer
 function M.close_all(buf)
@@ -2309,7 +2434,7 @@ local function setup_buf(buf, handle)
     buf_state[buf] = st
     api.nvim_create_autocmd({ "BufWipeout", "BufUnload" }, {
       group = st.group,
-      buf = buf,
+      buffer = buf,
       callback = function()
         for _, hd in ipairs(M.list(buf)) do
           hd._active = false
@@ -2317,9 +2442,26 @@ local function setup_buf(buf, handle)
         end
       end,
     })
+    api.nvim_create_autocmd("BufWritePre", {
+      group = st.group,
+      buffer = buf,
+      desc = "slop: warn about saving live previews",
+      callback = function()
+        settle(buf)
+        for _, hd in ipairs(M.list(buf)) do
+          if hd:is_active() and hd:_pending_count() > 0 then
+            notify(
+              ("slop: writing buffer %d with unreviewed changes; write again after rejecting them"):format(buf),
+              vim.log.levels.WARN
+            )
+            break
+          end
+        end
+      end,
+    })
     api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
       group = st.group,
-      buf = buf,
+      buffer = buf,
       callback = function()
         local list = by_buf[buf]
         if not list or #list == 0 then
@@ -2337,7 +2479,7 @@ local function setup_buf(buf, handle)
     -- what a window showing the buffer may not draw by itself: hunks in closed folds, removed lines above line 1
     api.nvim_create_autocmd("BufWinEnter", {
       group = st.group,
-      buf = buf,
+      buffer = buf,
       callback = function()
         local win = api.nvim_get_current_win()
         if api.nvim_win_get_buf(win) == buf then
@@ -2491,6 +2633,7 @@ function M.show(buf, range, new_lines, opts)
     takeovers[#takeovers + 1] = other:_plan_supersede(s, e)
   end
 
+  local restore = preserve_neighbors(self, s, e)
   -- apply bottom-to-top (one tick -> one undo block)
   self:_edit(function()
     for i = #self._hunks, 1, -1 do
@@ -2499,6 +2642,7 @@ function M.show(buf, range, new_lines, opts)
     end
   end)
   self._seq_base = self._seq
+  restore()
   for _, commit in ipairs(takeovers) do
     commit()
   end

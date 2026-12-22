@@ -121,6 +121,8 @@ end
 ---@field id string
 ---@field private _opts slop.spinner.ProgressOpts
 ---@field private _done boolean
+---@field private _cancelling? boolean
+---@field private _transport_cancelled? boolean
 ---@field private _au integer?
 ---@field private _msg string
 ---@field private _percent integer?        last percentage (kept by message-only updates)
@@ -128,6 +130,84 @@ local Progress = {}
 Progress.__index = Progress
 
 local counter = 0
+local active = setmetatable({}, { __mode = "v" }) ---@type table<string, slop.Progress>
+
+--- A UI's "cancel" is a request. Only the owner calling finish() confirms it.
+---@param id string|integer
+---@return boolean
+function M.is_active(id)
+  return active[id] ~= nil
+end
+
+--- Only the spinner that registered a callback can handle a request for its ID.
+---@param id string
+---@param source? string
+---@return boolean
+function M.can_cancel(id, source)
+  local p = active[id]
+  return p ~= nil
+    and not p._done
+    and not p._cancelling
+    and type(p._opts.on_cancel) == "function"
+    and (not source or (p._opts.source or "slop") == source)
+end
+
+--- Dispatch on the main loop. The owner still reports the outcome via :finish().
+---@param id string
+---@return boolean
+function M.cancel(id)
+  if not M.can_cancel(id) then
+    return false
+  end
+  local p = active[id]
+  p._cancelling = true
+  local ok, result = pcall(p._opts.on_cancel)
+  p._cancelling = false
+  if not ok then
+    require("slop.core.log").error("spinner on_cancel: %s", result)
+  end
+  return ok and result ~= false
+end
+
+--- A paired transport can confirm cancellation before the owner reports a generic failure (REST).
+--- Preserve that result in the native echo too, without finishing a still-running spinner.
+---@param id string
+function M.transport_cancelled(id)
+  local p = active[id]
+  if p and not p._done and not p._opts.on_cancel then
+    p._transport_cancelled = true
+  end
+end
+
+--- Clip one line to a cell budget. Measure at most a screenful, even for a long tool title or provider error.
+--- strcharpart(..., 1) keeps composing characters with their base.
+---@param text string
+---@param width integer
+---@return string
+function M.truncate(text, width)
+  if width < 1 then
+    return ""
+  end
+  local fn = vim.fn
+  local prefix = #text > width and fn.strcharpart(text, 0, width, 1) or text
+  if prefix == text and fn.strdisplaywidth(prefix) <= width then
+    return text
+  end
+  local room = width - fn.strdisplaywidth("…")
+  if room < 0 then
+    return ""
+  end
+  local lo, hi = 0, room
+  while lo < hi do
+    local mid = math.ceil((lo + hi) / 2)
+    if fn.strdisplaywidth(fn.strcharpart(prefix, 0, mid, 1)) <= room then
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+  return fn.strcharpart(prefix, 0, lo, 1) .. "…"
+end
 
 --- nvim_echo() only takes an integer in 0..100; anything else would make it throw and drop the whole update.
 ---@param p any
@@ -151,10 +231,20 @@ end
 ---@param history boolean
 function Progress:_echo(status, message, percent, history)
   local o = self._opts
-  pcall(vim.api.nvim_echo, { { message ~= "" and message or (o.title or "slop") } }, history, {
+  -- The progress window may be disabled or hidden. Leave room for Neovim's "title: 100% " prefix so even
+  -- a multiline ACP tool name fits on the command line without interrupting typing with a hit-enter prompt.
+  local width = math.min(vim.v.echospace, vim.o.columns - 1) - (percent and 5 or 0)
+  local title = vim.trim(((o.title or "slop"):gsub("[%c%s]+", " ")))
+  local text = vim.trim((message:gsub("[%c%s]+", " ")))
+  if text == "" then
+    text = title
+  end
+  title = M.truncate(title, math.floor((width - 2) / 2))
+  text = M.truncate(text, math.max(1, width - (title ~= "" and vim.fn.strdisplaywidth(title) + 2 or 0)))
+  pcall(vim.api.nvim_echo, { { text } }, history, {
     kind = "progress",
     id = self.id,
-    title = o.title or "slop",
+    title = title,
     source = o.source or "slop",
     status = status,
     percent = percent,
@@ -189,8 +279,12 @@ function Progress:finish(status, message)
   end
   self._done = true
   status = status or "success"
+  if self._transport_cancelled and status == "failed" then
+    status, message = "cancel", "cancelled"
+  end
   local msg, pct = message or self._msg, status == "success" and 100 or self._percent
   main(function()
+    active[self.id] = nil
     if self._au then
       pcall(vim.api.nvim_del_autocmd, self._au)
       self._au = nil
@@ -223,6 +317,7 @@ function M.progress(opts)
     if self._done then
       return -- finished before this got to run on the main loop
     end
+    active[self.id] = self
     if opts.on_cancel then
       local ok, au = pcall(vim.api.nvim_create_autocmd, "Progress", {
         group = require("slop.core.util").augroup("ui.spinner"),
@@ -230,8 +325,8 @@ function M.progress(opts)
         desc = "slop: progress cancel",
         callback = function(ev)
           local d = ev.data or {}
-          if d.id == self.id and d.status == "cancel" and not self._done then
-            opts.on_cancel()
+          if d.id == self.id and d.status == "cancel" then
+            M.cancel(self.id)
           end
         end,
       })

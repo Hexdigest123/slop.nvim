@@ -139,14 +139,16 @@ function M.parse(text)
     local s, e = text:find(M.separator, init, true)
     -- (the white space in front of a separator, its line break included, is no part of the candidate)
     local part = rtrim(text:sub(init, (s or #text + 1) - 1))
-    part = rtrim((M.strip_fence(part):gsub("^\n", "")))
+    part = rtrim(M.strip_fence(part))
     if part ~= "" then
       out[#out + 1] = part
     end
     if not s then
       break
     end
-    init = e + 1
+    -- One line break terminates the <END> line. Any further break, and
+    -- any leading break in the first answer, belongs at the cursor.
+    init = e + (text:sub(e + 1, e + 1) == "\n" and 2 or 1)
   end
   return out
 end
@@ -157,6 +159,12 @@ end
 function M.first_partial(text)
   -- like parse(): a reply with CRLF line ends must not show its "\r" (alone at the end: its "\n" comes next)
   text = strip_think((text:gsub("\r\n", "\n"):gsub("\r$", "")))
+  -- The transports only append to their preview. Wait out a split opening
+  -- tag or leading whitespace that could still introduce a fenced block.
+  local start = text:match("^%s*()")
+  if start > #text or (#text - start < 6 and vim.startswith("<think>", text:sub(start))) then
+    return ""
+  end
   local at = text:find(M.separator, 1, true)
   local first = at and text:sub(1, at - 1) or text
   -- hide a partially streamed separator ("<EN") and the line break before a separator
@@ -175,7 +183,7 @@ function M.first_partial(text)
     return ""
   end
   first = first:gsub("\n`+$", "")
-  return (first:gsub("^\n", ""))
+  return first
 end
 
 return M

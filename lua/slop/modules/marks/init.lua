@@ -1,4 +1,4 @@
---- marks: a per-project list of files with cursor memory and an editable quick menu. Replaces harpoon2.
+--- marks: per-project sets of files with cursor memory and an editable quick menu. Replaces harpoon2.
 --- OWNER: marks. Storage in modules/marks/store.lua, behaviour in actions.lua, the menu in menu.lua (required lazily).
 local function actions()
   return require("slop.modules.marks.actions")
@@ -58,22 +58,43 @@ end
 ---@field row integer   remembered cursor line (1-based)
 ---@field col integer   remembered cursor column (0-based)
 
---- The current project's marks.
+--- Marks in the current project's selected set.
 ---@return slop.marks.Entry[]
 function api.list()
   return actions().list()
 end
 
---- Remove every mark of the current project.
+--- Remove every mark of the selected set.
 function api.clear()
   actions().clear()
 end
 
---- Path of the current project's marks file.
+--- Switch or create a mark set, or pick one when called with no argument.
+---@param name? string
+---@return boolean? ok  nil for the picker
+function api.set(name)
+  if name == nil then
+    actions().pick_set()
+    return nil
+  end
+  return actions().set(name)
+end
+
+---@return string[]
+function api.sets()
+  return actions().sets()
+end
+
+---@return string
+function api.current_set()
+  return actions().scope().name
+end
+
+--- Path of the selected set's marks file.
 ---@return string
 function api.file()
-  local _, file = require("slop.modules.marks.store").locate()
-  return file
+  local scope = actions().scope()
+  return require("slop.modules.marks.sets").path(scope, scope.name)
 end
 
 local keymaps = {
@@ -146,7 +167,11 @@ local function complete_paths(lead)
   local ok, list = pcall(api.list)
   return require("slop.core.util").complete_prefix(
     escaped(vim.tbl_map(function(e)
-      return e.path
+      -- remove resolves arguments against cwd. e.path is relative to the project root.
+      if lead:sub(1, 1) == "/" or lead:match("^%a:[/\\]") then
+        return e.file
+      end
+      return vim.fn.fnamemodify(e.file, ":.")
     end, ok and list or {})),
     lead
   )
@@ -162,6 +187,22 @@ end
 
 local commands = {
   menu = { desc = "toggle the quick menu", default = true, impl = api.toggle_menu },
+  set = {
+    desc = "set [name]: pick, switch or create a mark set",
+    impl = function(args)
+      if #args > 1 then
+        return require("slop.core.log").notify(
+          "usage: :Slop marks set [name]",
+          vim.log.levels.ERROR,
+          { scope = "marks" }
+        )
+      end
+      api.set(args[1])
+    end,
+    complete = function(lead, args)
+      return #args <= 1 and require("slop.core.util").complete_prefix(api.sets(), lead) or {}
+    end,
+  },
   add = {
     desc = "add [path]: mark the current file (or path)",
     impl = function(args)
@@ -213,7 +254,9 @@ local commands = {
     impl = function()
       local list = api.list()
       if #list == 0 then
-        return require("slop.core.log").notify("no marks in this project", vim.log.levels.INFO, { scope = "marks" })
+        return require("slop.core.log").notify("no marks in set " .. api.current_set(), vim.log.levels.INFO, {
+          scope = "marks",
+        })
       end
       local chunks = {}
       for i, e in ipairs(list) do
@@ -228,7 +271,7 @@ local commands = {
 }
 commands.next.desc = "open the next mark"
 commands.prev.desc = "open the previous mark"
-commands.clear.desc = "remove every mark of the project"
+commands.clear.desc = "remove every mark of the selected set"
 
 ---@type slop.ModuleSpec
 return {
@@ -238,7 +281,7 @@ return {
     enabled = true,
     scope = "cwd", -- "cwd": project root of the cwd | "buffer": project root of the current buffer
     wrap = true, -- next/prev wrap around
-    notify = true, -- confirm add/remove/clear
+    notify = true, -- confirm add/remove/clear/set
     menu = {
       width = 0.6, -- (0,1] fraction of the editor, > 1 cells, or fun(columns, lines)
       height = false, -- false = fit the entries; else a size like width
@@ -291,13 +334,17 @@ return {
       return vim.health.error("cannot read the marks list: " .. tostring(list))
     end
     vim.health.info(
-      ("list: %s (%s)"):format(
+      ("list: %s (%s), set: %s"):format(
         vim.fn.fnamemodify(list.file, ":~"),
-        list.project and "project state" or "no project root: keyed by cwd"
+        list.project and "project state" or "no project root: keyed by cwd",
+        list.name
       )
     )
+    if list.read_error then
+      return vim.health.error("cannot read marks: " .. list.read_error)
+    end
     if list.corrupt then
-      vim.health.warn("the marks file is not valid JSON; it is backed up to .bak and replaced on the next change")
+      vim.health.warn("the marks file is malformed; a .bak backup is required before replacement")
     end
     local missing = {}
     for _, item in ipairs(list.items) do

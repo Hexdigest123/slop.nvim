@@ -18,6 +18,9 @@ CONTENTS                                                *slop-commit-contents*
 ==============================================================================
 1. INTRODUCTION                                            *slop-commit-intro*
 
+Until you choose a provider, opening a commit message starts no generation.
+You can still inspect the staged context with `:Slop commit preview`.
+
 When a commit message buffer (`COMMIT_EDITMSG`) opens with an empty message,
 the `commit` module asks the configured API or ACP agent (|slop-ai|) for a
 commit message and shows it as ghost text on the first empty line of the
@@ -38,13 +41,13 @@ vcsh) and with vim-fugitive (`:Git commit`, `cc` in the status window). The
 module is loaded lazily on the first `gitcommit` buffer. It does not need the
 `complete` module.
 
-Recommended: >sh
-    git config --global commit.verbose true
-<
-With a verbose commit, git writes the exact diff that will be committed
-below the scissors line, so slop sees exactly that diff, whatever you ran
-(`-a`, pathspecs, `--amend`, fugitive). The one exception: files with a
-textconv diff filter (|slop-commit-flow|).
+To inspect the prompt before sending anything, set `commit = { auto = false }`
+and run |:Slop-commit-preview|. No API key or running agent is needed.
+
+Slop reads the index Git gives its editor. A verbose snapshot in the buffer
+can miss changes staged by a `pre-commit` hook. Later hooks may change the
+index after Git has chosen the tree to commit, so even the index visible to
+the editor can differ from the final commit. See |slop-commit-flow|.
 
 ==============================================================================
 2. HOW IT WORKS                                             *slop-commit-flow*
@@ -63,21 +66,21 @@ textconv diff filter (|slop-commit-flow|).
    'autoread': git wrote it for the next commit), everything starts over.
 2. The context is gathered in parallel, without blocking:
    - the diff:
-     - the verbose section below the scissors line, if there is one and no
-       textconv diff filter applies to its files. git runs such filters for
-       that section (with the sops / ansible-vault recipe it holds decrypted
-       text); slop's own diff never does (`--no-textconv`), so it is used
-       then;
-     - else `git diff --cached`, which honours a `GIT_INDEX_FILE` exported
-       by `git commit -a` or `git commit <paths>`. An editor that did not
-       inherit it (nvr, flatten.nvim, `--remote-wait`, fugitive's
-       `:Git commit -a`) reads the in-progress `index.lock` /
-       `next-index-*.lock` instead;
-     - else, when nothing is staged and Neovim is not git's own editor,
-       unstaged tracked changes (`unstaged_fallback`). Inside `git commit`
-       the index git exports is exactly what gets committed, so an empty
-       commit (`--allow-empty`) is not described with changes it does not
-       contain.
+     - `git diff --cached --no-textconv --no-ext-diff` reads the index
+       named by `GIT_INDEX_FILE`, including the temporary one for `-a` or
+       `git commit <paths>`. An editor that did not inherit it (nvr,
+       flatten.nvim, `--remote-wait`, fugitive) looks for an in-progress
+       `next-index-*.lock` (pathspecs) or `index.lock` (`-a`). If a selected
+       lock disappears during gathering, slop discards the diff. Without
+       either hint, slop reads the ordinary index. That can differ from a
+       temporary index unavailable to a remote editor. The verbose diff in
+       the buffer never supplies prompt text.
+     - Automatic generation uses staged changes only. For a manual request
+       in a message buffer with an empty index, `unstaged_fallback` can
+       include tracked work tree changes when there is no index hint,
+       Git parent process, amend or scissors line. In a detached editor,
+       `git commit --allow-empty` without `-v` can look like this. Set
+       `unstaged_fallback = false` to exclude unstaged changes there too.
      If nothing is left to describe (nothing staged), no request is sent.
    - the branch name,
    - the last `recent` subjects of your own commits (`user.email`) and of the
@@ -88,16 +91,19 @@ textconv diff filter (|slop-commit-flow|).
    editor did not inherit `GIT_DIR` / `GIT_WORK_TREE`) is described from that
    repository's own index, with git running in its git dir; never from the
    repository of the current directory.
-3. Amend is detected from:
-   - the verbose diff (already exact),
+3. Before choosing the diff, slop checks for an amend using:
    - the command line of the parent `git commit` process (Linux): `--amend`
      or not, whatever the message is (`git commit -c HEAD` is no amend),
    - else (no such process: macOS, fugitive, remote editors) a pre-filled
-     message that equals HEAD's. There `git commit -c HEAD` cannot be told
-     from an amend.
-   The amend diff is taken against the amended commit's parent, and the old
-   message is sent as a reference. In a shallow clone that lacks the parent
-   only what is staged on top of the commit is shown.
+     message that equals HEAD's. For `git commit -v -c HEAD`, a verbose
+     snapshot matching only the ordinary staged diff identifies a new
+     commit. Without that exact match, reusing HEAD's message can still
+     look like an amend. Use `amend = false` in |slop-commit.generate()|
+     or |slop-commit.preview()| to override detection.
+   The amend diff is taken against the amended commit's parent, and the
+   initial message, if present, is sent as a redacted reference. In a
+   shallow clone lacking the parent, only changes staged on top of HEAD
+   are shown, even with `-v`. With no such changes no request is sent.
 4. The diff is redacted (|slop-commit-privacy|) and fitted into
    `max_diff_chars`, a hard limit:
    - lock files and generated files (`summarize`) are reduced to a
@@ -122,9 +128,12 @@ textconv diff filter (|slop-commit-flow|).
    when an accept key follows right away. An edit that leaves the message
    empty (deleting the empty line, typing a comment) only moves the
    suggestion to where it belongs then. Accepting inserts the text above
-   git's comment block as one undo step. If a request fails (e.g. a timeout
-   while streaming), its partial text is removed; the previous variant, if
-   any, is shown again. The failure of a request you asked for (a key, a
+   git's comment block as one undo step. Acceptance waits for a complete
+   reply: while the loading mark `…` is visible, `<C-y>` does nothing.
+   A timeout or a reported token limit discards the incomplete answer.
+   On failure, an untouched draft is restored. If the message stays empty,
+   the last complete variant is available again, even if the request failed
+   before its first token. The failure of a request you asked for (a key, a
    command) is reported as a warning. The failure of the automatic one is
    written to the log (`:Slop log`), and a few words at the end of line 1
    say so until the buffer changes, for example
@@ -152,10 +161,21 @@ shown the keys always belong to it.
   n,i   `<C-p>`         prev        previous variant (wraps)
   n     `<leader>ac`    regenerate  new variant; replaces a typed message
 
-Replacing a message drops only the message lines: git's comment block, the
-scissors section and the sign-off trailers that close the message
-(`git commit -s`) stay. If generation fails or you cancel before it finishes,
-the original message is put back unless you edited the buffer meanwhile.
+Regeneration temporarily clears the message lines. Git's comment block,
+the scissors section and closing sign-offs (`git commit -s`) stay. A final
+trailer paragraph containing a sign-off keeps its other trailers too, such
+as `Fixes:`, `Refs:` and the provenance line added by `git cherry-pick -x`.
+Those other trailers still count as message text when deciding whether to
+generate automatically.
+
+Until you accept a replacement, dismissing, writing (`:write`, `:wq`) or
+disabling Commit restores the original draft, even after cycling completed
+variants. A write cancels any pending replacement. Typing a new message or
+clearing the whole buffer (`ggdG` to abort the commit) prevents restoration.
+Edits to comments or the verbose diff, such as trimming trailing whitespace
+on save, survive restoration. Writes with autocommands disabled bypass the
+`BufWritePre` safeguard.
+
 Regenerating raises the temperature on each attempt,
 as VS Code does:
 `min(temperature * (1 + attempt), max_temperature)`. Variants are kept for
@@ -180,6 +200,27 @@ or map the Lua API (|slop-commit-api|) yourself in an
 
 :Slop commit regenerate                              *:Slop-commit-regenerate*
         Same as `<leader>ac`.
+
+:Slop commit preview                                    *:Slop-commit-preview*
+:Slop commit! preview
+        Open a read-only vertical split (`slop://commit/preview`). Press `q`
+        there to close it. The header shows the diff source, amend status,
+        file count, byte budget and whether the diff was shortened. Below
+        it are the exact system and user messages Commit prepares for the
+        AI backend, including the redacted diff, metadata and instructions.
+        Provider-specific formatting and credentials are outside the preview.
+
+        Preview makes no model request and leaves the draft and variants
+        untouched. It does not undo a request already sent on buffer open;
+        use `commit.auto = false` to inspect first. Commit must be enabled.
+        In a `gitcommit` buffer the preview uses the same context as the
+        next generation, including any cached context. `!` gathers a fresh
+        snapshot without replacing the cache. Use `fresh = true` with
+        |slop-commit.generate()| to refresh generation as well.
+
+        From a named file in a repository, preview uses staged changes
+        only, with a 72-column body width. It ignores unsaved source text.
+        A later commit using `-a`, pathspecs or hooks can change the index.
 
 :Slop commit accept                                     *:Slop-commit-accept*
 :Slop commit dismiss                                   *:Slop-commit-dismiss*
@@ -206,8 +247,8 @@ Defaults: >lua
         summarize = { "*.lock", "package-lock.json", "npm-shrinkwrap.json",
                       "pnpm-lock.yaml", "yarn.lock", "go.sum",
                       "*.min.js", "*.min.css", "*.map" },
-        unstaged_fallback = true,   -- nothing staged: tracked changes
-                                    -- (never inside `git commit`)
+        unstaged_fallback = true,   -- manual requests only: tracked changes
+                                    -- outside a detected commit
         temperature = 0.3,
         max_temperature = 1.0,
         max_tokens = 512,
@@ -242,8 +283,9 @@ instructions, for example: >markdown
     Subject in English, max 60 chars. Reference the ticket from the branch
     name (ABC-123) in a `Refs:` trailer.
 <
-The file is redacted like everything else. It is skipped when it matches a
-secret glob.
+Slop reads a regular file below the project directory. It skips symbolic
+links in the file or its parent directories below the root, paths outside
+the project and files matching a secret glob. Its contents are redacted.
 
 ==============================================================================
 7. PRIVACY                                               *slop-commit-privacy*
@@ -261,17 +303,18 @@ Everything sent to the provider goes through |slop-secrets| first:
 - file names that git quotes (`"a/we\"ird.txt"`, a tab or a line break in
   the name) are read unquoted, so the block globs and rules above apply to
   them as to any other file;
-- a diff section whose header cannot be parsed at all is dropped. (slop's
-  own diffs always carry `a/` `b/` prefixes; a verbose section written with
-  `diff.noprefix` is not used, slop runs its own diff then.)
-- the output of textconv diff filters is never sent: slop's own diff runs
-  with `--no-textconv`, and the verbose section of the buffer is not used
-  when such a filter applies to one of its files (|slop-commit-flow|);
-- the branch, the recent subjects and `commit.md` are redacted too; the
-  signature lines of signed commits (`log.showSignature`) are never part of
-  the recent subjects (`git log --no-show-signature`).
-Only the diff is sent for changed files, never whole files. Regeneration
-gathers fresh context after a configuration or redaction rule change.
+- slop's own diff forces `a/` and `b/` prefixes. Sections with unreadable
+  or ambiguous paths (e.g. repeated unquoted ` b/` separators) are dropped;
+- slop uses `--no-textconv` and never sends the verbose section from the
+  buffer. That section can contain decrypted text or custom path prefixes
+  that look like real directories (`diff.srcPrefix`, `diff.dstPrefix`);
+- the repository name, branch, recent subjects, previous message and
+  `commit.md` are redacted too. `git log --no-show-signature` keeps signature
+  lines out of recent subjects even when `log.showSignature` is enabled.
+
+New files can appear in full in a diff. The names of blocked files can
+appear in omission notices. Regeneration gathers fresh context after a
+configuration or redaction rule change.
 
 ==============================================================================
 8. LUA API                                                   *slop-commit-api*
@@ -285,21 +328,37 @@ commit.generate({buf}, {opts})                        *slop-commit.generate()*
         (somebody asked for it: failures are reported as warnings instead
         of the log and the note in the buffer).
 
+commit.preview({buf}, {opts})                          *slop-commit.preview()*
+        Local preview (|:Slop-commit-preview|). Returns `true` when started.
+        Omit {buf} or use `0` for the current buffer. {opts} accepts `amend`
+        and `fresh` as above. Supply `on_done(result, err)` to receive the
+        result instead of opening a split. On failure `result` is nil and
+        `err` describes the problem. A result contains `messages` (a list
+        of `{role, content}`), `source`, `amend`, `file_count`, `diff_bytes`,
+        `max_diff_chars` and `cut` (whether the diff was shortened). >lua
+          require("slop").commit.preview(0, {
+            on_done = function(result, err)
+              if result then print(result.source, result.diff_bytes)
+              else vim.notify(err, vim.log.levels.WARN) end
+            end,
+          })
+<
 commit.regenerate({buf})                            *slop-commit.regenerate()*
 commit.accept({buf})                                    *slop-commit.accept()*
 commit.dismiss({buf})                                  *slop-commit.dismiss()*
 commit.next({buf})                                        *slop-commit.next()*
 commit.prev({buf})                                        *slop-commit.prev()*
-        Return `false` when there is no commit suggestion to act on
-        (`next` / `prev`: and no request running). `regenerate` and a
-        `next` past the last variant count as asked for (`explicit`).
+        `accept` returns `false` until a complete suggestion is visible.
+        `dismiss` also handles a pending request. `next` / `prev` return
+        `false` with no suggestion or request. `regenerate` and a `next`
+        past the last variant count as asked for (`explicit`).
 
 commit.is_visible({buf})                            *slop-commit.is_visible()*
 commit.state({buf})                                      *slop-commit.state()*
         `{ status, variants, index, attempt, error?, source?, amend? }`, where
         `status` is one of `idle` `gathering` `streaming` `done` `accepted`
         `partial` `dismissed` `stale` `error`, and `source` is one of
-        `verbose` `index` `amend` `worktree`.
+        `index` `amend` `worktree`.
 
 ==============================================================================
 9. HIGHLIGHTS AND EVENTS                              *slop-commit-highlights*
@@ -344,11 +403,13 @@ slop never competes with git for the index lock.
                   applies to one of the paths (also when it cannot be told)
   git.parse_commit_buffer(lines, {comment_char?, diff?}) -> { message, empty,
       comment_char, first_comment?, first_blank?, trailers?, only_trailers,
-      scissors?, diff?, diff_error? }   (`diff = false`: message only)
+      scissors?, diff?, diff_error? }   (`diff = false`: message only).
+      The optional verbose `diff` is for local comparison only. Its paths
+      can include custom prefixes and its contents can include textconv.
   git.split_diff(diff) -> { path, old_path?, text, added, removed, binary }[]
 
-Diffs always use `a/` and `b/` prefixes, and their output is NOT redacted:
-pass it through `core.secrets.redact_diff()` before sending it anywhere.
+`git.staged_diff()` forces `a/` and `b/` prefixes. Its output is unredacted:
+discard ambiguous headers and apply `core.secrets.redact_diff()` before use.
 
 ==============================================================================
 11. CREDITS                                              *slop-commit-credits*

@@ -9,9 +9,9 @@ local M = {}
 ---@field fim? fun(p: slop.ai.ProviderConfig, req: slop.ai.FimRequest, key: string?): slop.http.Request
 ---@field chat? fun(p: slop.ai.ProviderConfig, req: slop.ai.ChatRequest, key: string?): slop.http.Request
 ---@field parse_fim? fun(body: table): string[]           non-streamed response -> candidates
----@field parse_chat? fun(body: table): string
----@field delta? fun(chunk: slop.http.SseEvent|table, kind: "fim"|"chat"): string?, boolean?, string?
----       streamed chunk -> text delta (nil = none), done?, error message?
+---@field parse_chat? fun(body: table): string, string?    answer, stop reason
+---@field delta? fun(chunk: slop.http.SseEvent|table, kind: "fim"|"chat"): string?, boolean?, string?, string?
+---       streamed chunk -> text delta (nil = none), done?, error message?, stop reason?
 ---@field stream_mode? slop.http.StreamMode              default "sse"
 ---@field error_message? fun(body: table): string?      error text from an error response body
 

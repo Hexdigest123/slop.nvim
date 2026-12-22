@@ -19,7 +19,7 @@ end
 
 ---@class slop.rest.State
 local S = {
-  responses = {}, ---@type table<string, table<string, slop.rest.Response>>  root -> rkey(request) -> response
+  responses = {}, ---@type table<string, table<string, table>>  root -> rkey(request) -> attempt + cache metadata
   prompts = {}, ---@type table<string, table<string, string>>                root + env -> var -> last answer
   results = {}, ---@type table<string, table>                                root -> last entry {req, resolved, res, err}
   failed = {}, ---@type table<string, table>                                 root -> last failed entry
@@ -27,6 +27,8 @@ local S = {
   handle = nil, ---@type slop.rest.RunHandle?
   running = false, -- includes time waiting for @prompt answers, between curl processes
   seq = 0,
+  lifetime = 0,
+  pickers = {},
 }
 M._state = S
 
@@ -160,7 +162,14 @@ function M.response(req, root, env)
   if env == nil then
     env = M.current_env(root, { file = env_file(req) }) or false
   end
-  return S.responses[root][rkey(req, env)]
+  local record = S.responses[root][rkey(req, env)]
+  -- A mixed-identity chain may still need the ID produced under the earlier session.
+  if record and record.replaced and not (S.running and record.replaced == S.seq) then
+    return nil
+  end
+  if record and (not record.expires or record.expires > os.time()) then
+    return record.res
+  end
 end
 
 --- Variable context for `req`.
@@ -284,10 +293,8 @@ local function ask_prompts(req, scope, seq, cb)
     if not p then
       return cb(answers)
     end
-    vim.ui.input({
-      prompt = (p.desc or p.name) .. ": ",
-      default = S.prompts[scope][p.name],
-    }, function(value)
+    local private = p.private or require("slop.modules.rest.ai").sensitive(p.name)
+    local function answer(value)
       if seq ~= S.seq then
         return
       end
@@ -295,9 +302,20 @@ local function ask_prompts(req, scope, seq, cb)
         return cb(nil)
       end
       answers[p.name] = value
-      S.prompts[scope][p.name] = value
+      if not private then
+        S.prompts[scope][p.name] = value
+      end
       vim.schedule(next_prompt)
-    end)
+    end
+    local prompt = (p.desc or p.name) .. ": "
+    if private then
+      S.prompts[scope][p.name] = nil
+      -- inputsecret never records input history (including ShaDa). Esc and empty input both cancel.
+      local ok, value = pcall(vim.fn.inputsecret, prompt)
+      answer(ok and value ~= "" and value or nil)
+    else
+      vim.ui.input({ prompt = prompt, default = S.prompts[scope][p.name] }, answer)
+    end
   end
   next_prompt()
 end
@@ -322,28 +340,12 @@ function M.cancel()
   S.seq = S.seq + 1
   local handle = S.handle
   S.handle = nil
-  if handle and handle:is_active() then
-    handle:cancel()
+  if handle then
+    pcall(handle.cancel, handle)
   end
   show_stopped("request cancelled")
   log().notify("request cancelled", vim.log.levels.INFO)
   return true
-end
-
----@param root string
----@param ctx slop.rest.VarCtx
----@return slop.rest.ResolveOpts
-local function resolve_opts(root, ctx)
-  local c = cfg()
-  return {
-    ctx = ctx,
-    timeout = c.timeout,
-    follow_redirects = c.follow_redirects,
-    -- nil (no jar) when the root is not writable
-    cookie_jar = c.cookies and history().cookie_jar(root) or false,
-    insecure = c.insecure,
-    headers = c.headers,
-  }
 end
 
 --- Parse a buffer (unsaved edits count).
@@ -375,7 +377,7 @@ function M.relocate(req, fp)
   elseif req._buf and api.nvim_buf_is_loaded(req._buf) and api.nvim_buf_get_name(req._buf) == "" then
     parsed = parse_buf(req._buf)
   else
-    return req -- its unnamed buffer is gone: what ran is all there is
+    return nil -- no live source: never replay its old contents
   end
   return history().locate(parsed.requests, fp or history().fingerprint(req))
 end
@@ -395,6 +397,71 @@ local function same_request(a, b)
   return ra.line == rb.line or (a.fp ~= nil and b.fp ~= nil and a.fp.sig == b.fp.sig)
 end
 
+--- Build a run-local snapshot. Neither building nor previewing it creates state or alters cached responses.
+local function build_plan(req, root, env_of)
+  local c, steps = cfg(), {}
+  -- one resolution per name and file for the whole run (the plan and every {{name.response...}})
+  local names = {} ---@type table<string, {[1]: slop.rest.Request?, [2]: string?}>
+  local function find(name, from)
+    local key = (from.file or "[buffer]") .. "\n" .. name
+    if not names[key] then
+      names[key] = { lookup(name, from, root) }
+    end
+    return names[key][1], names[key][2]
+  end
+
+  local order, err, edges = require("slop.modules.rest.chain").plan(req, {
+    lookup = find,
+    headers = c.headers,
+    context = function(r)
+      local env = env_of(r)
+      local key = r.name and rkey(r, env)
+      local ctx = M.ctx(r, root, {}, find, env_of)
+      local step = {
+        req = r,
+        key = key,
+        old = key and S.responses[root] and S.responses[root][key],
+        root = root,
+        env = env,
+        required = {},
+        opts = {
+          ctx = ctx,
+          timeout = c.timeout,
+          follow_redirects = c.follow_redirects,
+          -- The jar is only created and checked for writing at dispatch.
+          cookie_jar = c.cookies
+              and require("slop.core.project").dir({ root = root }, "state", "rest", history().cookie_name(env))
+            or false,
+          insecure = c.insecure,
+          headers = c.headers,
+        },
+      }
+      local response = ctx.response
+      ctx.response = function(name)
+        if name == r.name then
+          step.self_ref = true
+        end
+        return response(name)
+      end
+      steps[r] = step
+      return ctx
+    end,
+  })
+  if not order then
+    return nil, err
+  end
+  local plan = {}
+  for i, r in ipairs(order) do
+    local step = steps[r]
+    step.edges = edges[r]
+    for _, edge in ipairs(step.edges) do
+      edge.parent = steps[edge.req]
+    end
+    plan[i] = step
+  end
+  return plan
+end
+
 ---@class slop.rest.RunOpts
 ---@field root? string
 ---@field on_done? fun(entry: table)   final entry {req, resolved?, res?, err?, env?, root, fp}
@@ -409,33 +476,13 @@ function M.run(req, opts)
   local show = opts.show ~= false
   local view = require("slop.modules.rest.view")
   local events = require("slop.core.events")
+  local planning = require("slop.modules.rest.plan")
   M.cancel()
   S.seq = S.seq + 1
   local seq = S.seq
   S.running = true
   local env_of = run_env(root)
-
-  -- one resolution per name and file for the whole run (the plan and every {{name.response...}})
-  local names = {} ---@type table<string, {[1]: slop.rest.Request?, [2]: string?}>
-  local function find(name, from)
-    local key = (from.file or "[buffer]") .. "\n" .. name
-    if not names[key] then
-      names[key] = { lookup(name, from, root) }
-    end
-    return names[key][1], names[key][2]
-  end
-
-  local plan, perr = require("slop.modules.rest.chain").plan(req, {
-    lookup = find,
-    has_response = function(r)
-      -- a failed response (>= 400) does not satisfy a dependency: it runs again
-      local res = M.response(r, root, env_of(r))
-      return res ~= nil and res.status > 0 and res.status < 400
-    end,
-    file_vars = function(r)
-      return require("slop.modules.rest.parser").file_vars(parsed_of(r), r)
-    end,
-  })
+  local plan, perr = build_plan(req, root, env_of)
 
   -- what identifies each request later (rerun, last, fix), taken from the files as they are now
   local fps = {} ---@type table<slop.rest.Request, slop.rest.Fingerprint>
@@ -443,8 +490,8 @@ function M.run(req, opts)
     fps[r] = fps[r] or history().fingerprint(r, parsed_of(r).requests)
     return fps[r]
   end
-  for _, r in ipairs(plan or { req }) do
-    fingerprint(r)
+  for _, step in ipairs(plan or {}) do
+    fingerprint(step.req)
   end
 
   local function finish(entry)
@@ -454,7 +501,10 @@ function M.run(req, opts)
     S.handle, S.running = nil, false
     entry.env, entry.root, entry.fp = env_of(entry.req) or nil, root, fingerprint(entry.req)
     if entry.err and not entry.res and entry.req.name then
-      responses(root)[rkey(entry.req, entry.env or false)] = nil
+      local record = responses(root)[rkey(entry.req, entry.env or false)]
+      if record then
+        record.res = nil
+      end
     end
     S.results[root] = entry
     if entry.err or (entry.res and entry.res.status >= 400) then
@@ -474,104 +524,195 @@ function M.run(req, opts)
     log().notify(perr --[[@as string]], vim.log.levels.ERROR)
     return finish({ req = req, err = perr })
   end
-  S.last[root] = { req = req, fp = fingerprint(req) }
-  history().touch(root, req, fingerprint(req))
+  local remembered = false
+  local function remember()
+    if not remembered then
+      remembered = true
+      S.last[root] = { req = req, fp = fingerprint(req) }
+      history().touch(root, req, fingerprint(req))
+    end
+  end
 
-  local i = 0
-  local function step()
+  local function invalid(r, err)
+    -- `last` after correcting a missing variable must not replay an earlier, unrelated request.
+    remember()
+    local msg = ("%s: %s"):format(label(r), err)
+    log().notify(msg, vim.log.levels.ERROR)
+    local b = buf_of(r.file) or r._buf
+    if b then
+      M.lint(b, {
+        { lnum = r.line - 1, col = 0, severity = vim.diagnostic.severity.ERROR, message = err, source = "slop" },
+      })
+    end
+    return finish({ req = r, err = msg })
+  end
+
+  local function send(i)
     if seq ~= S.seq then
       return
     end
-    i = i + 1
-    local r = plan[i]
-    if not r then
+    while plan[i].cached do
+      i = i + 1
+    end
+    local step = plan[i]
+    local r, env, is_target = step.req, step.env, i == #plan
+    local resolved, err, blocked = planning.bind(step, plan)
+    if err then
+      return invalid(blocked or r, err)
+    end
+    if step.cached then
+      return send(i + 1)
+    end
+    local b = buf_of(r.file) or r._buf
+    if
+      b
+      and api.nvim_buf_is_valid(b)
+      and #vim.diagnostic.get(b, { namespace = diag_ns(), severity = vim.diagnostic.severity.ERROR }) > 0
+    then
+      M.lint(b)
+    end
+    local hide = hidden(step.opts.ctx.secrets)
+    local id = history().id(r, root)
+    events.emit("rest", "Request", { id = id, name = r.name, method = resolved.method })
+    if seq ~= S.seq then
       return
     end
-    local is_target = i == #plan
-    local env = env_of(r)
-    ask_prompts(r, root .. "\0" .. (env or ""), seq, function(answers)
+    if show then
+      view.running({
+        req = r,
+        resolved = resolved,
+        hide = hide,
+        env = env or nil,
+        root = root,
+        running = is_target and true or ("dependency " .. label(r)),
+      })
+    end
+    if seq ~= S.seq then
+      return -- a handler fired while opening the view cancelled or replaced this run
+    end
+    if resolved.cookie_jar then
+      resolved.cookie_jar = history().cookie_jar(root, env)
+    end
+    planning.start(step, responses(root), seq)
+    local completed = false
+    local handle = require("slop.modules.rest.runner").execute(resolved, function(res, rerr, cookies)
       if seq ~= S.seq then
         return
       end
-      if not answers then
-        S.seq = S.seq + 1
-        S.running = false
-        show_stopped("request cancelled (prompt)")
-        log().notify("request cancelled (prompt)", vim.log.levels.INFO)
+      completed = true
+      S.handle = nil
+      local issue = res and planning.complete(step, res, plan, rerr, cookies) or nil
+      events.emit("rest", "Response", {
+        id = id,
+        name = r.name,
+        status = res and res.status or 0,
+        time_ms = res and res.time_ms or 0,
+        ok = res ~= nil and rerr == nil and not issue and res.status > 0 and res.status < 400,
+      })
+      if seq ~= S.seq then
         return
       end
-      local ctx = M.ctx(r, root, answers, find, env_of)
-      local resolved, err = require("slop.modules.rest.runner").resolve(r, resolve_opts(root, ctx))
-      local b = buf_of(r.file)
-      if not resolved then
-        local msg = ("%s: %s"):format(label(r), err)
+      local msg = rerr and rerr.message or issue
+      if not msg and (res.status == 0 or (not is_target and res.status >= 400)) then
+        msg = vim.trim(("HTTP %d %s"):format(res.status, res.reason or ""))
+      end
+      if msg and not is_target then
+        msg = ("dependency '%s' failed: %s"):format(label(r), msg)
         log().notify(msg, vim.log.levels.ERROR)
-        if b then
-          M.lint(b, {
-            { lnum = r.line - 1, col = 0, severity = vim.diagnostic.severity.ERROR, message = err, source = "slop" },
-          })
-        end
-        return finish({ req = r, err = msg })
       end
-      if b and #vim.diagnostic.get(b, { namespace = diag_ns(), severity = vim.diagnostic.severity.ERROR }) > 0 then
-        M.lint(b) -- it resolves now: the "unresolved variable" of an earlier run is over
+      local entry = { req = r, resolved = resolved, hide = hide, res = res, err = msg, env = env or nil }
+      if is_target or msg then
+        return finish(entry)
       end
-      local hide = hidden(ctx.secrets)
-      local id = history().id(r, root)
-      events.emit("rest", "Request", { id = id, name = r.name, method = resolved.method })
-      if seq ~= S.seq then
-        return
+      if S.failed[root] and same_request(S.failed[root], entry) then
+        S.failed[root] = nil
       end
-      if show then
-        view.running({
-          req = r,
-          resolved = resolved,
-          hide = hide,
-          env = env or nil,
-          root = root,
-          running = is_target and true or ("dependency " .. label(r)),
-        })
+      send(i + 1)
+    end)
+    -- A transport or a handler can complete or cancel synchronously.
+    if not completed and handle then
+      if seq == S.seq then
+        S.handle = handle
+      else
+        pcall(handle.cancel, handle)
       end
-      if seq ~= S.seq then
-        return -- a handler fired while opening the view cancelled or replaced this run
-      end
-      S.handle = require("slop.modules.rest.runner").execute(resolved, function(res, rerr)
-        if seq ~= S.seq then
+    end
+  end
+
+  local waited = false
+  local function begin()
+    if seq ~= S.seq then
+      return
+    end
+    if waited then
+      -- A UI may be asynchronous. Approval belongs to the source the user was shown.
+      for _, step in ipairs(plan) do
+        local r, ctx = step.req, step.opts.ctx
+        local now = M.relocate(r, fingerprint(r))
+        local fresh = now and M.ctx(now, root, {}, nil, env_of)
+        if
+          not now
+          or now.name ~= r.name
+          or history().fingerprint(now).text ~= fingerprint(r).text
+          or not vim.deep_equal(now.meta, r.meta)
+          or not vim.deep_equal(fresh.file, ctx.file)
+          or not vim.deep_equal(fresh.env, ctx.env)
+          or not vim.deep_equal(fresh.dotenv, ctx.dotenv)
+        then
+          M.cancel()
+          log().notify("request or environment changed while waiting; run again", vim.log.levels.WARN)
           return
         end
-        S.handle = nil
-        -- A failed transfer invalidates even a previous success, before a response handler can start a new run.
-        if r.name then
-          responses(root)[rkey(r, env)] = not rerr and res or nil
+      end
+    end
+    remember()
+    send(1)
+  end
+
+  local function prepare()
+    local warnings, bad = planning.prepare(plan, false)
+    if seq ~= S.seq then
+      return
+    end
+    if bad then
+      return invalid(bad.req, bad.err)
+    end
+    if #warnings == 0 then
+      return begin()
+    end
+    waited = true
+    vim.ui.select({ "Cancel", "Run" }, {
+      prompt = "Run these dependencies? " .. table.concat(warnings, ", "),
+    }, function(choice)
+      if seq == S.seq then
+        if choice == "Run" then
+          begin()
+        else
+          M.cancel()
         end
-        events.emit("rest", "Response", {
-          id = id,
-          name = r.name,
-          status = res and res.status or 0,
-          time_ms = res and res.time_ms or 0,
-          ok = res ~= nil and rerr == nil and res.status < 400,
-        })
-        if rerr then
-          local msg = rerr.message
-          if not is_target then
-            msg = ("dependency '%s' failed: %s"):format(label(r), msg)
-          end
-          return finish({ req = r, resolved = resolved, hide = hide, res = res, err = msg })
-        end
-        if is_target then
-          return finish({ req = r, resolved = resolved, hide = hide, res = res })
-        end
-        if res.status >= 400 then
-          -- the target would only fail on {{name.response...}} (or use a failed login): stop and show why
-          local msg = vim.trim(("dependency '%s' failed: HTTP %d %s"):format(label(r), res.status, res.reason or ""))
-          log().notify(msg, vim.log.levels.ERROR)
-          return finish({ req = r, resolved = resolved, hide = hide, res = res, err = msg })
-        end
-        step()
-      end)
+      end
     end)
   end
-  step()
+
+  -- No earlier dependency may have side effects if any later prompt is cancelled.
+  local function prompt(i)
+    if seq ~= S.seq then
+      return
+    end
+    local step = plan[i]
+    if not step then
+      return prepare()
+    end
+    waited = waited or #step.req.meta.prompt > 0
+    ask_prompts(step.req, root .. "\0" .. (step.env or ""), seq, function(answers)
+      if not answers then
+        return M.cancel()
+      end
+      step.opts.ctx.prompt = answers
+      prompt(i + 1)
+    end)
+  end
+  prompt(1)
 end
 
 -- Entry points ------------------------------------------------------------------------------------
@@ -629,6 +770,51 @@ function M.run_cmd(name)
   M.pick()
 end
 
+local function preview_lines(req, root)
+  local plan, err = build_plan(req, root, run_env(root))
+  if not plan then
+    -- Dependency names can be arbitrary text. Do not copy raw file content into the preview.
+    return nil, err:find("dependency cycle", 1, true) and "dependency cycle" or "unknown dependency"
+  end
+  local planning = require("slop.modules.rest.plan")
+  planning.prepare(plan, true)
+  return planning.lines(plan)
+end
+
+--- Return sanitized plan lines without changing the result, run, prompts, history or editor.
+---@param name? string
+---@return string[]? lines, string? error
+function M.plan(name)
+  local r
+  if name and name ~= "" then
+    r = M.find(name)
+    if not r then
+      return nil, "unknown request"
+    end
+  elseif vim.bo.filetype == "http" then
+    r = M.request_at_cursor()
+  end
+  if not r then
+    return nil, "no request under the cursor"
+  end
+  return preview_lines(r, M.root())
+end
+
+local function show_plan(lines, err)
+  if lines then
+    require("slop.modules.rest.view").plan(lines)
+  else
+    log().notify(err, vim.log.levels.WARN)
+  end
+end
+
+function M.plan_cmd(name)
+  if (not name or name == "") and vim.bo.filetype ~= "http" then
+    return M.pick(true)
+  end
+  show_plan(M.plan(name))
+end
+
 --- Rerun the last request (re-read from its file: edits and fresh dynamic values apply). The request is found
 --- again by what it is (history.locate()), never by its line number alone; when it cannot be told from the others
 --- any more, nothing is sent.
@@ -681,8 +867,35 @@ function M.block_lines(req)
   return lines
 end
 
+--- Keep delayed picker callbacks bound to the module lifetime in which they were opened.
+local function pick(items, opts)
+  local lifetime, on_select = S.lifetime, opts.on_select
+  local handle, closed
+  local preview = opts.preview
+  if preview then
+    opts.preview = function(...)
+      if lifetime == S.lifetime then
+        return preview(...)
+      end
+    end
+  end
+  opts.on_select = function(...)
+    closed = true
+    if handle then
+      S.pickers[handle] = nil
+    end
+    if lifetime == S.lifetime then
+      on_select(...)
+    end
+  end
+  handle = require("slop.core.ui.picker").pick(items, opts)
+  if handle and not closed then
+    S.pickers[handle] = true
+  end
+end
+
 --- Picker over every request under the root (recent first).
-function M.pick()
+function M.pick(planning)
   local root = M.root()
   local reqs = discover().requests(root)
   if #reqs == 0 then
@@ -722,7 +935,28 @@ function M.pick()
     end
     return s .. string.rep(" ", w - d)
   end
-  require("slop.core.ui.picker").pick(items, {
+  if planning then
+    -- Third-party select backends may render the items themselves. Hand them only display text.
+    local choices = {}
+    for i, it in ipairs(items) do
+      local r = it.req
+      local name = (r.name or ""):match("^[%w_%.%-]+$") or ""
+      choices[i] = { index = i, label = ("%s:%d  %s %s"):format(it.rel, r.line, r.method, name) }
+    end
+    return pick(choices, {
+      prompt = "Plan request",
+      title = "slop rest plan",
+      format = function(it)
+        return it.label
+      end,
+      on_select = function(it)
+        if it then
+          show_plan(preview_lines(items[it.index].req, root))
+        end
+      end,
+    })
+  end
+  pick(items, {
     prompt = "Requests",
     title = "slop rest",
     format = function(it)
@@ -790,7 +1024,7 @@ function M.env(name)
   end
   local cur = M.current_env(root)
   local items = vim.list_extend({ "none" }, names)
-  require("slop.core.ui.picker").pick(items, {
+  pick(items, {
     prompt = "Env",
     title = "rest env" .. (cur and (" (" .. cur .. ")") or ""),
     on_select = function(choice)
@@ -801,26 +1035,37 @@ function M.env(name)
   })
 end
 
---- Delete (clear) the cookie jar of the root.
-function M.clear_cookies()
+local function active_jar()
   local root = M.root()
-  local path = require("slop.core.project").dir({ root = root }, "state", "rest", "cookies.txt")
-  os.remove(path)
+  local file = vim.bo.filetype == "http" and api.nvim_buf_get_name(0) or nil
+  local view = package.loaded["slop.modules.rest.view"]
+  if view and require("slop.core.ui.scratch").name(api.nvim_get_current_buf()) == view.NAME then
+    local entry = view.current()
+    file = entry and entry.req.file
+  end
+  local env = M.current_env(root, { file = file and file ~= "" and file or env_file({}) })
+  return history().cookie_file(root, env), root, env
+end
+
+--- Delete (clear) the cookie jar of the selected environment.
+function M.clear_cookies()
+  local path, root, env = active_jar()
+  if path and not os.remove(path) then
+    return log().notify("could not clear cookie jar", vim.log.levels.ERROR)
+  end
+  for _, record in pairs(S.responses[root] or {}) do
+    if record.jar and record.env == (env or false) then
+      record.res = nil
+    end
+  end
   log().notify("cookie jar cleared", vim.log.levels.INFO)
 end
 
 --- Open the cookie jar file.
 function M.open_cookies()
-  local root = M.root()
-  local path = require("slop.core.project").dir({ root = root }, "state", "rest", "cookies.txt")
-  local st = vim.uv.fs_lstat(path)
-  if not st then
+  local path = active_jar()
+  if not path then
     log().notify("cookie jar is empty", vim.log.levels.INFO)
-    return
-  end
-  if st.type ~= "file" then
-    -- (a link shipped by a repository would open whatever it points to)
-    log().notify(("%s is no regular file: not opened"):format(path), vim.log.levels.WARN)
     return
   end
   vim.cmd.split(vim.fn.fnameescape(path))
@@ -861,6 +1106,18 @@ end
 function M.reset()
   M.cancel()
   S.responses, S.prompts, S.results, S.failed, S.last = {}, {}, {}, {}, {}
+end
+
+function M.teardown()
+  S.lifetime = S.lifetime + 1
+  M.reset()
+  S.seq = S.seq + 1
+  local pickers = S.pickers
+  S.pickers = {}
+  for handle in pairs(pickers) do
+    pcall(handle.close)
+  end
+  vim.diagnostic.reset(diag_ns())
 end
 
 return M

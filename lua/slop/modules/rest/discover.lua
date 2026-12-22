@@ -31,6 +31,10 @@ M.TTL = 30 -- seconds
 local roots = {} ---@type table<string, slop.rest.Discovered>
 local parsed = {} ---@type table<string, {mtime: integer, nsec: integer, size: integer, data: slop.rest.File}>
 
+function M.reset()
+  roots, parsed = {}, {}
+end
+
 ---@return table<string, boolean>, string[]
 local function cfg_sets()
   local cfg = require("slop.config").get("rest")

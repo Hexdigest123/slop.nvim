@@ -123,6 +123,11 @@ local function report(key, msg, level)
     return
   end
   reported[key] = true
+  -- The health report already renders validation errors. An additional
+  -- ERROR notification can abort :checkhealth itself on Neovim 0.12.
+  if not vim.in_fast_event() and vim.api.nvim_buf_get_name(0) == "health://" then
+    return
+  end
   require("slop.core.log").notify(msg, level or vim.log.levels.ERROR)
 end
 
@@ -198,7 +203,10 @@ function M.invalidate()
 end
 
 local function fire_changed()
-  pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "SlopConfigChanged", modeline = false })
+  -- Before plugin/slop.lua there may be no listeners yet. Keep that startup path cheap.
+  if vim.fn.exists("#User") == 1 then
+    require("slop.core.events").emit(nil, "ConfigChanged")
+  end
 end
 
 --- Cheap checks of module options that need no module spec. A module whose options are only validated
@@ -363,6 +371,7 @@ end
 --- Is the module enabled? Never loads code for built-in modules (uses the manifest default).
 ---@param name string
 ---@return boolean
+---@return string? err  a runtimepath module whose default could not be read
 function M.enabled(name)
   local entry = require("slop.manifest")[name]
   if name == "ai" then
@@ -383,8 +392,11 @@ function M.enabled(name)
   if um then
     return not (type(um.defaults) == "table" and um.defaults.enabled == false)
   end
-  local spec = require("slop.core.registry").spec(name)
-  return spec ~= nil and spec.defaults.enabled ~= false
+  local spec, err = require("slop.core.registry").spec(name)
+  if not spec then
+    return false, err
+  end
+  return spec.defaults.enabled ~= false
 end
 
 ---@param prefix string
@@ -573,6 +585,14 @@ function M.get(ns)
   if user == false then
     cfg.enabled = false
   elseif type(user) == "table" then
+    -- Preserve the wire format of an explicitly configured legacy FIM
+    -- endpoint. Registering a named provider does not select it.
+    if ns == "ai" and type(user.providers) == "table" then
+      local fim = user.providers.fim
+      if type(fim) == "table" and fim.url and fim.kind == nil then
+        cfg.providers.fim = { kind = "fim" }
+      end
+    end
     cfg = vim.tbl_deep_extend("force", cfg, user)
   elseif user ~= nil then
     -- an error like any other (also listed by :checkhealth), not only a one-off notification
@@ -637,7 +657,7 @@ local function collect_unknown(user, defaults, prefix, open, out)
   for k, v in pairs(user) do
     local path = prefix == "" and tostring(k) or prefix .. "." .. tostring(k)
     local d = defaults[k]
-    if d == nil then
+    if d == nil and not open[path] then
       out[#out + 1] = path
     elseif type(d) == "table" and not open[path] and next(d) ~= nil and not vim.islist(d) then
       collect_unknown(v, d, path, open, out)

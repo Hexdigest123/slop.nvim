@@ -204,6 +204,53 @@ function M.buf_valid(buf)
   return type(buf) == "number" and api.nvim_buf_is_valid(buf) and api.nvim_buf_is_loaded(buf)
 end
 
+--- Pick a place for :edit without replacing a terminal, an answer or a picker.
+--- Prefer the window the user came from; never pull them into a different tab.
+---@return boolean ok, string? err
+function M.focus_file_window()
+  local function usable(win, current)
+    if win == 0 or not api.nvim_win_is_valid(win) then
+      return false
+    end
+    local config = api.nvim_win_get_config(win)
+    if config.relative ~= "" or config.external or vim.wo[win].winfixbuf then
+      return false
+    end
+    local buf = api.nvim_win_get_buf(win)
+    if vim.startswith(api.nvim_buf_get_name(buf), "slop://") then
+      return false
+    end
+    local bo = vim.bo[buf]
+    local bt = bo.buftype
+    -- A directory browser or start page is a natural place to open a file.
+    -- Never displace one in another window while looking for an alternative.
+    if bt == "" then
+      return true
+    end
+    if not current or bo.modified then
+      return false
+    end
+    -- 'nofile' never sets 'modified'. A writable scratch with bufhidden=wipe
+    -- may be the only copy of the user's notes.
+    return bt == "acwrite" or ((bt == "nofile" or bt == "nowrite") and not bo.modifiable)
+  end
+  if usable(api.nvim_get_current_win(), true) then
+    return true
+  end
+  local wins = api.nvim_tabpage_list_wins(0)
+  table.insert(wins, 1, vim.fn.win_getid(vim.fn.winnr("#")))
+  for _, win in ipairs(wins) do
+    if usable(win) and pcall(api.nvim_set_current_win, win) and usable(api.nvim_get_current_win()) then
+      return true
+    end
+  end
+  local ok, err = pcall(vim.cmd, "botright new")
+  if not ok then
+    return false, tostring(err)
+  end
+  return true
+end
+
 --- A guard that returns true while `buf` is valid and its changedtick has not moved.
 --- Re-check this in every async callback before touching the buffer.
 ---@param buf integer
@@ -317,6 +364,23 @@ function M.visual_range(buf)
     ecol = ecol - 1 + #char
   end
   return { srow, s[3] - 1, erow, ecol }
+end
+
+--- Take only an active Visual selection and leave Visual mode. Ask and Edit use whole lines for blocks.
+---@param buf integer
+---@return slop.Range? range, boolean? linewise
+function M.take_visual_region(buf)
+  local mode = vim.fn.mode()
+  if not mode:match("^[vV\22]") then
+    return
+  end
+  local r = M.visual_range(buf)
+  vim.cmd("normal! \27") -- :normal saves/restores pending typeahead (feedkeys "x" would run it in Visual mode)
+  local len = #(api.nvim_buf_get_lines(buf, r[3], r[3] + 1, false)[1] or "")
+  if mode ~= "v" or (r[2] == 0 and r[4] >= len) then
+    return { r[1], 0, r[3], len }, true
+  end
+  return r, false
 end
 
 return M

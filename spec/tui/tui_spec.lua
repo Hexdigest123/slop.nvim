@@ -152,9 +152,12 @@ describe("tui", function()
       assert.equal("!" .. command, t:lua("return vim.fn.getcmdline()"))
       assert.is_nil(h.read(dir .. "/result"))
       t:keys(".edited<CR>")
-      assert(wait(3000, function()
-        return h.read(dir .. "/result.edited") == "café  <CR>"
-      end), "the edited command did not run:\n" .. t:screen())
+      assert(
+        wait(3000, function()
+          return h.read(dir .. "/result.edited") == "café  <CR>"
+        end),
+        "the edited command did not run:\n" .. t:screen()
+      )
       assert.is_nil(h.read(dir .. "/result"))
     end)
   end)
@@ -183,6 +186,306 @@ describe("tui", function()
         t:keys("<Esc>")
         assert.is_nil(h.read(dir .. "/result"))
       end
+    end)
+  end)
+
+  it("command sends batched edits and Escape to :! without touching the source", function()
+    local dir = h.tmpdir("tui-typeahead")
+    h.write(dir .. "/source", "first\nsecond\n")
+    h.write(dir .. "/.nvim/commands.txt", "git status\necho test > result\n")
+    with_tui(dir, function(t)
+      t:lua([[require("slop").setup({ ai = false, ui = { picker = "builtin" } }); vim.cmd("edit source")]])
+      for _, tail in ipairs({ "added", "<Esc>" }) do
+        t:keys(":Slop command<CR>")
+        assert(t:wait_screen(function(s)
+          return s:find("echo test > result", 1, true) ~= nil
+        end))
+        t:keys("echo<CR>" .. tail)
+        if tail == "added" then
+          assert(t:wait_screen(function(s)
+            return s:find(":!echo test > resultadded", 1, true) ~= nil
+          end))
+          t:keys("<Esc>")
+        end
+        assert(wait(2000, function()
+          return t:lua([[return vim.fn.mode() == "n" and #vim.api.nvim_list_wins() == 1]])
+        end))
+        assert.same({ "first", "second" }, t:lua("return vim.api.nvim_buf_get_lines(0, 0, -1, false)"))
+        assert.is_false(t:lua("return vim.bo.modified"))
+        assert.is_nil(h.read(dir .. "/result"))
+        assert.is_nil(h.read(dir .. "/resultadded"))
+      end
+    end)
+  end)
+
+  it("command preserves typeahead after the default vim.ui.select input list", function()
+    local dir = h.tmpdir("tui-select")
+    h.write(dir .. "/source", "alpha\nbeta\n")
+    h.write(dir .. "/.nvim/commands.txt", "echo first\n@Inspect :: echo {{file}} {{tag}}\n")
+    with_tui(dir, function(t)
+      t:lua([[require("slop").setup({ ai = false, ui = { picker = "select" } }); vim.cmd("edit source")]])
+      for _, case in ipairs({
+        { "1<CR> --x", "!echo first --x" },
+        { "2<CR>a b<CR>tag<CR> --w", "!echo 'a b' 'tag' --w" },
+      }) do
+        t:keys(":Slop command<CR>")
+        assert(t:wait_screen(function(s)
+          return s:find("1: echo first", 1, true) ~= nil
+        end))
+        t:keys(case[1])
+        assert(t:wait_screen(function(s)
+          return s:find(":" .. case[2], 1, true) ~= nil
+        end))
+        assert.equal(case[2], t:lua("return vim.fn.getcmdline()"))
+        assert.same({ "alpha", "beta" }, t:lua("return vim.api.nvim_buf_get_lines(0, 0, -1, false)"))
+        assert.is_false(t:lua("return vim.bo.modified"))
+        t:keys("<Esc>")
+      end
+    end)
+  end)
+
+  it("command starts floating argument prompts in Insert mode after leaving the picker", function()
+    local dir = h.tmpdir("tui-float-input")
+    h.write(dir .. "/.nvim/commands.txt", "@Inspect :: echo {{file}} {{tag}}\n")
+    with_tui(dir, function(t)
+      t:lua([[
+        require("slop").setup({ ai = false, ui = { picker = "builtin" } })
+        vim.ui.input = function(opts, done)
+          local a = vim.api
+          local buf = a.nvim_create_buf(false, true)
+          vim.bo[buf].bufhidden = "wipe"
+          local win = a.nvim_open_win(buf, true, {
+            relative = "editor", row = 4, col = 4, width = 32, height = 1, border = "single", title = opts.prompt,
+          })
+          vim.keymap.set("i", "<CR>", function()
+            local value = a.nvim_get_current_line()
+            vim.cmd.stopinsert()
+            a.nvim_win_close(win, true)
+            done(value)
+          end, { buffer = buf })
+          vim.cmd("startinsert!")
+        end
+      ]])
+      t:keys(":Slop command<CR>")
+      assert(t:wait_screen(function(s)
+        return s:find("@Inspect", 1, true) ~= nil
+      end))
+      t:keys("insp<CR>")
+      for _, arg in ipairs({ { "file", "idaw.txt" }, { "tag", "test" } }) do
+        assert(t:wait_screen(function(s)
+          return s:find("Inspect / " .. arg[1] .. ":", 1, true) ~= nil
+        end))
+        assert.equal("i", t:lua("return vim.fn.mode()"))
+        t:keys(arg[2] .. "<CR>")
+      end
+      assert(t:wait_screen(function(s)
+        return s:find(":!echo 'idaw.txt' 'test'", 1, true) ~= nil
+      end))
+      assert.is_false(t:lua("return vim.bo.modified"))
+      t:keys("<Esc>")
+    end)
+  end)
+
+  it("command keeps a named-command refusal visible after showmode clears", function()
+    local dir = h.tmpdir("tui-refusal")
+    h.write(dir .. "/.nvim/commands.txt", '@Bad :: echo "{{x}}"\n@Inspect :: echo {{file}}\n')
+    with_tui(dir, function(t)
+      t:lua([[require("slop").setup({ ai = false, ui = { picker = "builtin" } }); vim.o.showmode = true]])
+      for _, case in ipairs({ { "bad<CR>", "unquoted argument" }, { "insp<CR>a<C-v><C-a><CR>", "single line" } }) do
+        t:keys("<Bslash>!")
+        assert(t:wait_screen(function(s)
+          return s:find("@Bad", 1, true) ~= nil
+        end))
+        t:keys(case[1])
+        assert(t:wait_screen(function(s)
+          return s:find(case[2], 1, true) and not s:find("-- INSERT --", 1, true)
+        end))
+        if vim.rpcrequest(t.chan, "nvim_get_mode").mode == "r" then
+          t:keys("<CR>")
+        end
+      end
+    end)
+  end)
+
+  it("command displays wrapped lines at cmdheight=0 and restores the height and source view", function()
+    local dir = h.tmpdir("tui-height")
+    local command = "echo START " .. ("long-argument "):rep(15) .. "END > result"
+    h.write(dir .. "/source", ("text\n"):rep(80))
+    h.write(dir .. "/.nvim/commands.txt", command .. "\n")
+    with_tui(dir, function(t)
+      t:lua([[
+        require("slop").setup({ ai = false, ui = { picker = "builtin" } })
+        vim.o.cmdheight = 0
+        vim.cmd("edit source")
+        vim.cmd("normal! 30Gzt")
+      ]])
+      local top = t:lua("return vim.fn.line('w0')")
+      local function choose()
+        t:keys("<Bslash>!")
+        assert(t:wait_screen(function(s)
+          return s:find("Project commands", 1, true) ~= nil
+        end))
+        t:keys("<CR>")
+        assert(t:wait_screen(function(s)
+          return s:find(":!echo START", 1, true) and s:find("END > result", 1, true)
+        end))
+        assert.equal("!" .. command, t:lua("return vim.fn.getcmdline()"))
+        assert.is_nil(h.read(dir .. "/result"))
+      end
+      choose()
+      t:keys("<Esc>")
+      assert(wait(2000, function()
+        return t:lua([[return vim.fn.mode() == "n" and vim.o.cmdheight == 0 and vim.fn.line("w0")]]) == top
+      end))
+      choose()
+      t:keys("<Esc>G")
+      assert(wait(2000, function()
+        return t:lua([[return vim.o.cmdheight == 0 and vim.fn.line(".") == 80]])
+      end))
+      choose()
+      t:lua([[vim.cmd("Slop modules disable command")]])
+      assert.equal(0, t:lua("return vim.o.cmdheight"))
+      t:keys("<Esc>")
+    end)
+  end)
+
+  it("leaves ui2 in charge of a wrapped command at cmdheight=0", function()
+    local dir = h.tmpdir("tui-ui2")
+    local command = "echo START " .. ("long-argument "):rep(15) .. "END"
+    h.write(dir .. "/source", ("text\n"):rep(80))
+    h.write(dir .. "/.nvim/commands.txt", command .. "\n")
+    with_tui(dir, function(t)
+      t:lua([[
+        require("slop").setup({ ai = false, ui = { picker = "builtin" } })
+        vim.cmd("edit source")
+        require("vim._core.ui2").enable({})
+        vim.o.cmdheight = 0
+        vim.cmd("normal! 30Gzt")
+      ]])
+      local top = t:lua("return vim.fn.line('w0')")
+      t:keys("<Bslash>!")
+      assert(t:wait_screen(function(s)
+        return s:find("Project commands", 1, true)
+      end))
+      t:keys("<CR>")
+      assert(t:wait_screen(function(s)
+        return s:find(":!echo START", 1, true) and s:find("END", 1, true)
+      end))
+      -- 0.12 temporarily grows the actual cmdheight; ui2 keeps the user's
+      -- configured height separately and restores it on CmdlineLeave.
+      assert.equal(0, t:lua("return require('vim._core.ui2').cmdheight"))
+      t:keys("<Esc>")
+      assert(wait(2000, function()
+        return t:lua([[return vim.fn.mode() == "n" and vim.o.cmdheight == 0 and vim.fn.line("w0")]]) == top
+      end))
+    end)
+  end)
+
+  it("command shows the effective cwd and Ex expansions before confirmation", function()
+    local base = h.tmpdir("cwd")
+    local a, b = base .. "/a", base .. "/b"
+    vim.fn.mkdir(a .. "/.git", "p")
+    vim.fn.mkdir(b .. "/.git", "p")
+    h.write(a .. "/.nvim/commands.txt", "echo wrong > result\n")
+    h.write(b .. "/source", "text\n")
+    h.write(b .. "/.nvim/commands.txt", "pwd > result\necho ! % # > expanded\necho '\\! \\% \\#' > literal\n")
+    with_tui(b, function(t)
+      t:lua(
+        [[
+        require("slop").setup({ ai = false, ui = { picker = "builtin" } })
+        vim.cmd("edit source")
+        vim.cmd.lcd(...)
+      ]],
+        a
+      )
+      local function choose(query)
+        t:keys(":Slop command<CR>")
+        assert(t:wait_screen(function(s)
+          return s:find("pwd > result", 1, true) ~= nil
+        end))
+        t:keys(query .. "<CR>")
+        local ok, screen = t:wait_screen(function(s)
+          return s:find(":!%a+") and s:find("cwd: ", 1, true) and s:find("Different project root:", 1, true)
+        end)
+        assert(ok, screen)
+        local hint = t:lua([[
+          local review = require("slop.core.ui.float").list()[1]
+          return vim.api.nvim_buf_get_lines(review.buf, 0, 2, false)
+        ]])
+        assert.same({ "cwd: " .. a, "Different project root: " .. b }, hint)
+        return screen
+      end
+      local s = choose("expanded")
+      for _, text in ipairs({ "previous shell command", "current file", "alternate file" }) do
+        assert(s:find(text, 1, true), s)
+      end
+      t:keys("<Esc>")
+      s = choose("literal")
+      assert.falsy(s:find("Ex expands", 1, true))
+      assert.equal([[!echo '\! \% \#' > literal]], t:lua("return vim.fn.getcmdline()"))
+      t:keys("<Esc>")
+      choose("pwd")
+      assert.equal("!pwd > result", t:lua("return vim.fn.getcmdline()"))
+      assert.equal(b, t:lua("return vim.fn.getcwd(-1, -1)"))
+      assert.is_nil(h.read(a .. "/expanded"))
+      assert.is_nil(h.read(a .. "/literal"))
+      assert.is_nil(h.read(a .. "/result"))
+      t:keys("<CR>")
+      assert(
+        wait(3000, function()
+          return h.read(a .. "/result") == a .. "\n"
+        end),
+        t:screen()
+      )
+      assert.is_nil(h.read(b .. "/result"))
+    end)
+  end)
+
+  it("command filters by label, cancels a prompt and quotes repeated arguments through :!", function()
+    local dir = h.tmpdir("tui-args")
+    local value = [[a'b; & % # ! {{tag}}]]
+    h.write(dir .. "/.nvim/commands.txt", "git status\n@Inspect :: echo {{file}} {{file}} {{tag}} > result\n")
+    with_tui(dir, function(t)
+      t:lua([[require("slop").setup({ ai = false, ui = { picker = "builtin" } })]])
+      local function prompt()
+        t:keys(":Slop command<CR>")
+        assert(t:wait_screen(function(s)
+          return s:find("@Inspect", 1, true) ~= nil
+        end))
+        t:keys("insp<CR>")
+        assert(t:wait_screen(function(s)
+          return s:find("Inspect / file:", 1, true) ~= nil
+        end))
+        t:keys(value .. "<CR>")
+        assert(t:wait_screen(function(s)
+          return s:find("Inspect / tag:", 1, true) ~= nil
+        end))
+      end
+      prompt()
+      t:keys("<Esc>:")
+      assert(wait(2000, function()
+        return t:lua("return vim.fn.getcmdtype()") == ":"
+      end))
+      assert.equal("", t:lua("return vim.fn.getcmdline()"))
+      t:keys("<Esc>")
+      prompt()
+      t:keys("two words<CR>")
+      local ok, screen = t:wait_screen(function(s)
+        return s:find("Review :!", 1, true) and s:find(":!echo", 1, true)
+      end)
+      assert(ok, screen)
+      assert.falsy(screen:find("Ex expands", 1, true))
+      assert.is_nil(h.read(dir .. "/result"))
+      local quoted = vim.fn.shellescape(value, true)
+      assert.equal("!echo " .. quoted .. " " .. quoted .. " 'two words' > result", t:lua("return vim.fn.getcmdline()"))
+      t:keys(".edited<CR>")
+      assert(
+        wait(3000, function()
+          return h.read(dir .. "/result.edited") == value .. " " .. value .. " two words\n"
+        end),
+        t:screen()
+      )
+      assert.is_nil(h.read(dir .. "/result"))
     end)
   end)
 

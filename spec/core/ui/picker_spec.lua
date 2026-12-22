@@ -144,7 +144,7 @@ describe("core.ui.picker", function()
 
     local function type_query(hd, q)
       vim.api.nvim_buf_set_lines(hd._bufs.prompt, 0, -1, false, { q })
-      vim.api.nvim_exec_autocmds("TextChangedI", { buf = hd._bufs.prompt })
+      vim.api.nvim_exec_autocmds("TextChangedI", { buffer = hd._bufs.prompt })
     end
 
     it("shows items, filters, moves and selects", function()
@@ -415,6 +415,22 @@ describe("core.ui.picker", function()
       hd.close()
     end)
 
+    it("keeps a move made during typeahead when the delayed TextChangedI arrives", function()
+      for key, row in pairs({ ["<C-n>"] = 2, ["<C-p>"] = 3 }) do
+        local hd, got = open({ "docs", "test 1", "test 2", "test 3" })
+        vim.api.nvim_buf_set_lines(hd._bufs.prompt, 0, -1, false, { "te" })
+        h.feed(key)
+        assert.equal(row, hd._state.sel)
+        vim.api.nvim_exec_autocmds("TextChangedI", { buffer = hd._bufs.prompt })
+        assert.equal(row, hd._state.sel)
+        h.feed("<CR>")
+        wait_for(function()
+          return got.called == 1
+        end)
+        assert.equal("test " .. row, got.item)
+      end
+    end)
+
     it("its windows keep their buffers (:enew in the prompt would leave a picker nothing can close)", function()
       local hd, got = open({ "a", "b" })
       vim.cmd.stopinsert()
@@ -469,7 +485,8 @@ describe("core.ui.picker", function()
       assert.equal(height, selected_row())
       hd._move(-1)
       assert.equal(height - 1, selected_row())
-      -- wrapping around
+      -- Clearing a filter resets the selection; moving up then wraps around.
+      type_query(hd, "item 1")
       type_query(hd, "")
       hd._move(-1)
       assert.equal(500, hd._state.sel)
@@ -599,6 +616,104 @@ describe("core.ui.picker", function()
       assert.equal("npm test", got)
     end)
 
+    it("accepts once per resumed window even when a previous close arrives late", function()
+      local got = {}
+      picker.pick({ "one", "two" }, {
+        on_select = function(item)
+          got[#got + 1] = item or "cancelled"
+        end,
+      })
+      local opts = captured.opts
+      opts.winopts.on_create()
+      opts.winopts.on_close()
+      opts.fn_selected({ "enter", captured.contents[1] })
+      opts.fn_selected({ "enter", captured.contents[2] })
+      wait_for(function()
+        return #got == 1
+      end)
+      opts.winopts.on_create()
+      opts.winopts.on_close() -- an external close, resumed before the cancellation timer fires
+      opts.winopts.on_create()
+      vim.wait(400)
+      assert.same({ "one" }, got)
+      opts.fn_selected({ "enter", captured.contents[2] })
+      wait_for(function()
+        return #got == 2
+      end)
+      assert.same({ "one", "two" }, got)
+    end)
+
+    it("keeps late producer results out of the resumed list and its selection", function()
+      local producers, got = {}, {}
+      picker.pick(function(cb)
+        producers[#producers + 1] = cb
+      end, {
+        on_select = function(item)
+          got[#got + 1] = item or "cancelled"
+        end,
+      })
+      local opts = captured.opts
+      local function open()
+        local rows = {}
+        opts.winopts.on_create()
+        captured.contents(function(row)
+          rows[#rows + 1] = row or "EOF"
+        end)
+        return rows
+      end
+      local first = open()
+      opts.fn_selected({ "esc" })
+      wait_for(function()
+        return #got == 1
+      end)
+      local second = open()
+      producers[2]({ "new" })
+      producers[1]({ "old" })
+      wait_for(function()
+        return #first > 0 and #second > 0
+      end)
+      assert.same({ "EOF" }, first)
+      assert.same({ "1\tnew", "EOF" }, second)
+      opts.fn_selected({ "enter", second[1] })
+      wait_for(function()
+        return #got == 2
+      end)
+      assert.same({ "cancelled", "new" }, got)
+    end)
+
+    it("resumes without a Neovim window and ignores a late result of the previous process", function()
+      local got = {}
+      picker.pick({ "one", "two" }, {
+        on_select = function(item)
+          got[#got + 1] = item or "cancelled"
+        end,
+      })
+      local function process(row)
+        local run = coroutine.wrap(function()
+          captured.opts.cb_co(coroutine.running())
+          coroutine.yield()
+          captured.opts.winopts.on_close()
+          captured.opts.fn_selected({ "enter", captured.contents[row] })
+        end)
+        run()
+        return run
+      end
+      local finish = process(1)
+      finish()
+      wait_for(function()
+        return #got == 1
+      end)
+      local late, current = process(1), process(2)
+      late()
+      vim.wait(400)
+      assert.same({ "one" }, got)
+      current()
+      wait_for(function()
+        return #got == 2
+      end)
+      assert.same({ "one", "two" }, got)
+    end)
+
     it("esc cancels with on_select(nil)", function()
       local calls = 0
       local got = "unset"
@@ -620,6 +735,68 @@ describe("core.ui.picker", function()
   end)
 
   describe("select backend", function()
+    local original = vim.ui.select
+    local provider = package.loaded["fzf-lua.providers.ui_select"]
+    after_each(function()
+      vim.ui.select = original
+      package.loaded["fzf-lua.providers.ui_select"] = provider
+    end)
+
+    it("hands an accepted choice to the caller immediately on request, keeping cancellation deferred", function()
+      local done, results = nil, {}
+      vim.ui.select = function(_, _, cb)
+        done = cb
+      end
+      local opts = {
+        backend = "select",
+        sync_accept = true,
+        on_select = function(item)
+          results[#results + 1] = item or "cancel"
+        end,
+      }
+      picker.pick({ "one" }, opts)
+      done("one")
+      done(nil)
+      assert.same({ "one" }, results)
+      picker.pick({ "two" }, opts)
+      done(nil)
+      done("two")
+      assert.same({ "one" }, results)
+      wait_for(function()
+        return #results == 2
+      end)
+      assert.same({ "one", "cancel" }, results)
+    end)
+
+    it("accepts a second choice when fzf-lua resumes the first lazy-loaded vim.ui.select", function()
+      local done
+      local function select(_, _, cb)
+        done = cb
+      end
+      vim.ui.select = function(...)
+        package.loaded["fzf-lua.providers.ui_select"] = { ui_select = select }
+        vim.ui.select = select
+        return select(...)
+      end
+      local results = {}
+      picker.pick({ "one", "two" }, {
+        backend = "select",
+        on_select = function(item)
+          results[#results + 1] = item or "cancel"
+        end,
+      })
+      done(nil)
+      done(nil)
+      wait_for(function()
+        return #results > 0
+      end)
+      done("two")
+      wait_for(function()
+        return #results > 1
+      end)
+      assert.same({ "cancel", "two" }, results)
+    end)
+
     it("uses vim.ui.select with format_item", function()
       local seen
       vim.ui.select = function(items, o, cb)

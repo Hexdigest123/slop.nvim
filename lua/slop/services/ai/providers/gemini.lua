@@ -88,7 +88,8 @@ local function text_of(obj)
 end
 
 function M.parse_chat(body)
-  return (text_of(body))
+  local text, c = text_of(body)
+  return text, type(c) == "table" and c.finishReason or nil
 end
 
 function M.delta(ev)
@@ -103,7 +104,7 @@ function M.delta(ev)
   end
   local text, c = text_of(obj)
   local done = type(c) == "table" and c.finishReason ~= nil and c.finishReason ~= vim.NIL or nil
-  return text ~= "" and text or nil, done
+  return text ~= "" and text or nil, done, nil, done and c.finishReason or nil
 end
 
 M.error_message = P.error_message

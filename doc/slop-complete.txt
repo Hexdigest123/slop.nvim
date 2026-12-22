@@ -18,8 +18,11 @@ CONTENTS                                              *slop-complete-contents*
 ==============================================================================
 1. OVERVIEW                                           *slop-complete-overview*
 
-While you type in Insert mode, complete asks a fill-in-the-middle (FIM) model
-for the text at the cursor and shows it as ghost text. The first line is drawn
+Until you choose a provider, Complete stays idle and does not track recent
+edits or yanks. Run `:Slop health` for setup links.
+
+Once configured, Complete asks the provider for suggestions as you type
+in Insert mode and shows them as ghost text. The first line is drawn
 inline, further lines below it. It replaces minuet-ai.nvim.
 
 - The module loads on the first |InsertEnter|. Buffers that were open before
@@ -33,9 +36,13 @@ inline, further lines below it. It replaces minuet-ai.nvim.
   can be accepted before the reply is complete.
 - Typing what the suggestion shows keeps it (no new request), and so does a
   partial accept. A prefix cache serves positions of the same file you
-  return to, even after backspacing.
+  return to, even after backspacing. A timed-out stream can leave partial
+  ghost text visible. It stays out of the cache; <M-\> retries the request.
 - One candidate is fetched by default. <C-n> fetches alternatives lazily,
-  <C-p> goes back, and a counter "(i/n)" shows where you are.
+  <C-p> goes back, and a counter "(i/n)" shows where you are. Typing or
+  accepting part of a candidate keeps that choice while it still matches.
+- See which files contributed to the last request with
+  `:Slop complete sources` (|slop-complete-sources|).
 - Never active in buffers blocked by |slop-secrets| (".env*", "*.pem", ...),
   in cloaked lines, in buffers with `vim.b.completion = false` (set by cloak),
   in special buffer types, or in files that are too large. All context passes
@@ -149,7 +156,7 @@ Defaults (`opts.complete`): >lua
                                   -- like ) ] } " ; ("always" | "never")
     max_lines = 20,
     cache = true,
-    condition = false,            -- fun(buf): boolean, auto requests only
+    condition = false,            -- fun(buf): boolean, see below
     filetypes = { "*" },
     exclude = {
       filetypes = { "help", "gitrebase", "fzf", "TelescopePrompt", "oil",
@@ -175,12 +182,19 @@ Defaults (`opts.complete`): >lua
 tokens. Use a smaller value, such as 4000, for local models.
 
 Per buffer: `vim.b.slop_complete = false` turns automatic suggestions off for
-that buffer. Manual requests (<M-\>) still work.
+that buffer and excludes it from other buffers' context. A manual request
+(<M-\>) bypasses the auto switches and `condition` for the current buffer.
+It still respects `vim.b.completion = false`, file exclusions and secrets.
+`condition(buf)` must return true to permit an automatic request. It also
+filters other buffers considered for context, so check the supplied buffer
+number even when it differs from the current buffer.
 
 Calling |slop.setup()| again applies new `complete` options right away,
 changed `keymaps` included: the old keys are unmapped (a mapping they wrapped
 is back in place) and the new ones mapped. If the options are invalid, the
-error is reported and the previous options stay in use. With
+error is reported and the previous options and resolved provider stay in
+use, including the endpoint behind a named provider. Invalid shared AI
+settings suspend requests until corrected. With
 `complete = false` (or `enabled = false`) nothing is sent anymore, not even
 on request.
 
@@ -198,6 +212,15 @@ or "chat" for chat models (the default for `api` blocks). A chat model is
 prompted to fill in the middle and may return several alternatives.
 This is slower than a FIM endpoint. A leading `<think>…</think>` block (local
 reasoning models that inline their thinking) is dropped, never suggested.
+Chat and ACP keep leading line breaks in a block, for example the newline
+before an indented Python function body. For a single-line insertion before
+existing text, one initial blank line is ignored. The newline terminating
+an `<END>` separator belongs to the separator.
+
+Legacy Codestral recipes: Mistral deprecated `codestral-latest` and
+`codestral-2508` and retires them on 31 December 2026. For native FIM use
+a supported endpoint such as the local Ollama example above. Check Vertex
+model availability separately.
 
   field          meaning ~
   kind           "fim" | "chat"
@@ -254,9 +277,7 @@ reasoning models that inline their thinking) is dropped, never suggested.
 
 Recipes using named API providers: >lua
   ai = { providers = {
-    -- the shipped `fim` provider, with your own key variable
-    fim = { api_key = "SLOP_API_KEY" },
-    -- Codestral on Google Vertex AI (Mistral FIM body; europe-west4 keeps
+    -- Legacy Codestral on Vertex AI (Mistral FIM body; europe-west4 keeps
     -- processing in the EU). The key is an API key bound to a service
     -- account, sent as x-goog-api-key; an OAuth access token (ya29.…, e.g.
     -- a function running `gcloud auth print-access-token`) is sent as
@@ -292,8 +313,9 @@ Recipes using named API providers: >lua
   } },
   complete = { provider = "ollama" },
 <
-`:checkhealth slop` checks each active module's provider and reports a Vertex
-URL without a project id. It never shows the key's value.
+`:checkhealth slop` checks the active completion provider, including a runtime
+switch or the last valid choice after an invalid reload. It reports a Vertex
+URL without a project id and never shows the key's value.
 
 ==============================================================================
 5. CONTEXT                                             *slop-complete-context*
@@ -313,6 +335,15 @@ is the suffix. The budget is split 35% prefix, 15% suffix, 35% stable context
 and 15% volatile context. Unused shares go to the prefix, then to the suffix.
 Cuts land on line boundaries.
 
+Neighbour snippets, edits and ring entries come from loaded, named normal
+buffers in the same project, using `project.root_markers` and resolved file
+paths. A nested project has its own boundary. With no marker, only files in
+the same directory share context. An unnamed buffer uses its own text.
+Other buffers must be modifiable and pass the completion toggles, condition,
+filetype, size and secrets checks. Renaming a file or changing its effective
+cloak path starts a fresh edit history for that file. Cached suggestions
+and additional requests recheck the contributing buffers before reuse.
+
 In a git commit message buffer (COMMIT_EDITMSG, ...) only the message is
 context: nothing from the scissors line on (the diff `git commit -v` puts
 there) and none of git's comment lines is sent, and such a buffer is no
@@ -320,7 +351,8 @@ source of snippets, recent edits or ring entries for other buffers.
 
 Single or multiple lines: in "auto" mode, completion is single-line when text
 follows the cursor, and multi-line otherwise. Generation stops when the block
-the cursor is in ends.
+the cursor is in ends. Compound closers such as `}, []);` and continuation
+clauses such as `} catch (err) {` and `else:` stay with their block.
 
 Post-processing, ported from Copilot (MIT):
 - remove what already follows the cursor on the line. A closing bracket or
@@ -341,6 +373,24 @@ Post-processing, ported from Copilot (MIT):
 :Slop complete disable [buffer]
 :Slop complete provider [name]     switch to api, acp or a named API at runtime
 :Slop complete cache               clear the prefix cache
+:Slop complete sources             show the last completion's context sources
+
+                                                       *slop-complete-sources*
+`:Slop complete sources` lists the sources used to build the current buffer's
+last request or cache hit. It works after leaving Insert mode and makes no
+AI request. Each entry gives the source kind, buffer number and, when safe,
+the project-relative path. Only blocks that fit the prompt budget appear.
+The report contains no snippets, diagnostic messages, responses or provider
+settings. Unsafe or unavailable paths are omitted.
+
+`require("slop").complete.sources(buf?)` returns a fresh list of entries: >lua
+  { { kind = "buffer", buf = 3, path = "src/main.lua" },
+    { kind = "neighbor", buf = 7, path = "src/helper.lua" } }
+<
+Kinds: `buffer` (the cursor buffer), `scope`, `diagnostics`, `neighbor`,
+`recent_edit`, `ring`. Each buffer appears once per kind. The result is `{}`
+before the first request, after reconfiguration, or when a contributing
+buffer's identity or eligibility no longer checks out.
 
 ==============================================================================
 7. LUA API                                                 *slop-complete-api*
@@ -359,6 +409,7 @@ c.is_enabled(buf?) -> boolean
 c.status(buf?) -> { state = "idle"|"loading"|"shown", index?, total?,
                     provider }     (for statuslines)
 c.items(buf?) -> string[]          candidates at the cursor
+c.sources(buf?) -> table[]         see |slop-complete-sources|
 c.set_provider(name)
 
 All actions return false when nothing is visible, so they compose with other
@@ -396,10 +447,12 @@ With `frontend = "cmp"` or `"both"`, a cmp source named "slop" is registered
 once nvim-cmp is loaded. Add it to your sources: >lua
   sources = cmp.config.sources({ { name = "nvim_lsp" }, { name = "slop" } })
 <
-- "both": the source offers the suggestion the ghost text already shows, with
-  no extra request.
+- "both": the source only offers existing suggestions. Manual cmp completion
+  also leaves any pending request alone. Use <M-\> to request a new ghost.
 - "cmp": no ghost text; the source sends its own requests. <M-\>
   (`keymaps.trigger`) opens the menu with only the slop source.
+- Switching to "virtualtext" unregisters the source, including any pending
+  registration for a lazy-loaded nvim-cmp.
 
 The source asks only on trigger characters or a manual complete (its keyword
 pattern never matches), so the menu never waits on the model during normal

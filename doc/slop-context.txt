@@ -35,6 +35,8 @@ other highlight extmarks.
 
 The module loads on the first file read. It shows one context float, over
 the current window; every window gets its own when it becomes current.
+Use |:Slop-context-pick| to jump to any parent, including one that did not
+fit in the float.
 
 ==============================================================================
 2. KEYMAPS                                              *slop-context-keymaps*
@@ -62,6 +64,22 @@ Plug: `<Plug>(slop-context-jump)`.
         A scope whose header is on the cursor line is skipped, so repeated
         jumps climb outwards. A closed fold over the target is opened when
         'foldopen' contains `block` (the default), as for |[{|.
+
+:Slop context pick                                        *:Slop-context-pick*
+        Choose an enclosing scope of the cursor, innermost first. The list
+        includes visible parents and parents trimmed by `max_lines`. Like
+        `goto`, it skips a scope starting on the current line. Each entry
+        shows the line number and the first line of the header.
+
+        Uses `ui.picker` (|slop-config|). In the built-in picker, type to
+        filter, move with <C-n>/<C-p>, press <CR> to jump or <Esc> to
+        cancel. Use |``| to return. With fzf-lua, `:FzfLua resume` can
+        reopen a cancelled list. A selection works only from the original
+        window, buffer and cursor position, with the source unchanged.
+
+        Labels go through |slop-secrets| before reaching the picker, even
+        when Cloak's masks are off. Blocked files show line numbers and
+        the redaction placeholder.
 
 ==============================================================================
 4. CONFIGURATION                                         *slop-context-config*
@@ -95,15 +113,17 @@ markdown sections, json, yaml, toml, html). Other languages fall back to the
 function/method/class kinds of slop's treesitter helpers plus generic
 `if`/`for`/`while`/`switch`/`case`/`try`/`match` types and object literals.
 Injected languages count too, e.g. a lua function in a markdown fence shows
-under its section heading. `node_types` replaces a language's list.
+under its section heading. Markdown text before the first heading has no
+section header. `node_types` replaces a language's list.
 
-Header. A scope shows from its first row up to the last row before its body,
-so a signature split over several lines is shown whole (at most
-`multiline_threshold` rows). When the cursor is inside the header, only the
-rows above the cursor are shown. Scopes that start on the same row show once.
+Header. A scope shows from the declaration through the last row before its
+body, up to `multiline_threshold` rows. Leading Java annotations, C/C++ and
+PHP attributes, and JavaScript decorators on separate lines are skipped for
+both headers and jumps. When the cursor is inside the header, only the rows
+above the cursor are shown. Scopes that start on the same row show once.
 
 Which scopes. A scope shows when its first row is above the window's first
-line, or hidden under the context rows shown above it. In "cursor" mode
+line, or hidden under earlier headers or their separator. In "cursor" mode
 these are the scopes around the cursor. In "topline" mode they are the
 scopes around the first line below the context. The context never covers
 the cursor line, and at least one line of the window stays visible. Rows
@@ -127,7 +147,8 @@ needs: a closed fold in between counts as one line), or the window's
 The float shows the source lines with the buffer's 'tabstop', 'list' and
 'listchars' and without wrapping. When the window is scrolled horizontally,
 the float scrolls by the same amount, so the text stays aligned. Lines
-longer than the window are cut at the edge.
+longer than the window are cut at the edge. Both floats have 'scrollbind'
+and 'cursorbind' off, even in a bound split.
 
 Highlights are copied, never recomputed: the treesitter captures of the
 buffer's active highlighter (|vim.treesitter.start()|; nvim-treesitter's
@@ -138,8 +159,10 @@ when its text changes and, 150 ms after the last change, when text elsewhere
 changed. Highlights a decoration provider only draws during a redraw are not
 copied (see |slop-context-limitations|).
 
-The float buffer carries the source file's path (`vim.b.slop_secret_path`),
-so |slop-cloak| masks secrets in it like in the file.
+The float carries the source buffer number (`vim.b.slop_context_source`)
+and effective path (`vim.b.slop_secret_path`). |slop-cloak| follows the
+source buffer's display setting, including buffer-local toggles and changes
+of file name. Closing the float does not trigger `cloak_on_leave`.
 
 Updates follow CursorMoved(I), WinScrolled, WinResized, BufEnter, WinEnter,
 TextChanged(I), FileType, gutter-related OptionSet and, while a `/` or `?`
@@ -149,16 +172,28 @@ while you scroll; the last position is always drawn. A typed character gets
 one update, 30 ms after it. A float whose rows did not change is not redrawn
 (a cursor move with 'relativenumber' redraws the numbers only); new semantic
 tokens and diagnostics of the current buffer (|LspTokenUpdate|,
-|DiagnosticChanged|) redraw it 100 ms later.
+|DiagnosticChanged|) redraw it 100 ms later. Fold commands such as |zM|,
+|zR| and |zE| update the available space and relative numbers even if the
+cursor stays on the same line. Changes from |:foldclose|, |:foldopen| and
+fold column clicks are also checked at |SafeState|.
 
 These updates never wait for the parser. After a text change the buffer is
 parsed in the background, in the same run as Neovim's highlighter; until
 that is done the context stays as it is (it closes if it would cover the
-cursor line). `refresh()` parses at once.
+cursor line). `refresh()` parses at once. At the end of a line, including
+trailing whitespace, the lookup uses its last nonblank character.
 
-The context closes on WinLeave: only the current window shows one. It is
-never shown in floating windows, special buffers ('buftype' not empty),
-buffers without a parser, or windows lower than `min_window_height`. Floats
+In "cursor" mode, while typing on an indented blank line, the context can
+include less-indented parents of the preceding statement. Dedenting drops
+the corresponding headers. An unfinished statement can temporarily hide
+its parents from the parser. Unchanged headers in that error region can
+stay pinned until the parse recovers or you leave Insert mode. Jumps use
+only scopes the parser currently recognizes.
+
+The context closes on BufLeave and WinLeave, before parsing another file.
+Only the current window shows one. It is hidden in floating windows,
+special buffers ('buftype' not empty), buffers without a parser and
+windows lower than `min_window_height`. Floats
 that something else closed (`:only`, a "close all floats" mapping) are drawn
 again; the floats of a window that was closed without |WinClosed|
 (`:noautocmd`, 'eventignore', a close from inside another autocmd) are
@@ -170,11 +205,14 @@ closed with the next update.
   local ctx = require("slop").context
   ctx.toggle()  ctx.enable()  ctx.disable()  ctx.is_enabled()
   ctx.go_to_context(depth?)  -- like treesitter-context's go_to_context()
+  ctx.pick()                 -- choose any parent, like :Slop context pick
   ctx.refresh(win?)          -- recompute and redraw now (parses at once)
   ctx.contexts(win?)         -- what is shown: { {row, col, rows}, ... }
 <
 Rows and columns are 0-based. `contexts()` lists the shown scopes, outermost
-first.
+first. `refresh()` ignores an inactive window; `contexts()` returns an
+empty list for it. `pick()` returns a handle with `close()` for the built-in
+picker and nil otherwise. Picker line numbers are 1-based.
 
 ==============================================================================
 8. HIGHLIGHTS                                        *slop-context-highlights*

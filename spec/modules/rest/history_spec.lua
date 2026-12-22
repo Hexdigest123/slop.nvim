@@ -167,6 +167,26 @@ describe("rest history file", function()
     end
   end)
 
+  it("rejects links above nested state reads, including cookie open and clear", function()
+    require("slop").setup({ project = { dir = "tools/nvim" } })
+    local outside = h.tmpdir("external") .. "/nvim/state/rest"
+    h.write(outside .. "/history.json", '{"env":"outside"}')
+    h.write(outside .. "/cookies-none.txt", "outside")
+    assert(vim.uv.fs_symlink(vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(outside))), root .. "/tools"))
+    assert.is_nil(history.env(root))
+    assert.is_nil(history.cookie_file(root, false))
+    assert.is_nil(history.cookie_jar(root, false))
+    local cwd = vim.fn.getcwd()
+    vim.cmd.cd(root)
+    local api = require("slop.modules.rest.api")
+    local buf = vim.api.nvim_get_current_buf()
+    api.open_cookies()
+    api.clear_cookies()
+    vim.cmd.cd(cwd)
+    assert.equal(buf, vim.api.nvim_get_current_buf())
+    assert.equal("outside", h.read(outside .. "/cookies-none.txt"))
+  end)
+
   it("a request run from an unnamed buffer is the last one: last() then has no file request to offer", function()
     local req = requests("# @name one\nGET http://x/1")[1]
     req.file = root .. "/a.http"

@@ -555,10 +555,10 @@ function Client:new_session(opts, cb)
     self:request("session/new", { cwd = cwd, mcpServers = {} }, function(result, serr)
       -- the caller is told exactly once, whatever the agent answered (a result we choke on must not leave it waiting)
       local told = false
-      local function tell(session, err)
+      local function tell(session, problem)
         if not told then
           told = true
-          cb(session, err)
+          cb(session, problem)
         end
       end
       local ok, perr = pcall(function()

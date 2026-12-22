@@ -9,7 +9,7 @@ CONTENTS                                               *slop-progress-contents*
   4. Configuration ........................ |slop-progress-config|
   5. Lua API .............................. |slop-progress-api|
   6. Highlights ........................... |slop-progress-highlights|
-  7. Neovim 0.12 notes .................... |slop-progress-nvim|
+  7. Neovim notes ......................... |slop-progress-nvim|
 
 ==============================================================================
 1. INTRODUCTION                                           *slop-progress-intro*
@@ -21,7 +21,7 @@ running tasks grouped by source:
                                 lua_ls
        Loading workspace (42%)  Indexing ⠹
                                   slop
-       chat · codestral-latest  commit ✓
+       work · example-model       commit ✓
 <
 - running tasks show a spinner (|slop| `ui.spinner` style), finished ones a
   mark: `✓` success, `✗` failed, `⊘` cancelled,
@@ -34,7 +34,9 @@ running tasks grouped by source:
   re-laid out on |VimResized|, 'laststatus' / 'cmdheight' changes and follows
   you to the current tabpage. Your window options do not apply to it (folds,
   'scrollbind', 'rightleft'), and its buffer is a scratch buffer that is
-  made anew after a `:bdelete` (`:%bd`),
+  made anew after a `:bdelete` (`:%bd`). If you reopen the old number as a
+  normal buffer, redraw and teardown leave it alone,
+- use |:Slop-progress-cancel| to stop a running request,
 - finished tasks are kept in a history (`:Slop progress history`).
 
 There are no default keymaps. The module loads on the first |LspProgress|,
@@ -59,12 +61,17 @@ Native progress messages ~
         Every |progress-message| (`nvim_echo(..., { kind = "progress" })`),
         through the |Progress| autocmd: slop's own spinners ("slop edit",
         "slop rest"), |vim.pack|, |:checkhealth| and any other plugin. The
-        group is the message `source`. Neovim reports a missing percentage
-        as 0, so a percentage is only shown when it is above 0.
+        group is the message `source`. For an unspecified percentage Neovim
+        0.12 reports 0 and 0.13 omits the field. The window shows positive
+        native percentages only. Slop's own spinners flatten multiline text
+        and clip the title and message to one command line, even with the
+        progress module disabled.
+
         Neovim's own messages (source `nvim`: `"file" 3L, 40B written`) come
         from code that blocks the editor, so only their final state is a
         task: a running one could not be drawn before it ended, and a write
-        that fails (|E212|) sends no final message at all.
+        that fails (|E212|) can omit the final message. On 0.13 a quick
+        write may emit no |Progress| event.
 
 AI requests ~
         `User SlopAiRequestStarted` / `SlopAiRequestFinished`, emitted by the
@@ -79,16 +86,24 @@ Duplicates ~                                           *slop-progress-dedupe*
           (default `{ "vim.lsp" }`, the source used by the example in
           |LspProgress|) only mirrors LSP progress, so it is dropped while
           `sources.lsp` is on.
-        - An AI request and a slop progress message (source "slop") that
-          start within `dedupe_ms` of each other are one task: only the
-          progress message is shown; the provider/model is kept in the
-          history entry.
+        - Doc, Edit and REST pair their AI requests with their native
+          spinners by `progress_id`. Either event can arrive first. The
+          spinner supplies the title and message; history also includes the
+          provider and model. Requests without that ID stay separate.
+          `dedupe_ms` is accepted for compatibility and has no effect.
+        - While a native result lingers, slop ignores identical repeats and
+          late cancellation requests for that ID. A new running event or a
+          different success or failure starts another task. Each Neovim
+          write that emits a final message has its own history entry.
 
 Events data (for your own consumers): >
-  SlopAiRequestStarted  { id, kind = "chat"|"fim", provider, model?, source? }
-  SlopAiRequestFinished { id, kind, provider, model?, source?, ms, error? }
-<       `error` is the error message, or "cancelled". Pass `source = "..."` in
-        an `ai.chat()` / `ai.complete_fim()` request to name it yourself.
+  SlopAiRequestStarted  { id, kind, provider, model?, source?, progress_id? }
+  SlopAiRequestFinished { id, kind, provider, model?, source?, progress_id?,
+                          ms, error? }
+<       `kind` is "chat" or "fim". `error` is the error message, or
+        "cancelled". Pass `source = "..."` in an `ai.chat()` or
+        `ai.complete_fim()` request to name it yourself. A chat request with
+        its own slop spinner can pass `progress_id = spinner.id`.
 
 ==============================================================================
 3. COMMANDS                                            *slop-progress-commands*
@@ -97,8 +112,27 @@ Events data (for your own consumers): >
         Finished tasks, newest first, in a float (`q` / `<Esc>` close it):
         time, mark, group, title, message, duration.
 
+:Slop progress cancel [id]                             *:Slop-progress-cancel*
+        Pick a running task by ID, title or message. With the built-in
+        picker, press <CR> to request cancellation or <Esc> to dismiss it.
+        Give an ID to skip the picker; use <Tab> to complete active IDs: >
+          :Slop progress cancel 7
+          :Slop progress cancel slop.slop.3
+<
+        Numeric IDs identify AI requests. Spinners with an `on_cancel`
+        callback use their native ID (e.g. `slop.slop.3`). For a paired
+        task the spinner's callback takes priority so Edit and Doc can
+        clean up their local state. With no such callback, the running AI
+        request handles cancellation. LSP and other plugins' progress
+        messages are display-only.
+
+        This works while the window is hidden. A finished, cleared or
+        replaced choice is refused. The task stays running until its
+        owner reports the outcome; an ignored request leaves it running.
+
 :Slop progress clear [items|history|all]               *:Slop-progress-clear*
         Remove the tasks in the window (default), the history, or both.
+        Clearing a task leaves its underlying work running.
 
 :Slop progress toggle                                 *:Slop-progress-toggle*
         Hide / show the window. Tasks are still tracked while it is hidden.
@@ -118,7 +152,7 @@ Defaults: >lua
       ignore = {},                   -- groups to drop: LSP client names,
                                      -- Progress sources, "slop" (AI)
       lsp_mirror_sources = { "vim.lsp" },
-      dedupe_ms = 500,
+      dedupe_ms = 500,               -- deprecated; see |slop-progress-dedupe|
       linger = 2000,                 -- ms a finished task stays visible
       history_size = 100,
       max_items = 8,                 -- per group (newest kept)
@@ -158,7 +192,17 @@ progress.items()                                     *slop-progress.items()*
         Current tasks (running and lingering) in display order, as copies:
         `{ key, origin = "lsp"|"native"|"ai", group, title, message, percent?,
         status = "running"|"success"|"failed"|"cancel", started, finished?,
-        ms?, time? }`.
+        ms?, time?, ai_id?, progress_id?, cancel_id? }`. `cancel_id` is a
+        string present only for a running task with a cancellation route.
+
+progress.cancel([id])                               *slop-progress.cancel()*
+        Pass `item.cancel_id` (a numeric AI ID also works). Returns true
+        when the request was dispatched. Without an ID, opens the picker
+        and returns true if it opened. Returns false if no task qualifies
+        or the owner refuses. See |:Slop-progress-cancel|. >lua
+          local progress = require("slop").progress
+          progress.cancel()  -- choose a task
+<
 
 progress.history()                                 *slop-progress.history()*
         Finished tasks, oldest first (a ring of `history_size`). Entries
@@ -191,7 +235,7 @@ The window buffer has 'filetype' `slopprogress`, the history float
   SlopProgressCancel   -> DiagnosticWarn  ⊘
 
 ==============================================================================
-7. NEOVIM 0.12 NOTES                                       *slop-progress-nvim*
+7. NEOVIM NOTES                                            *slop-progress-nvim*
 
 LSP progress is NOT echoed by Neovim itself: the `$/progress` handler only
 stores it (|vim.lsp.status()|) and fires |LspProgress|. Native
@@ -199,14 +243,17 @@ stores it (|vim.lsp.status()|) and fires |LspProgress|. Native
 ('messagesopt' `progress:c`, the default), the default 'statusline' (through
 `vim.ui.progress_status()`) and the terminal tab/taskbar (OSC 9;4, TUI only).
 
-With `suppress_echo = true` the module sets the `progress:` item of
-'messagesopt' to empty while it is loaded, so those messages are not shown
-twice (in the window and the command line). The previous value is restored
-when the module is disabled (`:Slop modules disable progress`), unless you
-changed the option in the meantime. The statusline and OSC 9;4 indicators are
-left alone. Without a UI (`nvim --headless`, `nvim -l`) nobody sees the
-window, so the option is not touched and progress messages still reach
-stdout; it is set when a UI attaches (|UIEnter|) and restored when the last
-one leaves.
+With `suppress_echo = true`, slop empties the `progress:` item of
+'messagesopt' while the window is enabled and can show native results.
+Hiding the window, disabling native tracking, setting `linger = 0`, adding
+any `ignore` entry or disabling the module restores the previous value
+unless you changed it yourself. The option is global: with an ignore list
+even groups still shown in the window may also appear on the command line.
+In the command-line window (|q:|), progress messages use native echo
+because Neovim cannot open the progress float there.
+
+The statusline and OSC 9;4 indicators are left alone. Without a UI
+(`nvim --headless`, `nvim -l`) slop preserves the original echo setting.
+It rechecks when a UI attaches (|UIEnter|) or the last one leaves (|UILeave|).
 
  vim:tw=78:ts=8:ft=help:norl:

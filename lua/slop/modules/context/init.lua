@@ -2,7 +2,7 @@
 ---
 --- init.lua stays cheap: scopes (treesitter) and render (floats, autocmds) are required inside functions.
 
-local state = { cfg = nil } ---@type {cfg: table?}
+local state = { cfg = nil, picker = nil } ---@type {cfg: table?, picker: table?}
 
 local function render()
   return require("slop.modules.context.render")
@@ -46,7 +46,7 @@ function api.is_enabled()
   return state.cfg ~= nil and render()._state.enabled
 end
 
---- Recompute and redraw the context of `win` (default current window), now: an outdated tree is parsed at once
+--- Recompute and redraw the current context now. Ignore an inactive `win`. Parse an outdated tree at once
 --- (the updates that follow events leave that to the background).
 ---@param win? integer
 function api.refresh(win)
@@ -65,24 +65,19 @@ function api.contexts(win)
   return vim.deepcopy(render().groups(win))
 end
 
---- Jump to the start of the enclosing scope, `depth` levels up (default 1). Adds a jumplist entry.
----@param depth? integer
----@return boolean jumped
-function api.go_to_context(depth)
-  if not ready() then
-    return false
-  end
-  depth = math.max(1, tonumber(depth) or 1)
-  local win = vim.api.nvim_get_current_win()
+---@param win integer
+---@return slop.context.Candidate[]?
+local function enclosing(win)
   local all = require("slop.modules.context.scopes").enclosing(win, state.cfg)
   if not all then
     notify("no treesitter parser for this buffer", vim.log.levels.WARN)
-    return false
   end
-  local target = all[math.min(depth, #all)]
-  if not target then
-    return false
-  end
+  return all
+end
+
+---@param win integer
+---@param target {row: integer, col: integer}
+local function jump(win, target)
   vim.cmd("normal! m'")
   vim.api.nvim_win_set_cursor(win, { target.row + 1, target.col })
   -- like `[{` ('foldopen' has "block" by default): not onto a closed fold that hides the scope's first line
@@ -90,6 +85,76 @@ function api.go_to_context(depth)
     vim.cmd("normal! zv")
   end
   return true
+end
+
+--- Jump to the start of the enclosing scope, `depth` levels up (default 1). Adds a jumplist entry.
+---@param depth? integer
+---@return boolean jumped
+function api.go_to_context(depth)
+  if not ready() then
+    return false
+  end
+  local win = vim.api.nvim_get_current_win()
+  local all = enclosing(win)
+  depth = math.max(1, tonumber(depth) or 1)
+  local target = all and all[math.min(depth, #all)]
+  return target and jump(win, target) or false
+end
+
+--- Pick from all enclosing scopes, innermost first, including those outside the pinned header.
+---@return slop.picker.Handle? handle  returned by the builtin picker
+function api.pick()
+  if not ready() then
+    return
+  end
+  state.picker = nil
+  local nvim = vim.api
+  local win, buf = nvim.nvim_get_current_win(), nvim.nvim_get_current_buf()
+  local all = enclosing(win)
+  if not all then
+    return
+  elseif #all == 0 then
+    notify("no enclosing scope")
+    return
+  end
+  local secrets = require("slop.core.secrets")
+  local path, ft = secrets.effective_path(buf), vim.bo[buf].filetype
+  local unchanged = require("slop.core.util").tick_guard(buf)
+  local cursor, cfg = nvim.nvim_win_get_cursor(win), state.cfg
+  local items = {}
+  for _, c in ipairs(all) do
+    -- Picker entries (including fzf's terminal) are outside Cloak's decoration provider. Hand every
+    -- backend only redacted text, even when masks are temporarily disabled in the source.
+    local lines = nvim.nvim_buf_get_lines(buf, c.row, c.row + 1, false)
+    local safe = secrets.redact_lines(buf, lines, c.row)
+    local label = vim.trim(safe[1] or ""):gsub("%c", " ")
+    items[#items + 1] = { row = c.row, col = c.col, text = ("%d  %s"):format(c.row + 1, label) }
+  end
+  -- fzf-lua can reopen this same list after cancellation. Keep its identity until a newer pick or teardown;
+  -- each selection must still match the original source and position.
+  local ticket = {}
+  state.picker = ticket
+  return require("slop.core.ui.picker").pick(items, {
+    prompt = "Enclosing scopes",
+    on_select = function(item)
+      if not item or state.picker ~= ticket then
+        return
+      end
+      if
+        state.cfg ~= cfg
+        or nvim.nvim_get_current_win() ~= win
+        or nvim.nvim_get_current_buf() ~= buf
+        or not unchanged()
+        or vim.bo[buf].filetype ~= ft
+        or secrets.effective_path(buf) ~= path
+        or not vim.deep_equal(nvim.nvim_win_get_cursor(win), cursor)
+      then
+        notify("context changed; pick a scope again", vim.log.levels.WARN)
+        return
+      end
+      jump(win, item)
+    end,
+  })
 end
 
 -- Spec -----------------------------------------------------------------------------------------
@@ -164,7 +229,7 @@ return {
   end,
   teardown = function()
     render().stop()
-    state.cfg = nil
+    state.cfg, state.picker = nil, nil
   end,
   commands = {
     toggle = {
@@ -185,6 +250,10 @@ return {
       impl = function()
         api.disable()
       end,
+    },
+    pick = {
+      desc = "pick an enclosing scope to jump to",
+      impl = api.pick,
     },
     ["goto"] = {
       desc = "jump to the enclosing scope [depth]",

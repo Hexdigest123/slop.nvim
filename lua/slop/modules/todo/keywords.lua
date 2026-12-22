@@ -264,16 +264,16 @@ function M.parse_filter(args)
   return out
 end
 
---- Todo matches of one line.
+--- Walk one line without copying the rest of the line for each hit. Both positions are 1-based bytes:
+--- the first character of the keyword and the first character after the keyword/author/colon.
 ---@param line string
 ---@param words table<string, slop.todo.Group>  keyword -> group (Keywords.by_word or M.select())
----@return slop.todo.Match[]
-function M.match(line, words)
-  local out = {}
+---@param emit fun(start: integer, after: integer, word: string, group: slop.todo.Group, author?: string)
+function M.scan(line, words, emit)
   if not line:find("[:(]") then
-    return out
+    return
   end
-  local pos = 1
+  local pos, unclosed = 1, false
   while true do
     local s, w, e = line:match("()([%w_]+)()", pos)
     if not s then
@@ -286,7 +286,7 @@ function M.match(line, words)
       local stop, author
       if nxt == ":" then
         stop = e + 1
-      elseif nxt == "(" then
+      elseif nxt == "(" and not unclosed then
         local close = line:find(")", e + 1, true)
         if close then
           author = line:sub(e + 1, close - 1)
@@ -294,22 +294,59 @@ function M.match(line, words)
           if line:sub(stop, stop) == ":" then
             stop = stop + 1
           end
+        else
+          unclosed = true -- no ")" left anywhere on the line
         end
       end
       if stop then
-        out[#out + 1] = {
-          col = s - 1,
-          kw_end = e - 1,
-          end_col = stop - 1,
-          keyword = w,
-          group = g,
-          author = author,
-          message = vim.trim(line:sub(stop)),
-        }
+        emit(s, stop, w, g, author)
         pos = stop
       end
     end
   end
+end
+
+local function lazy_message(hit, key)
+  if key == "message" then
+    local src = getmetatable(hit)
+    return vim.trim(src.line:sub(src.after))
+  end
+end
+
+--- Keep ordinary results plain. On a dense line, storing all suffixes takes quadratic space. Keep the
+--- source and offset in the metatable instead; reading .message still gives the full, trimmed suffix.
+function M.with_message(hit, line, after)
+  if #line - after < 512 then
+    hit.message = vim.trim(line:sub(after))
+    return hit
+  end
+  return setmetatable(hit, { __index = lazy_message, line = line, after = after })
+end
+
+--- The picker can take a short excerpt without materializing a long .message.
+function M.message_source(hit)
+  local src = getmetatable(hit)
+  if src and src.__index == lazy_message then
+    return src.line, src.after
+  end
+  return hit.message, 1
+end
+
+---@param line string
+---@param words table<string, slop.todo.Group>
+---@return slop.todo.Match[]
+function M.match(line, words)
+  local out = {}
+  M.scan(line, words, function(s, stop, w, g, author)
+    out[#out + 1] = M.with_message({
+      col = s - 1,
+      kw_end = s - 1 + #w,
+      end_col = stop - 1,
+      keyword = w,
+      group = g,
+      author = author,
+    }, line, stop)
+  end)
   return out
 end
 

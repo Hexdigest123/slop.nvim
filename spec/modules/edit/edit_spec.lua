@@ -292,6 +292,61 @@ describe("edit module (mock ACP agent)", function()
     assert.equal("accepted", done[1].result)
   end)
 
+  it("uses the chosen agent for the first turn even if the default changes while its session opens", function()
+    local two, second = mock.agent({ default_turn = { { replace_region = "lower" } } })
+    setup({ default_turn = { { replace_region = "upper" } } }, { ai = { agents = { two = two } } })
+    h.source_plugin()
+    local buf = open("agents.lua", "first\nSECOND\n")
+    local id = edit.start({ lines = { 0, 0 }, instruction = "first" })
+    local req = reqmod.active[id]
+    assert.equal("starting", req.state)
+    vim.cmd("Slop edit agent two")
+    assert.truthy(wait_review(buf))
+    assert.equal(1, #prompts())
+    assert.same({}, second.received("session/prompt"))
+    assert.same({ "FIRST", "SECOND" }, lines(buf))
+    assert.is_false(req:refine("changed route"))
+    assert.is_true(req.diff:is_active())
+    edit.start({ lines = { 1, 1 }, instruction = "second" })
+    assert.truthy(mock.wait(function()
+      return #diff.list(buf) == 2
+    end))
+    assert.equal(1, #second.received("session/prompt"))
+    assert.same({ "FIRST", "second" }, lines(buf))
+  end)
+
+  it("rechecks policy while the original ACP session opens", function()
+    setup({}, { ai = { agents = { other = { cmd = { "unused-test-agent" } } } } })
+    local buf = open("blocked.lua", "original\n")
+    edit.start({ lines = { 0, 0 }, instruction = "change" })
+    edit.agent("other")
+    require("slop.core.secrets").register({ name = "test", block = { "blocked.lua" } })
+    assert.truthy(mock.wait(function()
+      return #done == 1
+    end))
+    assert.equal("failed", done[1].result)
+    assert.same({}, prompts())
+    assert.same({ "original" }, lines(buf))
+  end)
+
+  it("refines an ACP proposal containing a key without sending the key", function()
+    local token = "AKIA" .. ("X"):rep(16)
+    setup({
+      turns = {
+        { { chunk = "<slop:replacement>\nkey = '" .. token .. "'\n</slop:replacement>" } },
+        { { replace_region = "upper" } },
+      },
+    })
+    local buf = open("example.lua", "local key\n")
+    local id = edit.start({ lines = { 0, 0 }, instruction = "add an example" })
+    assert.truthy(wait_review(buf))
+    assert.is_true(reqmod.active[id]:refine("remove the example key"))
+    assert.truthy(wait_review(buf))
+    assert.equal(2, #prompts())
+    assert.falsy(vim.inspect(prompts()[2].params):find(token, 1, true))
+    assert.same({ "LOCAL KEY" }, lines(buf))
+  end)
+
   it("redacts user instructions on both ACP turns and in the review label", function()
     setup({ turns = { { { replace_region = "upper" } }, { { replace_region = "lower" } } } })
     local buf = open("example.lua", "MiXeD\n")
@@ -489,6 +544,108 @@ describe("edit module (mock ACP agent)", function()
     open("key.txt", "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAK\n-----END RSA PRIVATE KEY-----\n")
     assert.is_nil(edit.start({ lines = { 1, 1 }, instruction = "x" }))
     assert.same({}, log.entries())
+  end)
+
+  it("limits ACP context and attachments to the message above Git's scissors", function()
+    setup({
+      default_turn = {
+        { read = { path = dir .. "/draft", line = 6 } },
+        { read = { path = dir .. "/guide.txt" } },
+        {
+          permission = {
+            toolCall = { toolCallId = "read", kind = "read", locations = { { path = "AGENTS.md" } } },
+            options = { { kind = "allow_once", optionId = "yes" }, { kind = "reject_once", optionId = "no" } },
+          },
+        },
+        { replace_region = "upper" },
+      },
+    })
+    local buf = open(
+      "draft",
+      "subject\nbody\n; ------------------------ >8 ------------------------\n; ignored\n"
+        .. "diff --git a/.env b/.env\n+TOKEN=PRIVATE\n"
+    )
+    vim.bo[buf].filetype = "gitcommit"
+    h.write(dir .. "/guide.txt", "safe")
+    assert(vim.uv.fs_symlink(dir .. "/draft", dir .. "/AGENTS.md"))
+    assert.is_nil(edit.start({ lines = { 0, 2 }, instruction = "crossing" }))
+    assert.is_nil(edit.start({ lines = { 5, 5 }, instruction = "inside" }))
+    assert.same({}, log.entries())
+    edit.start({ lines = { 0, 0 }, instruction = "shorten @draft" })
+    assert.truthy(wait_review(buf))
+    local blocks = prompts()[1].params.prompt
+    assert.matches("<after>\nbody\n</after>", blocks[1].text)
+    assert.equal("subject\nbody", blocks[2].resource.text)
+    assert.falsy(vim.inspect(blocks):find("PRIVATE") or vim.inspect(blocks):find(">8"))
+    local reads = log.responses("fs/read_text_file")
+    assert.matches("Git message", reads[1].error.message)
+    assert.equal("safe", reads[2].result.content)
+    assert.equal("no", log.responses("session/request_permission")[1].result.outcome.optionId)
+    assert.is_true(diff.list(buf)[1]:reject_all())
+  end)
+
+  it("rechecks the Git boundary when the agent opens the session", function()
+    setup({})
+    local buf = open(".git/COMMIT_EDITMSG", "subject\nbody\n")
+    edit.start({ lines = { 1, 1 }, instruction = "update" })
+    api.nvim_buf_set_lines(buf, 1, 1, false, { "diff --git a/.env b/.env" })
+    assert.truthy(mock.wait(function()
+      return #done > 0
+    end))
+    assert.equal("failed", done[1].result)
+    assert.same({}, prompts())
+  end)
+
+  it("keeps a conflict through ACP refinement and attaches only permitted files", function()
+    setup({
+      turns = {
+        { { sleep = 150 }, { replace_region = "upper" } },
+        { { chunk = "<slop:replacement>\nsecond try\n</replacement>" } },
+      },
+    }, { edit = { apply = "auto" } })
+    local token = "ghp_" .. ("x"):rep(36)
+    h.write(dir .. "/.env", "TOKEN=blocked-value")
+    h.write(dir .. "/guide.txt", "try this " .. token)
+    local b = open("again.lua", "mixed\n")
+    local id = edit.start({ lines = { 0, 0 }, instruction = "upper" })
+    local req = reqmod.active[id]
+    assert.truthy(mock.wait(function()
+      return req.state == "running"
+    end))
+    api.nvim_buf_set_text(b, 0, 5, 0, 5, { "-USER" })
+    assert.truthy(wait_review(b))
+    assert.is_true(req.diff.opts.conflict)
+    assert.is_true(req:refine("try @guide.txt and @.env"))
+    assert.truthy(wait_review(b))
+    local blocks = prompts()[2].params.prompt
+    assert.equal(2, #blocks)
+    assert.equal("try this <redacted>", blocks[2].resource.text)
+    assert.falsy(vim.inspect(blocks):find("blocked-value", 1, true))
+    assert.falsy(vim.inspect(blocks):find(token, 1, true))
+    assert.is_true(req.diff.opts.conflict)
+    assert.is_true(req.diff:is_active())
+    assert.is_true(req.diff:reject_all())
+    assert.same({ "mixed-USER" }, lines(b))
+  end)
+
+  it("rejects ACP token and turn limits even with a complete replacement", function()
+    setup({
+      turns = {
+        { { replace_region = "upper" }, { stop = "max_tokens" } },
+        { { replace_region = "upper" }, { stop = "max_turn_requests" } },
+      },
+    }, { edit = { apply = "auto" } })
+    local b = open("limited.lua", "keep\n")
+    for i = 1, 2 do
+      local id = edit.start({ buf = b, lines = { 0, 0 }, instruction = "upper" })
+      assert.truthy(mock.wait(function()
+        return #done == i
+      end))
+      assert.equal("failed", done[i].result)
+      assert.truthy(vim.fn.bufnr("slop://edit/output-" .. id) > 0)
+      assert.same({ "keep" }, lines(b))
+      assert.same({}, diff.list(b))
+    end
   end)
 
   it("decides permissions on the whole tool call the agent announced", function()

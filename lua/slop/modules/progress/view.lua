@@ -7,6 +7,7 @@ local M = {}
 
 local api = vim.api
 local store = require("slop.modules.progress.store")
+local spinner = require("slop.core.ui.spinner")
 local fn = vim.fn
 
 local cfg ---@type table
@@ -17,6 +18,7 @@ local state = {
   ticker = nil, ---@type slop.Spinner?
   queued = false,
   drawn = nil, ---@type string?  last buffer content (skip identical redraws)
+  clipped = {}, ---@type table<string, table<integer, string>>  previous frame only, by text and cell budget
   sweep = nil, ---@type fun(): boolean?
   restyle = false, -- the window's config and options have to be applied again (new window, new config)
 }
@@ -59,7 +61,7 @@ end
 ---@return slop.Spinner
 local function ticker()
   if not state.ticker then
-    state.ticker = require("slop.core.ui.spinner").new({
+    state.ticker = spinner.new({
       style = cfg.spinner or nil,
       interval = cfg.interval,
       on_tick = function()
@@ -75,21 +77,18 @@ end
 
 -- Lines -------------------------------------------------------------------------------------------
 
----@param s string
----@param width integer
----@return string
-local function truncate(s, width)
-  if fn.strdisplaywidth(s) <= width then
-    return s
+--- A new spinner frame usually needs the same text. Retain only strings used by this frame.
+---@return fun(text: string, width: integer): string
+local function frame_clipper()
+  local previous = state.ambiwidth == vim.o.ambiwidth and state.clipped or {}
+  local current = {}
+  state.ambiwidth, state.clipped = vim.o.ambiwidth, current
+  return function(text, width)
+    local cuts = current[text] or {}
+    current[text] = cuts
+    cuts[width] = cuts[width] or (previous[text] and previous[text][width]) or spinner.truncate(text, width)
+    return cuts[width]
   end
-  if width <= 1 then
-    return width == 1 and "…" or ""
-  end
-  local n = fn.strchars(s)
-  while n > 0 and fn.strdisplaywidth(fn.strcharpart(s, 0, n)) > width - 1 do
-    n = n - 1
-  end
-  return fn.strcharpart(s, 0, n) .. "…"
 end
 
 ---@param item slop.progress.Item
@@ -109,9 +108,15 @@ end
 ---@param item slop.progress.Item
 ---@param frame string
 ---@param width integer
+---@param truncate? fun(text: string, width: integer): string
 ---@return slop.progress.Chunk[]
-function M.item_chunks(item, frame, width)
+function M.item_chunks(item, frame, width, truncate)
+  truncate = truncate or spinner.truncate
   local icon, icon_hl = M.icon(item, frame)
+  local room = width - fn.strdisplaywidth(icon) - 1
+  if room < 1 then
+    return { { truncate(icon, width), icon_hl } }
+  end
   local msg = item.message or ""
   local title = item.title or ""
   if title == msg then
@@ -119,18 +124,28 @@ function M.item_chunks(item, frame, width)
   end
   local pct = ""
   if item.status == "running" and item.percent then
-    pct = ("%s(%d%%)"):format(msg ~= "" and " " or "", item.percent)
+    local label = ("(%d%%)"):format(item.percent)
+    if #label <= room then
+      if room < #label + 2 then
+        msg = ""
+      end
+      pct = msg ~= "" and " " .. label or label
+      room = room - #pct
+    end
   end
-  local mark = (msg ~= "" or pct ~= "" or title ~= "") and " " .. icon or icon -- icon only: no separator
   local sep = (msg ~= "" or pct ~= "") and title ~= "" and "  " or ""
-  local room = width - fn.strdisplaywidth(mark) - fn.strdisplaywidth(pct) - #sep
   if title ~= "" then
-    local keep = msg ~= "" and math.min(fn.strdisplaywidth(msg), math.ceil(room / 2)) or 0
-    title = truncate(title, math.max(1, room - keep))
+    local half = math.max(0, math.ceil((room - #sep) / 2))
+    local keep = truncate(msg, half) == msg and fn.strdisplaywidth(msg) or half
+    title = truncate(title, room - #sep - keep)
+    if title ~= "" then
+      room = room - #sep - fn.strdisplaywidth(title)
+    end
   end
   local out = {} ---@type slop.progress.Chunk[]
+  msg = truncate(msg, room)
   if msg ~= "" then
-    out[#out + 1] = { truncate(msg, math.max(1, room - fn.strdisplaywidth(title))), "SlopProgressMessage" }
+    out[#out + 1] = { msg, "SlopProgressMessage" }
   end
   if pct ~= "" then
     out[#out + 1] = { pct, "SlopProgressPercent" }
@@ -138,7 +153,7 @@ function M.item_chunks(item, frame, width)
   if title ~= "" then
     out[#out + 1] = { sep .. title, "SlopProgressTitle" }
   end
-  out[#out + 1] = { mark, icon_hl }
+  out[#out + 1] = { #out > 0 and " " .. icon or icon, icon_hl }
   return out
 end
 
@@ -171,12 +186,13 @@ function M.lines(items, frame)
     g[#g + 1] = item
   end
   local width = max_width(math.huge)
+  local truncate = frame_clipper()
   local lines = {}
   for _, name in ipairs(order) do
     lines[#lines + 1] = { { truncate(name, width), "SlopProgressGroup" } }
     local list = groups[name]
     for i = math.max(1, #list - cfg.max_items + 1), #list do
-      lines[#lines + 1] = M.item_chunks(list[i], frame, width)
+      lines[#lines + 1] = M.item_chunks(list[i], frame, width, truncate)
     end
   end
   return lines
@@ -227,27 +243,27 @@ end
 ---@return integer
 local function buffer()
   local buf = state.buf
-  if buf and api.nvim_buf_is_valid(buf) then
-    -- ":bdelete" (":%bd|e#") keeps a buffer valid but unloads it and resets its options: drawn into again it would
-    -- be a normal, modified "[No Name]" buffer that makes :q fail (E37 / E162)
-    if api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "nofile" then
-      return buf
-    end
-    pcall(api.nvim_buf_delete, buf, { force = true })
+  if M.buf() then
+    return buf
+  end
+  -- :bdelete leaves an unloaded entry. :buffer <nr> can revive it as an ordinary file with unsaved edits.
+  if buf and api.nvim_buf_is_valid(buf) and not api.nvim_buf_is_loaded(buf) and api.nvim_buf_get_name(buf) == "" then
+    pcall(api.nvim_buf_delete, buf, {})
   end
   buf = api.nvim_create_buf(false, true)
+  vim.b[buf].slop_progress = true
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].undolevels = -1
   vim.bo[buf].filetype = "slopprogress"
   state.buf, state.drawn = buf, nil
-  return buf
+  return assert(M.buf(), "progress buffer replaced")
 end
 
 --- Close the window. False when it could not be closed right now (textlock).
 ---@return boolean
 function M.close()
-  local win = state.win
-  if win and api.nvim_win_is_valid(win) and not pcall(api.nvim_win_close, win, true) then
+  local win = M.win()
+  if win and not pcall(api.nvim_win_close, win, false) then
     return false
   end
   state.win = nil
@@ -295,15 +311,12 @@ local function draw(lines)
     end
     state.drawn = drawn
   end
-  local win = state.win
-  if win and api.nvim_win_is_valid(win) then
-    -- on another tabpage, or showing something else (its buffer had to be replaced): a new window
-    if api.nvim_win_get_tabpage(win) ~= api.nvim_get_current_tabpage() or api.nvim_win_get_buf(win) ~= buf then
-      assert(M.close(), "progress window busy")
-      win = nil
-    end
+  local win = M.win()
+  if win and api.nvim_win_get_tabpage(win) ~= api.nvim_get_current_tabpage() then
+    assert(M.close(), "progress window busy")
+    win = nil
   end
-  if win and api.nvim_win_is_valid(win) then
+  if win then
     local cur = api.nvim_win_get_config(win)
     local moved = cur.width ~= conf.width or cur.height ~= conf.height or cur.row ~= conf.row or cur.col ~= conf.col
     if moved or state.restyle then
@@ -344,6 +357,7 @@ function M.render()
   store.prune()
   local items = store.items()
   if #items == 0 then
+    state.clipped = {}
     if state.ticker then
       state.ticker:stop()
     end
@@ -357,6 +371,7 @@ function M.render()
     t:start()
   end
   if not state.visible then
+    state.clipped = {}
     if not M.close() then
       retry()
     end
@@ -395,12 +410,31 @@ end
 
 ---@return integer? win
 function M.win()
-  return state.win and api.nvim_win_is_valid(state.win) and state.win or nil
+  local win = state.win
+  if
+    win
+    and api.nvim_win_is_valid(win)
+    and api.nvim_win_get_buf(win) == M.buf()
+    and api.nvim_win_get_config(win).relative ~= ""
+  then
+    return win
+  end
+  return nil
 end
 
 ---@return integer? buf
 function M.buf()
-  return state.buf and api.nvim_buf_is_valid(state.buf) and state.buf or nil
+  local buf = state.buf
+  if
+    buf
+    and api.nvim_buf_is_loaded(buf)
+    and vim.b[buf].slop_progress
+    and vim.bo[buf].buftype == "nofile"
+    and api.nvim_buf_get_name(buf) == ""
+  then
+    return buf
+  end
+  return nil
 end
 
 ---@return boolean
@@ -461,9 +495,11 @@ function M.stop()
     state.ticker = nil
   end
   M.close()
-  if state.buf and api.nvim_buf_is_valid(state.buf) then
-    pcall(api.nvim_buf_delete, state.buf, { force = true })
+  local buf = M.buf()
+  if buf then
+    pcall(api.nvim_buf_delete, buf, {})
   end
+  state.clipped = {}
   state.buf, state.visible, state.drawn, state.restyle, cfg = nil, true, nil, false, nil
 end
 

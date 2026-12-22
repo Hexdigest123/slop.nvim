@@ -5,8 +5,7 @@
 ---   project.dir("commit.md")           -> "<root>/.nvim/commit.md" (not created)
 ---   project.file("rules.md")           -> path if it exists, else nil
 ---   project.state("rest", "cookies.txt") -> "<root>/.nvim/state/rest/cookies.txt"
----        (creates .nvim/state/rest/ lazily and keeps "state/" in .nvim/.gitignore; never through a symlinked
----        state/ or state/<module>)
+---        (creates .nvim/state/rest/ lazily and ignores generated files via .nvim/state/.gitignore)
 ---   project.read_json(path) / project.write_json(path, data)  (atomic: temp file + rename)
 ---@class slop.project
 local M = {}
@@ -79,7 +78,7 @@ end
 function M.root(buf)
   buf = (buf == nil or buf == 0) and vim.api.nvim_get_current_buf() or buf
   local root, path
-  if vim.api.nvim_buf_is_valid(buf) then
+  if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype ~= "help" then
     path = buf_path(vim.api.nvim_buf_get_name(buf))
     -- a relative name counts only for a normal buffer (the name of a special buffer is no file name unless it
     -- looks like one), and not when the cwd is gone: vim.fs.root() resolves it against the cwd and asserts then
@@ -118,16 +117,60 @@ function M.dir(...)
   if type(args[1]) == "table" then
     opts = table.remove(args, 1)
   end
-  return vim.fs.joinpath(resolve_root(opts), cfg().dir, unpack(args))
+  local path = vim.fs.joinpath(resolve_root(opts), cfg().dir, unpack(args))
+  return vim.fs.normalize(path, { expand_env = false })
 end
 
---- `<root>/.nvim/<name>` if it exists (hand-written project files like commit.md, rules.md).
+-- A checkout can supply links at any component, including the first directory
+-- of a nested project.dir. The root itself may have been opened through a link.
+local function checked_subdir(root, dir)
+  if type(dir) ~= "string" or dir == "" or dir:match("^[/\\]") or dir:match("^%a:") or dir:find("%z") then
+    return nil, "expected a relative project directory"
+  end
+  local path = root
+  for part in dir:gmatch("[^/\\]+") do
+    if part == ".." then
+      return nil, "project directory cannot contain '..'"
+    elseif part ~= "." then
+      path = vim.fs.joinpath(path, part)
+      local st, err, code = uv.fs_lstat(path)
+      if st and st.type ~= "directory" then
+        local kind = st.type == "link" and "a symbolic link" or ("a " .. st.type)
+        return nil, ("%s is %s, not a directory"):format(path, kind)
+      elseif not st and code ~= "ENOENT" then
+        return nil, err
+      end
+    end
+  end
+  return path
+end
+
+--- Validate project.dir before reading or creating project-local files.
+---@param opts? slop.project.Opts
+---@return string? dir, string? err
+function M.checked_dir(opts)
+  return checked_subdir(resolve_root(opts), cfg().dir)
+end
+
+--- A regular file below the project directory, with no links along the way.
 ---@param name string
 ---@param opts? slop.project.Opts
 ---@return string?
 function M.file(name, opts)
-  local p = M.dir(opts or {}, name)
-  return uv.fs_stat(p) and p or nil
+  local dir = M.checked_dir(opts)
+  if not dir or type(name) ~= "string" or name:find("%z") or name:match("^[/\\]") or name:match("^%a:") then
+    return
+  end
+  local parent, file = name:match("^(.*[/\\])([^/\\]+)$")
+  if parent then
+    dir = checked_subdir(dir, parent)
+  end
+  if not dir then
+    return
+  end
+  local path = vim.fs.joinpath(dir, file or name)
+  local st = uv.fs_lstat(path)
+  return st and st.type == "file" and path or nil
 end
 
 ---@param path string
@@ -140,54 +183,37 @@ local function mkdirp(path)
   return true
 end
 
---- .gitignore patterns (of `.nvim/.gitignore`) that cover the `state/` folder.
-local IGNORES_STATE = {
-  ["state"] = true,
-  ["state/"] = true,
-  ["/state"] = true,
-  ["/state/"] = true,
-  ["state/*"] = true,
-  ["state/**"] = true,
-  ["/state/*"] = true,
-  ["/state/**"] = true,
-  ["*"] = true,
-  ["/*"] = true,
-  ["**"] = true,
-  ["**/*"] = true,
-}
-
---- Keep `state/` ignored by `<nvim_dir>/.gitignore` (the last matching line decides, like in git: a later
---- `!state/` un-ignores it again).
-local function ensure_gitignore(nvim_dir)
-  local gi = vim.fs.joinpath(nvim_dir, ".gitignore")
-  local st = uv.fs_lstat(gi)
-  if not st or st.type == "link" then
-    -- A link is replaced by a file of its own, never read: git does not follow a .gitignore that is a symbolic
-    -- link, and a cloned repository may ship it as a link to a private file of the user, whose text would end up
-    -- in a file that gets committed.
-    M.write_file(gi, "state/\n")
-    return
+-- Keep the ignore file inside generated state so it also ignores itself.
+-- An untracked parent .gitignore would be removed by `git stash -u` and
+-- recreating it before `stash pop` would block restoration of the stash.
+local function ensure_gitignore(state_dir)
+  local path = vim.fs.joinpath(state_dir, ".gitignore")
+  local st, err, code = uv.fs_lstat(path)
+  if not st and code ~= "ENOENT" then
+    error(err, 0)
   end
-  local text = st.type == "file" and M.read_file(gi) or nil
-  if text == nil then
-    return -- (a directory, not readable: left alone)
-  end
-  local ignored = false
-  for line in text:gmatch("[^\n]+") do
-    local l = vim.trim(line)
-    if IGNORES_STATE[l] then
-      ignored = true
-    elseif l:sub(1, 1) == "!" and IGNORES_STATE[l:sub(2)] then
-      ignored = false
+  local text = ""
+  if st and st.type == "file" then
+    text, err = M.read_file(path)
+    if not text then
+      error(err, 0)
     end
+    if text:match("^%*%s*$") or text:match("\n%*%s*$") then
+      return
+    end
+  elseif st and st.type ~= "link" then
+    error("expected a regular file at " .. path, 0)
   end
-  if not ignored then
-    M.write_file(gi, text .. ((text == "" or text:sub(-1) == "\n") and "" or "\n") .. "state/\n")
+  -- write_file replaces a link without reading or writing its target.
+  local ok
+  ok, err = M.write_file(path, text .. ((text == "" or text:sub(-1) == "\n") and "" or "\n") .. "*\n")
+  if not ok then
+    error(err, 0)
   end
 end
 
 --- Path of a generated state file `<root>/.nvim/state/<module>/<file>` (or the module dir when `file` is nil).
---- Creates the directory lazily and keeps `state/` in `.nvim/.gitignore` (also when the folder was there already:
+--- Creates the directory lazily and keeps `*` in `.nvim/state/.gitignore` (also when the folder was there already:
 --- what slop generates, e.g. request history, must not end up in a commit). Raises when the directory cannot be
 --- used: it cannot be created, or `state/` or `state/<module>` is a symbolic link (a cloned repository may ship
 --- them as links to the user's own directories; state is only written into real directories of the project).
@@ -196,22 +222,28 @@ end
 ---@param opts? slop.project.Opts
 ---@return string path
 function M.state(module, file, opts)
-  local nvim_dir = M.dir(opts or {})
-  local state_dir = vim.fs.joinpath(nvim_dir, "state")
-  local mod_dir = vim.fs.joinpath(state_dir, module)
-  for _, dir in ipairs({ state_dir, mod_dir }) do
-    local st = uv.fs_lstat(dir)
-    if st and st.type ~= "directory" then
-      error(("%s is %s, not a directory"):format(dir, st.type == "link" and "a symbolic link" or ("a " .. st.type)), 0)
-    end
+  local dir, err = M.checked_dir(opts)
+  if not dir then
+    error(err, 0)
+  end
+  if type(module) ~= "string" or not module:match("^[%w_%.%-]+$") or module == "." or module == ".." then
+    error("invalid state module name", 0)
+  end
+  if file and (file == "." or file == ".." or file:find("[/\\%z]")) then
+    error("invalid state filename", 0)
+  end
+  local state_dir = vim.fs.joinpath(dir, "state")
+  local mod_dir, why = checked_subdir(dir, "state/" .. module)
+  if not mod_dir then
+    error(why, 0)
   end
   if not uv.fs_stat(mod_dir) then
-    local ok, err = mkdirp(mod_dir)
+    local ok, mkdir_err = mkdirp(mod_dir)
     if not ok then
-      error(err, 0)
+      error(mkdir_err, 0)
     end
   end
-  ensure_gitignore(nvim_dir)
+  ensure_gitignore(state_dir)
   return file and vim.fs.joinpath(mod_dir, file) or mod_dir
 end
 

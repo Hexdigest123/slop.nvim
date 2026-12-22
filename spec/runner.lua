@@ -34,6 +34,7 @@ local function run_child(file)
 
   local root_suite = { name = "", children = {}, before = {}, after = {} }
   local current = root_suite
+  local running_case
 
   _G.describe = function(name, fn)
     local suite = { name = name, children = {}, before = {}, after = {}, parent = current }
@@ -55,6 +56,12 @@ local function run_child(file)
     table.insert(current.children, { name = name, fn = fn })
   end
   _G.pending = function(name)
+    if running_case then
+      -- `return pending("no parser")` inside it() skips this case. Registering
+      -- a new case here counted the skipped test as both passed and pending.
+      running_case.skip = name or "skipped"
+      return
+    end
     table.insert(current.children, { name = name, pending = true })
   end
   _G.before_each = function(fn)
@@ -195,12 +202,13 @@ local function run_child(file)
         io.write(("  - %s (pending)\n"):format(table.concat(full, " › ")))
       else
         local tok, terr = true, nil
+        running_case = child
         for _, f in ipairs(chain(suite, "before")) do
-          if tok then
+          if tok and not child.skip then
             tok, terr = xpcall(f, debug.traceback)
           end
         end
-        if tok then
+        if tok and not child.skip then
           tok, terr = xpcall(child.fn, debug.traceback)
         end
         for _, f in ipairs(chain(suite, "after")) do
@@ -209,7 +217,11 @@ local function run_child(file)
             tok, terr = false, aerr
           end
         end
-        if tok then
+        running_case = nil
+        if tok and child.skip then
+          results.pending = results.pending + 1
+          io.write(("  - %s: %s (pending)\n"):format(table.concat(full, " › "), child.skip))
+        elseif tok then
           results.passed = results.passed + 1
           io.write(("  ✓ %s\n"):format(table.concat(full, " › ")))
         else

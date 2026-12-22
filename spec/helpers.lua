@@ -39,6 +39,11 @@ function M.source_plugin()
   vim.cmd.source(M.root .. "/plugin/slop.lua")
 end
 
+--- Explicit route for specs that replace the AI transport. No credentials or external endpoint.
+function M.mock_api()
+  return { provider = "api", api = { url = "http://127.0.0.1:9", model = "mock", api_key = false } }
+end
+
 --- Fresh temp directory (removed by the runner when the child exits).
 ---@param name? string
 ---@return string
@@ -113,6 +118,22 @@ function M.nvim(lua, opts)
   vim.list_extend(cmd, { "-c", run })
   local res = vim.system(cmd, { text = true }):wait(30000)
   return (res.stdout or "") .. (res.stderr or ""), res.code
+end
+
+--- Read the completed report. Since 0.13 :checkhealth can return while its
+--- buffer still contains a progress message. The AI service is the last section.
+function M.checkhealth(before)
+  return M.nvim((before or "") .. [[
+
+vim.cmd("checkhealth slop")
+local function report()
+  return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+end
+assert(vim.wait(5000, function()
+  return report():find("slop: service ai", 1, true) ~= nil
+end, 10), "timeout waiting for :checkhealth slop")
+io.stdout:write(report())
+]])
 end
 
 return M

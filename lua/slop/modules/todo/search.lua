@@ -1,10 +1,11 @@
 --- todo: project-wide search (rg, else git grep, else an async Lua walk). Every backend only pre-filters
---- lines with the same regex; the Lua matcher (keywords.match) then extracts the hits. All backends skip the
+--- lines with the same regex; the Lua matcher (keywords.scan) then extracts the hits. All backends skip the
 --- same files where they can: ignored ones (git), hidden entries, node_modules, files over 1 MiB, binary files
 --- (see :h slop-todo-search for what still differs).
 local M = {}
 
 local uv = vim.uv
+local keywords = require("slop.modules.todo.keywords")
 
 ---@class slop.todo.Result
 ---@field path string      absolute path
@@ -18,6 +19,8 @@ local uv = vim.uv
 
 ---@class slop.todo.SearchOpts
 ---@field keywords? string[]                 group names / aliases (nil = all)
+---@field author? string                     exact, case-sensitive author inside parentheses
+---@field changed? boolean                   only changed and untracked files in this Git worktree
 ---@field root? string                       default: core.project root of the current buffer
 ---@field backend? "auto"|"rg"|"git"|"lua"   default: config search.backend
 
@@ -95,19 +98,21 @@ end
 ---@param lnum integer
 ---@param line string
 ---@param words table<string, slop.todo.Group>
-local function add(out, path, lnum, line, words)
-  for _, m in ipairs(require("slop.modules.todo.keywords").match(line, words)) do
-    out[#out + 1] = {
-      path = path,
-      lnum = lnum,
-      col = m.col + 1,
-      line = line,
-      keyword = m.keyword,
-      group = m.group.name,
-      author = m.author,
-      message = m.message,
-    }
-  end
+---@param author? string
+local function add(out, path, lnum, line, words, author)
+  keywords.scan(line, words, function(start, after, word, group, who)
+    if not author or author == who then
+      out[#out + 1] = keywords.with_message({
+        path = path,
+        lnum = lnum,
+        col = start,
+        line = line,
+        keyword = word,
+        group = group.name,
+        author = who,
+      }, line, after)
+    end
+  end)
 end
 
 ---@param a slop.todo.Result
@@ -122,7 +127,8 @@ end
 --- Collects results per file and hands them out sorted by path, line, column. Every backend reports a file's lines
 --- in order, so sorting the files is enough (one table.sort() over 50 000 results blocks for a few 100 ms).
 ---@param words table<string, slop.todo.Group>
-local function collector(words)
+---@param author? string
+local function collector(words, author)
   local files = {} ---@type table<string, {list: slop.todo.Result[], last: integer, sorted: boolean}>
   local paths = {} ---@type string[]
   local C = {}
@@ -140,7 +146,7 @@ local function collector(words)
       f.sorted = false
     end
     f.last = lnum
-    add(f.list, path, lnum, line, words)
+    add(f.list, path, lnum, line, words, author)
   end
 
   ---@return slop.todo.Result[]
@@ -183,29 +189,50 @@ local function record_path(root, raw)
   end
 end
 
+--- Apply per-file filters before allocating matches. git grep has no size limit, so a single excluded
+--- bundle could otherwise produce hundreds of thousands of results that are immediately discarded.
+local function include_path(root, path, backend, changed)
+  local rel = M.relative(root, path)
+  if changed and not changed[rel] then
+    return false
+  end
+  if backend == "git" then
+    local stat = uv.fs_stat(path)
+    return not skipped(rel or path) and (not stat or stat.size <= MAX_FILE)
+  end
+  return true
+end
+
 --- Parser of NUL-separated grep output: `path\0lnum:text` (rg --null) or `path\0lnum\0text` (git grep -z), one
 --- record per line. Returns a function that parses up to `budget_ms` (nil: everything) and says whether it is done.
 ---@param stdout string
 ---@param root string
 ---@param words table<string, slop.todo.Group>
+---@param author? string
+---@param changed? table<string, boolean>  relative paths from Git
+---@param backend? "rg"|"git"
 ---@return fun(budget_ms?: number): boolean done, fun(): slop.todo.Result[] results
-local function parser(stdout, root, words)
+local function parser(stdout, root, words, author, changed, backend)
   -- not line by line: a file name may contain a line break
   local records = stdout:gmatch("([^%z]-)%z(%d+)[:%z]([^\n]*)\n?")
-  local found = collector(words)
-  local resolved = {} ---@type table<string, string>  name as printed -> path
+  local found = collector(words, author)
+  local resolved = {} ---@type table<string, string|false>  name as printed -> path, false if excluded
   local function step(budget_ms)
     local deadline = budget_ms and uv.hrtime() + budget_ms * 1e6
-    local n = 0
     for raw, lnum, text in records do
       local path = resolved[raw]
-      if not path then
+      if path == nil then
         path = record_path(root, raw)
+        if not include_path(root, path, backend, changed) then
+          path = false
+        end
         resolved[raw] = path
       end
-      found.add(path, tonumber(lnum) --[[@as integer]], (text:gsub("\r$", "")))
-      n = n + 1
-      if deadline and n % 32 == 0 and uv.hrtime() >= deadline then
+      if path then
+        found.add(path, tonumber(lnum) --[[@as integer]], (text:gsub("\r$", "")))
+      end
+      -- One record can be a whole minified file. Yield before starting another expensive match.
+      if deadline and uv.hrtime() >= deadline then
         return false
       end
     end
@@ -231,11 +258,11 @@ end
 ---@param args string[]  extra rg arguments (config search.args)
 ---@return string[]
 function M.cmd(backend, words, args)
-  local rg, ere = require("slop.modules.todo.keywords").patterns(words)
+  local rg, ere = keywords.patterns(words)
   if backend == "rg" then
     -- --no-config: a RIPGREP_CONFIG_PATH with --column/--trim/--max-columns would change the parsed output
     local cmd = { "rg", "--no-config", "--color=never", "--no-heading", "--with-filename", "--line-number" }
-    vim.list_extend(cmd, { "--null", "--max-filesize=" .. MAX_FILE, "--glob=!node_modules" })
+    vim.list_extend(cmd, { "--null", "--no-messages", "--max-filesize=" .. MAX_FILE, "--glob=!node_modules" })
     vim.list_extend(cmd, args or {})
     vim.list_extend(cmd, { "-e", rg, "--", "." })
     return cmd
@@ -243,21 +270,6 @@ function M.cmd(backend, words, args)
   -- grep.column / grep.fullName in the user's git config would change the parsed output too
   local git = { "git", "-c", "grep.column=false", "-c", "grep.fullName=false", "grep", "--untracked", "-I", "-n" }
   return vim.list_extend(git, { "-z", "--no-color", "-E", "-e", ere })
-end
-
---- git grep has no hidden / node_modules / size rules: drop what rg and the Lua walk skip.
----@param results slop.todo.Result[]
----@param root string
----@return slop.todo.Result[]
-local function filter(results, root)
-  local drop = {} ---@type table<string, boolean>
-  return vim.tbl_filter(function(r)
-    if drop[r.path] == nil then
-      local stat = uv.fs_stat(r.path)
-      drop[r.path] = skipped(M.relative(root, r.path) or r.path) or (stat ~= nil and stat.size > MAX_FILE)
-    end
-    return not drop[r.path]
-  end, results)
 end
 
 --- Files git searches (tracked + untracked, minus ignored), relative to `root`; nil outside a repository.
@@ -273,6 +285,10 @@ local function git_files(root, job, cb)
   local cmd = { "git", "ls-files", "--cached", "--others", "--exclude-standard", "-z" }
   local ok, proc = pcall(vim.system, cmd, { cwd = root }, function(res)
     vim.schedule(function()
+      job.proc = nil
+      if job.cancelled then
+        return
+      end
       if res.code ~= 0 then
         return cb(nil)
       end
@@ -294,6 +310,68 @@ local function git_files(root, job, cb)
   end
 end
 
+M.NO_WORKTREE = "changed requires a Git worktree"
+
+--- Porcelain paths are relative to the repository even when the search starts in a subdirectory.
+--- Keep Git output binary: names can include CR/LF. --no-renames gives one path per record; a rename's
+--- deleted side cannot match a file on disk. Never interpolate a path into a command or a glob.
+---@param root string
+---@param job slop.todo.Search
+---@param cb fun(paths?: table<string, boolean>, err?: string)
+local function changed_files(root, job, cb)
+  local function git(args, next_step)
+    local opts = { cwd = root, env = { GIT_OPTIONAL_LOCKS = "0", LC_ALL = "C" } }
+    local on_result = vim.schedule_wrap(function(res)
+      job.proc = nil
+      if job.cancelled then
+        return
+      end
+      if res.code ~= 0 then
+        local err = vim.trim(res.stderr or "")
+        if err:find("not a git repository", 1, true) or err:find("must be run in a work tree", 1, true) then
+          return cb(nil, M.NO_WORKTREE)
+        end
+        return cb(nil, "git " .. args[2] .. " failed: " .. err)
+      end
+      next_step(res.stdout or "")
+    end)
+    local ok, proc = pcall(vim.system, args, opts, on_result)
+    if ok then
+      job.proc = proc
+    else
+      vim.schedule(function()
+        if not job.cancelled then
+          cb(nil, "changed requires Git: " .. tostring(proc))
+        end
+      end)
+    end
+  end
+  git({ "git", "rev-parse", "--show-prefix" }, function(output)
+    local prefix = output:gsub("\r?\n$", "")
+    local cmd = { "git", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--", "." }
+    git(cmd, function(data)
+      local paths, records = {}, data:gmatch("([^%z]+)%z")
+      local function step()
+        if job.cancelled then
+          return
+        end
+        local deadline = uv.hrtime() + LUA_BUDGET_MS * 1e6
+        for record in records do
+          if record:sub(4, 3 + #prefix) == prefix then
+            paths[record:sub(4 + #prefix)] = true
+          end
+          if uv.hrtime() >= deadline then
+            vim.defer_fn(step, 1)
+            return
+          end
+        end
+        cb(paths)
+      end
+      step()
+    end)
+  end)
+end
+
 --- Async Lua walk of `root` (hidden entries and node_modules skipped, binary and > 1 MiB files skipped),
 --- a time-sliced batch per main-loop tick. Inside a git repository only the files git lists are read, so
 --- ignored files are skipped like with rg / git grep.
@@ -301,8 +379,10 @@ end
 ---@param words table<string, slop.todo.Group>
 ---@param job slop.todo.Search
 ---@param cb fun(results: slop.todo.Result[])
-local function walk(root, words, job, cb)
-  local found = collector(words)
+---@param author? string
+---@param changed? table<string, boolean>
+local function walk(root, words, job, cb, author, changed)
+  local found = collector(words, author)
   local quick = {}
   for w in pairs(words) do
     quick[#quick + 1] = w
@@ -343,9 +423,15 @@ local function walk(root, words, job, cb)
       end
     end
   end
-  git_files(root, job, function(files)
+  local function start(files)
     local iter
-    if files then
+    if changed then
+      local rel
+      iter = function()
+        rel = next(changed, rel)
+        return rel, "file"
+      end
+    elseif files then
       local i = 0
       iter = function()
         i = i + 1
@@ -373,73 +459,53 @@ local function walk(root, words, job, cb)
           scan(rel)
         end
       end
-      vim.schedule(step)
+      vim.defer_fn(step, 1)
     end
     step()
-  end)
+  end
+  if changed then
+    start()
+  else
+    git_files(root, job, start)
+  end
 end
 
---- Search the project for todos (async). `cb` runs on the main loop with sorted results (+ error message), unless
---- the search was cancelled (`cancel()` of the returned handle) before.
----@param opts slop.todo.SearchOpts
----@param words table<string, slop.todo.Group>
----@param cb fun(results: slop.todo.Result[], err?: string)
----@return slop.todo.Search
-function M.run(opts, words, cb)
-  local cfg = require("slop.config").get("todo")
-  local root = M.root(opts.root)
-  local backend = M.backend(opts.backend or cfg.search.backend, root)
-  local job = { cancelled = false } ---@type slop.todo.Search
-  function job.cancel()
-    job.cancelled = true
-    if job.proc then
-      -- rg over a big tree (a root that fell back to $HOME) runs on for minutes, for results nobody waits for
-      pcall(job.proc.kill, job.proc, "sigterm")
-    end
-  end
-  local function done(results, err)
-    if not job.cancelled then
-      cb(results, err)
-    end
-  end
-  if next(words) == nil then
-    vim.schedule(function()
-      done({})
-    end)
-    return job
-  end
-  if backend == "lua" then
-    walk(root, words, job, done)
-    return job
-  end
-  local cmd = M.cmd(backend, words, cfg.search.args)
+local function grep(root, backend, args, words, job, done, author, changed)
+  local cmd = M.cmd(backend, words, args)
   -- LC_ALL=C: git's [:alnum:] is locale-aware ("éTODO:" would not match), keywords.match's %w is not
   local env = backend == "git" and { LC_ALL = "C" } or nil
-  local ok, proc = pcall(vim.system, cmd, { cwd = root, text = true, env = env }, function(res)
+  local ok, proc = pcall(vim.system, cmd, { cwd = root, env = env }, function(res)
     vim.schedule(function()
       if job.cancelled then
         return
       end
       job.proc = nil
-      local step, results = parser(res.stdout or "", root, words)
+      local step, results = parser(res.stdout or "", root, words, author, changed, backend)
       -- a slice per main-loop tick: tens of thousands of matches take a few 100 ms to parse
       local function parse()
         if job.cancelled then
           return
         end
         if not step(LUA_BUDGET_MS) then
-          return vim.schedule(parse)
+          -- A timer lets libuv service other work between slices even if Neovim drains its schedule queue.
+          vim.defer_fn(parse, 1)
+          return
         end
         local list = results()
         -- rg: 1 = no match, 2 = error (partial output still counts); git grep: 1 = no match, 128 = not a repo
         if #list == 0 and res.code ~= 0 and res.code ~= 1 then
           if backend == "git" then
-            return walk(root, words, job, done)
+            return walk(root, words, job, done, author, changed)
           end
           local msg = vim.trim(res.stderr or "")
+          -- --no-messages suppresses traversal errors (e.g. an unreadable subdirectory) but rg can
+          -- still exit 2. A bad regex, glob or flag emits a diagnostic even with --no-messages.
+          if res.code == 2 and msg == "" then
+            return done({})
+          end
           return done({}, ("%s failed (exit %d)%s"):format(cmd[1], res.code, msg ~= "" and ": " .. msg or ""))
         end
-        done(backend == "git" and filter(list, root) or list)
+        done(list)
       end
       parse()
     end)
@@ -450,6 +516,48 @@ function M.run(opts, words, cb)
     vim.schedule(function()
       done({}, tostring(proc))
     end)
+  end
+end
+
+--- Search the project for todos (async). `cb` runs on the main loop with sorted results (+ error message), unless
+--- the search was cancelled (`cancel()` of the returned handle) before.
+---@param opts slop.todo.SearchOpts
+---@param words table<string, slop.todo.Group>
+---@param cb fun(results: slop.todo.Result[], err?: string)
+---@param config? table  last valid search settings
+---@return slop.todo.Search
+function M.run(opts, words, cb, config)
+  config = config or require("slop.config").get("todo").search
+  local root = M.root(opts.root)
+  local backend = M.backend(opts.backend or config.backend, root)
+  local job = { cancelled = false } ---@type slop.todo.Search
+  function job.cancel()
+    job.cancelled = true
+    if job.proc then
+      pcall(job.proc.kill, job.proc, "sigterm")
+    end
+  end
+  local function done(results, err)
+    if not job.cancelled then
+      cb(results, err)
+    end
+  end
+  local function start(changed, err)
+    if err or (changed and not next(changed)) then
+      return done({}, err)
+    elseif backend == "lua" then
+      return walk(root, words, job, done, opts.author, changed)
+    end
+    grep(root, backend, config.args, words, job, done, opts.author, changed)
+  end
+  if next(words) == nil then
+    vim.schedule(function()
+      done({})
+    end)
+  elseif opts.changed then
+    changed_files(root, job, start)
+  else
+    start()
   end
   return job
 end

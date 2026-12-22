@@ -257,10 +257,10 @@ local function redact_values(lines, ph)
   local out = {}
   for i, l in ipairs(lines) do
     local indent, body = l:match("^(%s*)(.-)%s*$")
-    if body == "" or body == ph or l:find(STRUCT) or l:find(ARMOUR) or body == "---" or body == "..." then
+    -- Include [section] / [[table]], excluding arrays with quoted or comma-separated values.
+    local section = body:find("^%[%[?[%w_][^%[%],]*%]%]?$")
+    if body == ph or l:find(STRUCT) or l:find(ARMOUR) or body == "---" or body == "..." or section then
       out[i] = l
-    elseif body:find("^%[%[?[%w_][^%[%],]*%]%]?$") then
-      out[i] = l -- [section] / [[table]] (a JSON array on one line has quotes or commas)
     else
       -- what may stand before a key: a comment leader, YAML list dashes, `export`, an opening bracket
       local lead, rest = body:match("^([#;/%-%s{%[,]*)(.*)$")

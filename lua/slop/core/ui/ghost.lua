@@ -462,10 +462,11 @@ end
 function M.accept(buf)
   buf = resolve(buf)
   local st = M.get(buf)
-  return st ~= nil and accept_len(buf, #st.text, "all", function()
-    local now = M.get(buf)
-    return now ~= nil and accept_len(buf, #now.text, "all")
-  end)
+  return st ~= nil
+    and accept_len(buf, #st.text, "all", function()
+      local now = M.get(buf)
+      return now ~= nil and accept_len(buf, #now.text, "all")
+    end)
 end
 
 ---@param buf? integer
@@ -473,10 +474,11 @@ end
 function M.accept_word(buf)
   buf = resolve(buf)
   local st = M.get(buf)
-  return st ~= nil and accept_len(buf, M.split_len(st.text, "word"), "word", function()
-    local now = M.get(buf)
-    return now ~= nil and accept_len(buf, M.split_len(now.text, "word"), "word")
-  end)
+  return st ~= nil
+    and accept_len(buf, M.split_len(st.text, "word"), "word", function()
+      local now = M.get(buf)
+      return now ~= nil and accept_len(buf, M.split_len(now.text, "word"), "word")
+    end)
 end
 
 --- Accept the current line (or, when the suggestion starts with a line break, the next line).
@@ -495,10 +497,11 @@ function M.accept_n_lines(n, buf, kind)
   n = n or vim.v.count1
   kind = kind or "lines"
   local st = M.get(buf)
-  return st ~= nil and accept_len(buf, M.split_len(st.text, "lines", n), kind, function()
-    local now = M.get(buf)
-    return now ~= nil and accept_len(buf, M.split_len(now.text, "lines", n), kind)
-  end)
+  return st ~= nil
+    and accept_len(buf, M.split_len(st.text, "lines", n), kind, function()
+      local now = M.get(buf)
+      return now ~= nil and accept_len(buf, M.split_len(now.text, "lines", n), kind)
+    end)
 end
 
 --- Accept the first `n` bytes of the suggestion.

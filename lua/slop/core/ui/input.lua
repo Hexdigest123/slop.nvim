@@ -35,7 +35,7 @@ util.hl({ SlopInputToken = { link = "SlopMatch" } })
 ---@field triggers? string[]               default { "#", "@" }
 ---@field footer? string                   key hints
 ---@field submit_on_enter? boolean         also submit with <CR> in insert mode
----@field on_submit fun(text: string)
+---@field on_submit fun(text: string, created_root?: string)  root newly marked by writing this prompt's history
 ---@field on_cancel? fun()
 
 ---@class slop.input.Handle
@@ -115,7 +115,8 @@ local function load(buf)
     return {}, nil
   end
   if not cache[path] then
-    local data = vim.uv.fs_stat(path) and project.read_json(path) or nil
+    local file = project.file("state/ui/input_history.json", buf and { buf = buf } or nil)
+    local data = file and project.read_json(file) or nil
     cache[path] = sane(data)
   end
   return cache[path], path
@@ -143,11 +144,14 @@ local function add_history(key, text, buf)
   if not path then
     return
   end
-  pcall(function()
-    local project = require("slop.core.project")
-    local target = project.state("ui", "input_history.json", buf and { buf = buf } or nil)
-    project.write_json(target, all)
-  end)
+  local project = require("slop.core.project")
+  local root = project.root(buf)
+  local marked = project.find_root(root)
+  local target = project.state("ui", "input_history.json", { root = root })
+  project.write_json(target, all)
+  if not marked and project.find_root(root) == root then
+    return root
+  end
 end
 
 -- Completion -----------------------------------------------------------------------------------------
@@ -347,10 +351,14 @@ function M.open(opts)
     end
     local ok, err = pcall(function()
       if text then
+        local created_root
         if opts.history then
-          pcall(add_history, opts.history, text, hist_buf) -- (the history is never in the way of the submit)
+          local saved, root = pcall(add_history, opts.history, text, hist_buf)
+          if saved then
+            created_root = root
+          end
         end
-        opts.on_submit(text)
+        opts.on_submit(text, created_root)
       elseif opts.on_cancel then
         opts.on_cancel()
       end
@@ -428,7 +436,7 @@ function M.open(opts)
   end
   api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
     group = group,
-    buf = buf,
+    buffer = buf,
     callback = function(ev)
       highlight_tokens(buf, triggers)
       relayout()
@@ -439,7 +447,7 @@ function M.open(opts)
   })
   api.nvim_create_autocmd("BufWipeout", {
     group = group,
-    buf = buf,
+    buffer = buf,
     once = true,
     callback = function()
       active[buf] = nil

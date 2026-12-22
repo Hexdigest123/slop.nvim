@@ -17,6 +17,34 @@ local function project_root(buf)
   return require("slop.core.project").root(buf)
 end
 
+-- A verbose Git message contains text from other files without their paths' redaction rules.
+-- Match the AI context boundary even when the scissors were removed by hand.
+local function git_cut(lines)
+  local scissors = require("slop.core.git").parse_commit_buffer(lines, { diff = false }).scissors
+  for i, line in ipairs(lines) do
+    if i == scissors or vim.startswith(line, "diff --git ") then
+      return i
+    end
+  end
+end
+
+--- First row outside the editable message (0-based), nil for an ordinary buffer.
+---@param buf integer
+---@return integer?
+function M.git_limit(buf)
+  if not require("slop.services.ai.context").git_message(buf) then
+    return nil
+  end
+  local n = api.nvim_buf_line_count(buf)
+  for row = 0, n - 1, 500 do
+    local cut = git_cut(api.nvim_buf_get_lines(buf, row, row + 500, false))
+    if cut then
+      return row + cut - 1
+    end
+  end
+  return n
+end
+
 ---@class slop.edit.FileText
 ---@field path string
 ---@field rel string
@@ -50,6 +78,26 @@ end
 local function link_target(abs)
   local real = vim.uv.fs_realpath(abs)
   return real and real ~= abs and real or nil
+end
+
+--- The Git message itself, including another name for it. Tool paths may be project-relative.
+function M.is_message(path, root, message)
+  if not message or message == "" then
+    return false
+  end
+  local abs = resolve(path, root)
+  return abs == message or (link_target(abs) or abs) == (link_target(message) or message)
+end
+
+local function clip_message(fc, root, message)
+  if fc.filetype == "gitcommit" or M.is_message(fc.path, root, message) then
+    local lines = vim.split(fc.text, "\n", { plain = true })
+    local cut = git_cut(lines)
+    if cut then
+      fc.text = table.concat(lines, "\n", 1, cut - 1)
+    end
+  end
+  return fc
 end
 
 --- Content of a file for the prompt (live buffer first), redacted. nil + reason when blocked/missing.
@@ -110,8 +158,9 @@ end
 --- Rules files that exist under root, in order.
 ---@param root string
 ---@param names string[]
+---@param message? string  Git message source
 ---@return slop.edit.FileText[]
-function M.rules(root, names)
+function M.rules(root, names, message)
   local ctx = ai_context()
   if type(ctx.rules) == "function" then
     local ok, list = pcall(ctx.rules, root, names)
@@ -124,7 +173,7 @@ function M.rules(root, names)
           if real then
             fc.text = (secrets.redact_text(fc.text, real))
           end
-          out[#out + 1] = fc
+          out[#out + 1] = clip_message(fc, root, message)
         end
       end
       return out
@@ -136,7 +185,7 @@ function M.rules(root, names)
     if vim.uv.fs_stat(p) then
       local fc = M.file(p, root)
       if fc then
-        out[#out + 1] = fc
+        out[#out + 1] = clip_message(fc, root, message)
       end
     end
   end
@@ -201,6 +250,24 @@ function M.mentions(text)
   return out
 end
 
+--- Resolve mentions anew on every turn, using live, redacted content.
+---@param text string
+---@param root string
+---@param message? string  Git message source
+---@return slop.edit.FileText[]
+function M.attachments(text, root, message)
+  local files = {}
+  for _, name in ipairs(M.mentions(text)) do
+    local fc, err = M.file(name, root)
+    if fc then
+      files[#files + 1] = clip_message(fc, root, message)
+    else
+      require("slop.core.log").scope("edit").warn("@%s not attached: %s", name, err or "?")
+    end
+  end
+  return files
+end
+
 --- Diagnostics overlapping rows [srow, erow] as text lines ("line N: [ERROR] msg (source)"), redacted.
 ---@param buf integer
 ---@param srow integer
@@ -224,7 +291,9 @@ function M.diagnostics(buf, srow, erow)
       )
     end
   end
-  return require("slop.core.secrets").redact_lines(buf, out, 0)
+  -- Messages are detached from buffer rows; only the path rules apply here.
+  local secrets = require("slop.core.secrets")
+  return secrets.redact_lines(secrets.effective_path(buf), out)
 end
 
 --- Completion items for the prompt float: "#preset" and "@file".

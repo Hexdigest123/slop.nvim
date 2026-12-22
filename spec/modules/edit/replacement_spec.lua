@@ -164,6 +164,14 @@ describe("edit replacement protocol", function()
     assert.matches("truncated", err)
   end)
 
+  it("never falls back to a rejected diff or inner fence after an unterminated tag", function()
+    local msg = "<slop:replacement>\n# Build\n```sh\nmake build\n```\n"
+    local t, err = R.extract(msg, { old_text = "x" }, { { oldText = "x", newText = "y" } })
+    assert.is_nil(t)
+    assert.matches("truncated", err)
+    assert.is_nil((R.extract(msg, { old_text = "x" })))
+  end)
+
   describe("validate", function()
     it("normalises CRLF and the trailing newline of linewise regions", function()
       assert.same({ "a", "b" }, R.validate("a\r\nb\n", { old_text = "x", linewise = true }))

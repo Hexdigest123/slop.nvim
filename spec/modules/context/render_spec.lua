@@ -34,6 +34,7 @@ describe("context render", function()
     vim.notify = function() end
     vim.cmd("silent! %bwipe!")
     vim.cmd("silent! only")
+    vim.g.slop = { ai = false }
     h.source_plugin()
     dir = h.tmpdir("context")
   end)
@@ -187,6 +188,18 @@ describe("context render", function()
     assert.equal(" 18     print(13)", screen_row(4))
   end)
 
+  it("a separator hiding a nested scope start brings that header into the context", function()
+    local lines = vim.deepcopy(LUA)
+    lines[3], lines[4] = "function M.outer(a, b)", "  print(a)"
+    open(lines, "lua", { separator = "─" })
+    for _, mode in ipairs({ "cursor", "topline" }) do
+      require("slop").setup({ context = { mode = mode, separator = "─" } })
+      view(4, 16, 4)
+      assert.same({ "function M.outer(a, b)", "  if a then" }, float_lines(), mode)
+      assert.equal("  5   if a then", screen_row(2))
+    end
+  end)
+
   it("gutter: relativenumber, signcolumn width, statuscolumn, line_numbers = false", function()
     open(LUA, "lua")
     vim.wo.relativenumber = true
@@ -230,6 +243,97 @@ describe("context render", function()
     open(lines, "c")
     view(20, 25, 4)
     assert.are.same({ "int f(int a, int b) {", "  if (a) {", "  } else if (b) {" }, float_lines())
+  end)
+
+  it("pins and jumps to a C signature below attributes, even with a one-row limit", function()
+    local lines = {
+      "__attribute__((always_inline))",
+      "__attribute__((hot))",
+      "[[nodiscard]]",
+      "static inline int add(int a,",
+      "                      int b) {",
+    }
+    for _ = 1, 35 do
+      lines[#lines + 1] = "  a += b;"
+    end
+    vim.list_extend(lines, { "  return a;", "}" })
+    open(lines, "c", { max_lines = 1 })
+    view(10, 20, 2)
+    assert.same({ lines[4] }, float_lines())
+    assert.is_true(ctx.go_to_context())
+    assert.same({ 4, 0 }, api.nvim_win_get_cursor(0))
+    assert.is_false(ctx.go_to_context(), "the annotations aren't an enclosing scope")
+    require("slop").setup({ context = {} })
+    view(10, 20, 2)
+    assert.same({ lines[4], lines[5] }, float_lines())
+    assert.same({}, require("slop.modules.context.scopes").candidates(api.nvim_get_current_buf(), 1, 2))
+  end)
+
+  it("Java: skips annotations but preserves declaration modifiers, header rows and jump columns", function()
+    vim.opt.rtp:append(vim.fn.expand("~/.local/share/nvim/site"))
+    if not vim.treesitter.language.add("java") then
+      return pending("no java parser installed")
+    end
+    local lines = {
+      "@Service",
+      "class Sample {",
+      "  @Override",
+      "  @Deprecated",
+      '  @SuppressWarnings("unused")',
+      "  public static void run(",
+      "      int arg) {",
+    }
+    for _ = 1, 35 do
+      lines[#lines + 1] = "    work(arg);"
+    end
+    vim.list_extend(lines, { "  }", "}" })
+    open(lines, "java")
+    view(10, 20, 4)
+    assert.same({ lines[2], lines[6], lines[7] }, float_lines())
+    vim.cmd("Slop context goto")
+    assert.same({ 6, 2 }, api.nvim_win_get_cursor(0))
+    assert.is_true(ctx.go_to_context())
+    assert.same({ 2, 0 }, api.nvim_win_get_cursor(0))
+  end)
+
+  it("PHP: pins and jumps to the class and method, skipping their attribute lists", function()
+    vim.opt.rtp:append(vim.fn.expand("~/.local/share/nvim/site"))
+    if not vim.treesitter.language.add("php") then
+      return pending("no php parser installed")
+    end
+    local lines = {
+      "<?php",
+      "#[Service]",
+      "class Controller {",
+      "    #[Route('/x')]",
+      "    #[IsGranted('ADMIN')]",
+      "    #[Cache(60)]",
+      "    public function show(int $id): Response {",
+    }
+    for _ = 1, 35 do
+      lines[#lines + 1] = "        $this->log($id);"
+    end
+    vim.list_extend(lines, { "    }", "}" })
+    open(lines, "php")
+    view(15, 25, 8)
+    assert.same({ lines[3], lines[7] }, float_lines())
+    assert.is_true(ctx.go_to_context())
+    assert.same({ 7, 4 }, api.nvim_win_get_cursor(0))
+    assert.is_true(ctx.go_to_context())
+    assert.same({ 3, 0 }, api.nvim_win_get_cursor(0))
+  end)
+
+  it("keeps scrollbind and cursorbind local to the source, off on both pinned windows", function()
+    open(LUA, "lua")
+    vim.cmd("setlocal scrollbind cursorbind")
+    view(15, 25, 4)
+    local st = wstate()
+    for _, opt in ipairs({ "scrollbind", "cursorbind" }) do
+      assert.is_true(vim.wo[opt])
+      assert.is_false(vim.wo[st.fwin][opt])
+      assert.is_false(vim.wo[st.gwin][opt])
+    end
+    vim.cmd("setlocal noscrollbind nocursorbind")
   end)
 
   it("hidden: no parser, special buftype, float, small window, vim.b.slop_context, WinLeave", function()
@@ -350,6 +454,102 @@ describe("context render", function()
     view(6, 29, 4) -- screen rows: 6, the fold, 29 (cursor)
     assert.are.same({ "  if a then" }, float_lines(), "two rows above the cursor: the outer scope is trimmed")
     assert.equal(" 29     print(24)", screen_row(3))
+  end)
+
+  it("zM, zR and zE update cursor clearance and relative numbers without a refresh", function()
+    open(LUA, "lua")
+    vim.wo.foldmethod = "manual"
+    vim.wo.relativenumber = true
+    vim.cmd("15,24fold")
+    vim.cmd("normal! zR")
+    view(15, 25, 4)
+    vim.wait(100)
+    local function fold(key, lines, relative)
+      vim.cmd("normal! " .. key)
+      assert.is_true(
+        vim.wait(500, function()
+          return #float_lines() == lines and vim.trim(gutter_lines()[1]) == tostring(relative)
+        end, 10),
+        key
+      )
+      redraw()
+      assert.matches("print%(20%)", screen_row(vim.fn.screenpos(0, 25, 5).row), "cursor line under " .. key)
+    end
+    fold("zM", 1, 11)
+    fold("zR", 3, 22)
+    fold("zM", 1, 11)
+    fold("zE", 3, 22)
+    -- This fold changes neither topline nor cursor screen position. The gutter alone must change.
+    vim.cmd("8,12fold")
+    view(15, 25, 4)
+    fold("zR", 3, 22)
+    fold("zM", 3, 18)
+    fold("zE", 3, 22)
+  end)
+
+  it("SafeState catches fold commands without keys or option changes and leaves an idle view alone", function()
+    local buf = open(LUA, "lua")
+    vim.wo.foldmethod = "manual"
+    vim.wo.relativenumber = true
+    vim.cmd("7,10fold")
+    vim.cmd("12,19fold")
+    vim.cmd("normal! zR")
+    view(12, 20, 4)
+    vim.wait(100)
+    local R = require("slop.modules.context.render")
+    local updates, original = 0, R.update
+    R.update = function(...)
+      updates = updates + 1
+      return original(...)
+    end
+    local function idle()
+      -- `nvim -l` does not return to the input loop between commands.
+      for _ = 1, 10 do
+        api.nvim_exec_autocmds("SafeState", { group = "slop.context", buffer = buf })
+      end
+    end
+    local ok, err = pcall(function()
+      assert.equal(3, #float_lines())
+      vim.cmd("12foldclose")
+      idle()
+      assert.is_true(vim.wait(500, function()
+        return #float_lines() == 1
+      end, 10))
+      redraw()
+      assert.equal(2, vim.fn.winline())
+      assert.matches("print%(15%)", screen_row(2))
+      vim.cmd("12foldopen")
+      idle()
+      assert.is_true(vim.wait(500, function()
+        return #float_lines() == 3
+      end, 10))
+      local tick = api.nvim_buf_get_changedtick(wstate().buf)
+      vim.cmd("7foldclose") -- above the topline: only the relative numbers change
+      idle()
+      assert.is_true(vim.wait(500, function()
+        return vim.trim(gutter_lines()[1]) == "14"
+      end, 10))
+      idle()
+      vim.wait(80)
+      assert.equal(3, updates, "one update per change")
+      assert.equal(tick, api.nvim_buf_get_changedtick(wstate().buf), "only the gutter was rewritten")
+      vim.cmd("7foldopen")
+      R.update() -- an ordinary update before SafeState must not cache the old gutter
+      assert.equal("17", vim.trim(gutter_lines()[1]))
+      require("slop").setup({ context = { separator = "─" } })
+      vim.cmd("12foldclose")
+      idle()
+      assert.is_true(vim.wait(500, function()
+        return #float_lines() == 0
+      end, 10))
+      vim.cmd("12foldopen")
+      idle()
+      assert.is_true(vim.wait(500, function()
+        return #float_lines() == 3
+      end, 10))
+    end)
+    R.update = original
+    assert.is_true(ok, err)
   end)
 
   it("virtual / diff filler lines above the topline: only those on screen (topfill) count as rows", function()
@@ -589,6 +789,58 @@ describe("context render", function()
     assert.is_nil(R._state.wins[other], "state of the closed window freed")
   end)
 
+  it("refreshing an inactive split never creates a second pair of floats", function()
+    open(LUA, "lua")
+    local other = api.nvim_get_current_win()
+    view(15, 25, 4)
+    local previous = wstate()
+    vim.cmd("vsplit")
+    view(15, 25, 4)
+    local current = wstate()
+    ctx.refresh(other)
+    assert.same({}, ctx.contexts(other))
+    assert.is_nil(previous.fwin)
+    assert.is_nil(previous.gwin)
+    assert.is_true(api.nvim_win_is_valid(current.fwin))
+    assert.is_true(api.nvim_win_is_valid(current.gwin))
+  end)
+
+  it("a buffer switch drops stale headers even on a timeout or late parse callback", function()
+    local old = open(LUA, "lua")
+    local new = api.nvim_create_buf(true, false)
+    local lines = vim.deepcopy(LUA)
+    lines[3] = "function M.other(a,"
+    api.nvim_buf_set_lines(new, 0, -1, false, lines)
+    vim.bo[new].filetype = "lua"
+    local parser = vim.treesitter.get_parser(new)
+    local held
+    parser.parse = function(_, _, on_parse)
+      held = on_parse or held
+    end
+    local R = require("slop.modules.context.render")
+    view(15, 25, 4)
+    local fw, gw = wstate().fwin, wstate().gwin
+    vim.cmd("buffer " .. new)
+    assert.is_false(api.nvim_win_is_valid(fw) or api.nvim_win_is_valid(gw), "closed at BufLeave")
+    vim.fn.winrestview({ topline = 15, lnum = 25 })
+    R.update()
+    assert.is_not_nil(held)
+    held("TIMEOUT")
+    assert.same({}, float_lines())
+    vim.cmd("buffer " .. old)
+    view(15, 25, 4)
+    vim.cmd("noautocmd buffer " .. new)
+    vim.fn.winrestview({ topline = 15, lnum = 25 })
+    R.update()
+    assert.same({}, float_lines(), "owner check also works without BufLeave")
+    vim.cmd("buffer " .. old)
+    view(15, 25, 4)
+    parser.parse = nil
+    held(nil)
+    vim.wait(100)
+    assert.equal(LUA[3], float_lines()[1])
+  end)
+
   it("floats closed from outside (:only) come back without a cursor move", function()
     open(LUA, "lua")
     view(15, 25, 4)
@@ -707,9 +959,12 @@ describe("context render", function()
     assert.are.same({ "  if a then", "    for i = 1, 3 do" }, float_lines())
     assert.truthy(captured(0) > 0, "the header that was copied before keeps its captures")
     assert.equal(0, captured(1), "no second slow copy right away")
-    assert.is_true(vim.wait(1000, function()
-      return captured(1) > 0
-    end, 10), "its colors follow after the pause")
+    assert.is_true(
+      vim.wait(1000, function()
+        return captured(1) > 0
+      end, 10),
+      "its colors follow after the pause"
+    )
     vim.wait(R.SLOW_PAUSE_MS + 60)
     -- typing does not copy the captures of slow headers again (only what changed is drawn)
     local tick = api.nvim_buf_get_changedtick(wstate().buf)
@@ -750,6 +1005,83 @@ describe("context render", function()
     end)
     parser.parse = nil
     assert.is_true(ok, err)
+  end)
+
+  it("keeps unchanged headers through a Lua ERROR during insertion, then reconciles on InsertLeave", function()
+    local lines = { "local function demo()" }
+    for _ = 1, 35 do
+      lines[#lines + 1] = "  print(1)"
+    end
+    lines[#lines + 1] = "end"
+    local buf = open(lines, "lua")
+    view(22, 36, 2)
+    assert.same({ lines[1] }, float_lines())
+    local seen = {}
+    vim.keymap.set("i", "<F7>", function()
+      ctx.refresh()
+      seen[#seen + 1] = float_lines()
+    end, { buffer = buf })
+    h.feed("oif true then<F7><Esc>")
+    assert.same({ { lines[1] } }, seen)
+    assert.is_true(
+      vim.wait(500, function()
+        return #float_lines() == 0
+      end, 10),
+      "the unfinished function is no longer a valid scope after InsertLeave"
+    )
+    vim.cmd("undo")
+    view(22, 36, 2)
+    assert.same({ lines[1] }, float_lines())
+    vim.keymap.set("i", "<F8>", function()
+      api.nvim_buf_set_lines(buf, 0, 1, false, { "local function renamed()" })
+    end, { buffer = buf })
+    h.feed("oif true then<F8><F7><Esc>")
+    assert.same({}, seen[2], "never keep a header that changed")
+  end)
+
+  it("Python: UTF-8, trailing spaces and autoindent keep only the applicable parents", function()
+    vim.opt.rtp:append(vim.fn.expand("~/.local/share/nvim/site"))
+    if not vim.treesitter.language.add("python") then
+      return pending("no python parser installed")
+    end
+    local lines = { "class Demo:", "    def work(self):" }
+    for _ = 1, 35 do
+      lines[#lines + 1] = "        pass"
+    end
+    lines[#lines + 1] = "        return caf"
+    local buf = open(lines, "python")
+    vim.cmd("setlocal autoindent expandtab shiftwidth=4 indentexpr= nocindent nosmartindent")
+    view(22, #lines, 8)
+    local seen, cols = {}, {}
+    vim.keymap.set("i", "<F7>", function()
+      cols[#cols + 1] = api.nvim_win_get_cursor(0)[2]
+      ctx.refresh()
+      seen[#seen + 1] = float_lines()
+    end, { buffer = buf })
+    h.feed("Aé<F7>  <F7><CR><F7><C-d><F7><C-d><F7><Esc>")
+    local len = #"        return café"
+    assert.same({ len, len + 2, 8, 4, 0 }, cols)
+    local both = { lines[1], lines[2] }
+    assert.same({ both, both, both, { lines[1] }, {} }, seen)
+  end)
+
+  it("C: retains a case at trailing blanks, on an indented blank line and while typing its next statement", function()
+    local lines = { "int run(int op) {", "  switch (op) {", "  case 1:" }
+    for _ = 1, 35 do
+      lines[#lines + 1] = "    step();"
+    end
+    vim.list_extend(lines, { "  case 2:", "    break;", "  }", "}" })
+    local buf = open(lines, "c")
+    vim.cmd("setlocal autoindent indentexpr= nocindent nosmartindent")
+    view(22, 38, 4)
+    local seen = {}
+    vim.keymap.set("i", "<F7>", function()
+      ctx.refresh()
+      seen[#seen + 1] = float_lines()
+    end, { buffer = buf })
+    h.feed("A  <F7><CR><F7>x = a <F7>+ b; <F7><Esc>")
+    local headers = { lines[1], lines[2], lines[3] }
+    assert.same({ headers, headers, headers, headers }, seen)
   end)
 
   it("a search typed with 'incsearch' updates the context (CmdlineChanged, CmdlineLeave)", function()
@@ -804,13 +1136,16 @@ describe("context render", function()
     assert.equal(-1, vim.fn.foldclosed(30))
   end)
 
-  it("cloak masks secrets in the float (it carries the source path)", function()
+  it("cloak masks the header using the source path and buffer override, including changes while pinned", function()
     local lines = vim.deepcopy(LUA)
     lines[3] = "function M.outer(a, -- token=hunter22"
     open(lines, "lua", {})
     require("slop").setup({
       context = {},
-      cloak = { patterns = { { file_pattern = "*.lua", cloak_pattern = "=.+" } } },
+      cloak = {
+        cloak_on_leave = true,
+        patterns = { { file_pattern = "*.lua", cloak_pattern = "=.+" } },
+      },
     })
     require("slop").load("cloak")
     view(15, 25, 4)
@@ -818,9 +1153,46 @@ describe("context render", function()
     local row = screen_row(1, 60)
     assert.falsy(row:find("hunter22", 1, true), row)
     assert.matches("token=%*+", row)
+    local cloak = require("slop").cloak
+    assert.equal(api.nvim_get_current_buf(), vim.b[wstate().buf].slop_context_source)
+    cloak.disable("buffer")
+    redraw()
+    assert.matches("token=hunter22", screen_row(1, 60), "the header follows a buffer override in both directions")
+    cloak.disable("global")
+    redraw()
+    assert.matches("token=hunter22", screen_row(1, 60))
+    cloak.enable("buffer")
+    redraw()
+    assert.matches("token=%*+", screen_row(1, 60))
+    ctx.refresh()
+    redraw()
+    assert.falsy(screen_row(1, 60):find("hunter22", 1, true))
+    cloak.disable("buffer")
+    ctx.disable()
+    assert.is_false(cloak.is_enabled(), "closing a float does not trigger cloak_on_leave for its source")
+    assert.is_false(cloak.status().global)
     pcall(function()
       require("slop.core.registry").disable("cloak")
     end)
+  end)
+
+  it("a rename into a protected path masks the already pinned header on the first redraw", function()
+    local lines = vim.deepcopy(LUA)
+    lines[3] = "function M.outer(a, -- token=hunter22"
+    open(lines, "lua")
+    require("slop").load("cloak")
+    view(15, 25, 4)
+    vim.wait(100)
+    assert.matches("token=hunter22", screen_row(1, 60))
+    local path = dir .. "/.env.lua"
+    api.nvim_buf_set_name(0, path)
+    redraw()
+    assert.equal(path, vim.b[wstate().buf].slop_secret_path)
+    assert.matches("token=%*+", screen_row(1, 60))
+    vim.wait(100)
+    redraw()
+    assert.falsy(screen_row(1, 60):find("hunter22", 1, true))
+    require("slop.core.registry").disable("cloak")
   end)
 
   it("health section", function()

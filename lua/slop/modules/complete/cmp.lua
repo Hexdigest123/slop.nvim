@@ -10,7 +10,7 @@ local M = {}
 local api = vim.api
 local registered = false
 local source_id ---@type integer? cmp.register_source() result, for unregister_source()
-local waiting = false -- an autocmd registers the source once nvim-cmp is loaded
+local waiting ---@type integer? autocmd registering the source once nvim-cmp is loaded
 
 local function engine()
   return require("slop.modules.complete.engine")
@@ -27,13 +27,16 @@ function source:get_debug_name()
   return "slop"
 end
 
--- A cmp that keeps the source after the module was disabled must not get answers (they send buffer text).
-local function module_loaded()
-  return require("slop.core.registry").is_loaded("complete")
+-- cmp may keep the source object after a frontend change or teardown.
+local function frontend()
+  if require("slop.core.registry").is_loaded("complete") then
+    return engine().cfg and engine().cfg.frontend
+  end
 end
 
 function source:is_available()
-  if not module_loaded() then
+  local mode = frontend()
+  if mode ~= "cmp" and mode ~= "both" then
     return false
   end
   return (engine().allowed(api.nvim_get_current_buf(), true))
@@ -47,11 +50,32 @@ function source:get_trigger_characters()
   return { "@", ".", "(", "[", ":", " ", "{" }
 end
 
+function source:get_position_encoding_kind()
+  return "utf-16"
+end
+
+local function insertion_point(ctx)
+  -- cmp exposes both an LSP position (UTF-16) and a one-based byte column.
+  -- Capture the request position before the asynchronous provider runs.
+  local at = ctx and ctx.cursor
+  if at and at.line and at.character then
+    return { line = at.line, character = at.character }
+  end
+  local row, byte = unpack(api.nvim_win_get_cursor(0))
+  if at and at.row and at.col then
+    row, byte = at.row, at.col - 1
+  end
+  local line = ctx and ctx.cursor_line or api.nvim_get_current_line()
+  return { line = row - 1, character = vim.str_utfindex(line, "utf-16", byte, false) }
+end
+
 --- cmp items from completion remainders.
 ---@param items string[]
 ---@param buf integer
+---@param pos? lsp.Position
 ---@return table[]
-function M.make_items(items, buf)
+function M.make_items(items, buf, pos)
+  pos = pos or insertion_point()
   local ft = vim.bo[buf].filetype
   local out = {}
   for _, text in ipairs(items) do
@@ -63,6 +87,9 @@ function M.make_items(items, buf)
     out[#out + 1] = {
       label = first .. (multi and " …" or ""),
       insertText = text,
+      -- A completion is an insertion. Otherwise cmp can infer that the
+      -- leading ':' of ':string' replaces the ':' already in 'std:'.
+      textEdit = { newText = text, range = { start = vim.deepcopy(pos), ["end"] = vim.deepcopy(pos) } },
       filterText = "",
       kind = 1, -- Text
       documentation = { kind = "markdown", value = ("```%s\n%s\n```"):format(ft, text) },
@@ -74,29 +101,30 @@ end
 
 function source:complete(params, callback)
   local buf = (params.context and params.context.bufnr) or api.nvim_get_current_buf()
-  if vim.b[buf].completion == false or not module_loaded() then
+  local mode = frontend()
+  if (mode ~= "cmp" and mode ~= "both") or not api.nvim_buf_is_valid(buf) or vim.b[buf].completion == false then
     return callback({ items = {}, isIncomplete = false })
   end
   local eng = engine()
+  local pos = insertion_point(params.context)
   local have = eng.items(buf)
   if #have > 0 then
-    return callback({ items = M.make_items(have, buf), isIncomplete = true })
+    return callback({ items = M.make_items(have, buf, pos), isIncomplete = true })
   end
-  local cfg = require("slop.config").get("complete")
-  local manual = params.context and params.context.option and params.context.option.reason == "manual"
-  if cfg.frontend ~= "cmp" and not manual then
+  if mode ~= "cmp" then
     return callback({ items = {}, isIncomplete = true })
   end
+  local manual = params.context and params.context.option and params.context.option.reason == "manual"
   local done = false
   eng.trigger(buf, {
     manual = manual,
-    no_render = cfg.frontend == "cmp",
+    no_render = true,
     on_items = function(items)
       if done then
         return
       end
       done = true
-      callback({ items = M.make_items(items, buf), isIncomplete = true })
+      callback({ items = M.make_items(items, buf, pos), isIncomplete = true })
     end,
   })
 end
@@ -129,18 +157,21 @@ function M.ensure()
   if M.register() or waiting then
     return
   end
-  waiting = true
   local id
   id = api.nvim_create_autocmd({ "InsertEnter", "User" }, {
     group = require("slop.core.util").augroup("complete"),
     desc = "slop: register the cmp source once nvim-cmp is loaded",
     callback = function()
+      if waiting ~= id then
+        return
+      end
       if M.register() then
-        waiting = false
+        waiting = nil
         pcall(api.nvim_del_autocmd, id) -- (returning true would only drop the event that fired)
       end
     end,
   })
+  waiting = id
 end
 
 --- Open nvim-cmp's menu with only this source (the manual trigger of frontend "cmp", which has no ghost text).
@@ -160,10 +191,13 @@ end
 --- Unregister the source (module teardown; a later setup() registers it again).
 function M.unregister()
   local cmp = package.loaded["cmp"]
+  if waiting then
+    pcall(api.nvim_del_autocmd, waiting)
+  end
   if registered and source_id and type(cmp) == "table" and type(cmp.unregister_source) == "function" then
     pcall(cmp.unregister_source, source_id)
   end
-  registered, source_id, waiting = false, nil, false -- (teardown deletes the augroup, and the waiting autocmd)
+  registered, source_id, waiting = false, nil, nil
 end
 
 ---@return boolean

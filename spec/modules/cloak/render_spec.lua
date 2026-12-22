@@ -69,6 +69,273 @@ describe("cloak render", function()
     assert.are.same({ "A=*", "PASTED=********" }, screen(2))
   end)
 
+  it("keeps an unfinished HTTP password out of the screen and later completion requests", function()
+    -- Let the completion module track this file so that the test exercises redaction of the actual edit history.
+    local _, buf = open("login.http", "POST /login\nX_API_Key : PRIVATE\n// Authorization: Bearer PRIVATE\n\n{}\n", {
+      ai = h.mock_api(),
+      cloak = { disable_completion = false },
+    })
+    local backend = require("slop.services.ai.backend")
+    local captured
+    backend.request = function(_, _, req)
+      captured = req.prompt
+      return { cancel = function() end }
+    end
+    assert(require("slop").load("complete"))
+    local function change(line)
+      api.nvim_buf_set_lines(buf, 4, 5, false, { line })
+      vim.cmd("redraw")
+      assert.falsy(all_screen():find("PRIVATE", 1, true))
+      api.nvim_exec_autocmds("InsertLeave", { buffer = buf })
+    end
+    change([[{"password":"PRIVATE\"PRIVATE]])
+    change([[{"password":"PRIVATE\"PRIVATE","user":"public"}]])
+    assert.truthy(all_screen():find('"user":"public"', 1, true))
+    h.write(dir .. "/other.lua", "local x = \n")
+    vim.cmd.edit(vim.fn.fnameescape(dir .. "/other.lua"))
+    vim.keymap.set("i", "<F12>", function()
+      require("slop.modules.complete.engine").trigger(0, { manual = true })
+    end, { buffer = true })
+    h.feed("A<F12><Esc>")
+    require("slop.core.registry").disable("complete")
+    assert.truthy(captured)
+    assert.truthy(captured:find("login.http", 1, true), captured)
+    assert.truthy(captured:find("<redacted>", 1, true), captured)
+    assert.falsy(captured:find("PRIVATE", 1, true), captured)
+  end)
+
+  it("masks credentials in .zshrc on the first frame and keeps other exports and comments readable", function()
+    local text = table.concat({
+      "export SOME_KEY_KEY=some-value-value",
+      [[export TOKEN = 'one two' # visible]],
+      [[SECRET="unfinished]],
+      [[more" # trailing]],
+      [[export PATH=$HOME/bin:$PATH]],
+    }, "\n")
+    local _, buf = open(".zshrc", text)
+    assert.are.same({
+      "export SOME_KEY_KEY=****************",
+      [[export TOKEN = '*******' # visible]],
+      [[SECRET="**********]],
+      [[****" # trailing]],
+      [[export PATH=$HOME/bin:$PATH]],
+    }, screen(5, 55))
+    require("slop").cloak.disable("buffer")
+    vim.cmd("redraw!")
+    assert.truthy(all_screen():find("some-value-value", 1, true))
+    assert.is_true(require("slop.core.secrets").is_cloaked(buf, { 3, 0, 3, 4 }))
+  end)
+
+  it("leaves ordinary scripts usable until a secret is drawn", function()
+    open("run.sh", "export PATH=/bin\nLANG=C\n")
+    vim.wait(10)
+    assert.is_nil(vim.b.completion)
+    assert.is_true(vim.wo.wrap)
+    api.nvim_buf_set_lines(0, 1, 2, false, { "export TOKEN=private" })
+    vim.cmd("redraw")
+    assert.equal("export TOKEN=*******", screen(2)[2])
+    vim.wait(10)
+    assert.equal(false, vim.b.completion)
+  end)
+
+  it("masks whole quoted assignments, continued words and every item of a shell array", function()
+    local text = table.concat({
+      'export "MY_KEY=x" PATH=/bin',
+      "local 'PGPASSWORD=one two'",
+      "export MY_KEY=a\\",
+      "b # visible",
+      "API_KEYS=(one",
+      "two",
+      "three) # visible",
+      "export USER=public",
+    }, "\n")
+    open(".zshrc", text)
+    assert.are.same({
+      'export "MY_KEY=*" PATH=/bin',
+      "local 'PGPASSWORD=*******'",
+      "export MY_KEY=**",
+      "* # visible",
+      "API_KEYS=****",
+      "***",
+      "****** # visible",
+      "export USER=public",
+    }, screen(8))
+    api.nvim_buf_set_lines(0, 2, 3, false, { "export MY_KEY=a\\\\" })
+    vim.cmd("redraw")
+    assert.equal("b # visible", screen(4)[4])
+  end)
+
+  it("an apostrophe inside an unquoted .env value leaves the next multiline assignment protected", function()
+    open(".env", "NAME=Pierre's app\n# visible\nAUTH.KEY='start\nprivate\nend' # done\n")
+    assert.are.same({
+      "NAME=************",
+      "# visible",
+      "AUTH.KEY=******",
+      "*******",
+      "***' # done",
+    }, screen(5))
+  end)
+
+  it("masks a multiline credential after a single-quoted Windows directory in .env", function()
+    local _, buf = open(".env", "DIR='C:\\x\\'\nB='first\nprivate'\nHOST=x\n")
+    assert.are.same({ "DIR=*******", "B=******", "*******'", "HOST=*" }, screen(4))
+    api.nvim_buf_set_lines(buf, 0, 1, false, { [[DIR='it\'s valid']] })
+    vim.cmd("redraw")
+    assert.equal("*******'", screen(3)[3])
+  end)
+
+  for _, mode in ipairs({ "overlay", "conceal" }) do
+    it(("masks multiline values deep in the body and after offscreen edits (%s)"):format(mode), function()
+      for _, case in ipairs({
+        { "notes.txt", "-----BEGIN OPENSSH PRIVATE KEY-----", "-----END OPENSSH PRIVATE KEY-----" },
+        { ".env.local", 'KEY="start', 'finish"' },
+        { "run.sh", "export DB_PASSWORD='start", "finish' # end" },
+      }) do
+        local lines = { case[2] }
+        for _ = 1, 2100 do
+          lines[#lines + 1] = "SENSITIVE_VALUE"
+        end
+        vim.list_extend(lines, { case[3], "public" })
+        local _, buf = open(case[1], table.concat(lines, "\n"), { cloak = { render = mode }, secrets = { block = {} } })
+        api.nvim_win_set_cursor(0, { 2050, 0 })
+        vim.cmd("normal! zt")
+        vim.cmd("redraw")
+        assert.equal("***************", screen(1)[1], case[1])
+        assert.falsy(all_screen():find("SENSITIVE", 1, true))
+        local secrets = require("slop.core.secrets")
+        assert.equal("<redacted>", secrets.redact_lines(buf, { lines[2050] }, 2049)[1])
+        assert.equal(1, #require("slop").cloak.spans(buf, 2049, 2049))
+        -- No redraw!: the body must also be repainted when only the delimiter above it changes.
+        api.nvim_buf_set_lines(buf, 0, 1, false, { "ordinary" })
+        vim.cmd("redraw")
+        assert.equal("SENSITIVE_VALUE", screen(1)[1], case[1])
+        api.nvim_buf_set_lines(buf, 0, 1, false, { case[2] })
+        vim.cmd("redraw")
+        assert.equal("***************", screen(1)[1], case[1])
+        api.nvim_buf_set_lines(buf, 2049, 2050, false, { "EDITED" })
+        vim.cmd("redraw")
+        assert.equal("******", screen(1)[1])
+        vim.cmd("normal! G")
+        vim.cmd("redraw")
+        assert.truthy(all_screen():find("public", 1, true))
+        assert.falsy(all_screen():find("SENSITIVE", 1, true))
+        vim.cmd("enew!")
+      end
+    end)
+  end
+
+  it("protects a key pasted into an ordinary buffer, and restores the buffer after removal", function()
+    local _, buf = open("text.txt", "ordinary\nbody with spaces\npublic\n")
+    api.nvim_buf_set_lines(buf, 0, 1, false, { "-----BEGIN PRIVATE KEY-----" })
+    vim.cmd("redraw")
+    assert.are.same({ "-----BEGIN PRIVATE KEY-----", "****************", "******" }, screen(3))
+    vim.wait(10)
+    assert.equal(false, vim.b[buf].completion)
+    api.nvim_buf_set_lines(buf, 0, 1, false, { "ordinary" })
+    vim.cmd("redraw")
+    vim.wait(10)
+    assert.is_nil(vim.b[buf].completion)
+    assert.is_true(vim.wo.wrap)
+    assert.are.same({ "ordinary", "body with spaces", "public" }, screen(3))
+  end)
+
+  it("uses an offscreen END marker on the first frame and in Ask's first-row context", function()
+    local body = "MIIEsynthetic1234567890base64"
+    local _, buf = open("fragment.txt", (body .. "\n"):rep(32) .. "-----END PRIVATE KEY-----\npublic\n")
+    assert.equal(("*"):rep(#body), screen(1)[1])
+    local prompt = require("slop.modules.ask.tools").editor({ buf = buf, root = dir, cursor = { 1, 0 } })
+    assert.truthy(prompt:find("fragment.txt:1: <redacted>", 1, true), prompt)
+    assert.falsy(prompt:find(body, 1, true))
+  end)
+
+  it("keeps Edit's region and Doc's prompts intact below a private key at the top of a file", function()
+    local body = "MIIEsynthetic1234567890base64"
+    local code = "local function add(a, b)\n  return a + b\nend"
+    local key = "local key = [[-----BEGIN PRIVATE KEY-----\n"
+      .. (body .. "\n"):rep(12)
+      .. "-----END PRIVATE KEY-----]]\n"
+    vim.fn.mkdir(dir .. "/.git", "p")
+    local _, buf = open("math.lua", key .. code .. "\n", {
+      ai = { provider = "api", api = { service = "openai", model = "test", api_key = false } },
+      progress = false,
+    })
+    local captured
+    require("slop.core.http").request = function(req)
+      captured = req.body.messages[1].content
+      return { cancel = function() end }
+    end
+    local edit = require("slop").edit
+    vim.diagnostic.set(api.nvim_create_namespace("edit-under-key"), buf, {
+      { lnum = 14, col = 0, message = "unused function", severity = 2 },
+      { lnum = 15, col = 2, message = "missing type", severity = 1 },
+    })
+    local id = assert(edit.start({ lines = { 14, 16 }, preset = "fix", instruction = "rename the arguments" }))
+    edit.cancel(id)
+    assert.truthy(captured:find("<region>\n" .. code .. "\n</region>", 1, true), captured)
+    assert.truthy(captured:find("line 15: [WARN] unused function", 1, true), captured)
+    assert.truthy(captured:find("line 16: [ERROR] missing type", 1, true), captured)
+    assert.truthy(captured:find("<redacted>", 1, true))
+    assert.falsy(captured:find(body, 1, true))
+    local doc = require("slop.modules.doc.prompt")
+    local target = { buf = buf, rows = { 14, 16 }, range = { 14, 0, 14, 0 }, doc = {}, kind = "func", name = "add" }
+    assert.equal(doc.system({}, "LuaLS", "Mention units."), doc.system(target, "LuaLS", "Mention units."))
+    local message = doc.message(target, { max_chars = 8000, context_lines = 20 })
+    assert.truthy(message:find(code, 1, true), message)
+    assert.truthy(message:find("<redacted>", 1, true))
+    assert.falsy(message:find(body, 1, true))
+  end)
+
+  it("clips overlays by visible cells when horizontally scrolled, per window", function()
+    local head, secret, suffix = "GET /?token=", ("XYZ"):rep(23), "&page=abc"
+    open("scroll.http", head .. secret .. suffix)
+    local end_col = #head + #secret
+    for _, left in ipairs({ 36, 57, 78, end_col, 49, 0 }) do
+      vim.fn.winrestview({ col = left + 4, leftcol = left })
+      vim.cmd("redraw!")
+      assert.equal(left, vim.fn.winsaveview().leftcol)
+      assert.equal((head .. ("*"):rep(#secret) .. suffix):sub(left + 1, left + 60), screen(1, 60)[1])
+    end
+    require("slop").setup({ cloak = { cloak_character = "＊" } })
+    vim.fn.winrestview({ col = 61, leftcol = 57 })
+    vim.cmd("redraw!")
+    local s = screen(1, 60)[1]
+    assert.falsy(s:find("[XYZ]"), s)
+    assert.truthy(s:find(suffix, 1, true), s)
+  end)
+
+  it("Context copies inherit the source override and closing one does not trigger cloak_on_leave", function()
+    local path, src = open(".env", "KEY=private\n", { cloak = { cloak_on_leave = true } })
+    local cloak = require("slop").cloak
+    cloak.disable()
+    cloak.enable("buffer")
+    local copy = api.nvim_create_buf(false, true)
+    vim.b[copy].slop_context_float = true
+    vim.b[copy].slop_context_source = src
+    vim.b[copy].slop_secret_path = path
+    api.nvim_buf_set_lines(copy, 0, -1, false, { "KEY=private" })
+    local win = api.nvim_open_win(copy, false, {
+      relative = "editor",
+      row = 3,
+      col = 2,
+      width = 30,
+      height = 1,
+      style = "minimal",
+      border = "none",
+    })
+    vim.cmd("redraw!")
+    assert.falsy(all_screen():find("private", 1, true))
+    vim.cmd("redraw") -- a new float may first be composed on this frame
+    local _, count = all_screen():gsub("KEY=%*+", "")
+    assert.equal(2, count)
+    assert.falsy(all_screen():find("private", 1, true))
+    cloak.disable("buffer")
+    vim.cmd("redraw!")
+    assert.is_false(cloak.is_enabled(copy))
+    api.nvim_win_close(win, true)
+    assert.is_false(cloak.is_enabled(src))
+    assert.is_false(cloak.status().global)
+  end)
+
   it("does not touch unrelated buffers", function()
     open("main.lua", "local KEY=supersecret\n")
     assert.are.same({ "local KEY=supersecret" }, screen(1))
@@ -140,7 +407,7 @@ describe("cloak render", function()
     assert.falsy(s:find("secret1", 1, true))
     assert.truthy(#api.nvim_get_autocmds({ group = "slop.cloak" }) > before)
     api.nvim_win_set_cursor(w2, { 3, 0 })
-    vim.api.nvim_exec_autocmds("CursorMoved", { buf = 0 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = 0 })
     vim.cmd("redraw!")
     assert.falsy(all_screen():find("secret", 1, true))
     assert.equal(before, #api.nvim_get_autocmds({ group = "slop.cloak" }))
@@ -151,10 +418,36 @@ describe("cloak render", function()
     vim.cmd("Slop cloak preview_line 2")
     vim.cmd("redraw!")
     assert.are.same({ "A=secret1", "B=secret2", "C=*******" }, screen(3))
-    vim.api.nvim_exec_autocmds("BufLeave", { buf = 0 })
+    vim.api.nvim_exec_autocmds("BufLeave", { buffer = 0 })
     vim.cmd("redraw!")
     assert.are.same({ "A=*******", "B=*******", "C=*******" }, screen(3))
   end)
+
+  for _, mode in ipairs({ "overlay", "conceal" }) do
+    it(("preview_line ends before deleted or replaced rows can show another secret (%s)"):format(mode), function()
+      local path, buf = open(".env", "A=one\nB=two\nC=three\n", { cloak = { render = mode } })
+      local cloak = require("slop").cloak
+      local count = #api.nvim_get_autocmds({ group = "slop.cloak" })
+      api.nvim_win_set_cursor(0, { 2, 0 })
+      assert.is_true(cloak.preview_line())
+      vim.cmd("redraw")
+      assert.equal("B=two", screen(2)[2])
+      vim.cmd("normal! dd")
+      vim.cmd("redraw")
+      assert.equal("C=*****", screen(2)[2])
+      assert.equal(count, #api.nvim_get_autocmds({ group = "slop.cloak" }))
+      assert.is_true(cloak.preview_line())
+      api.nvim_buf_set_lines(buf, 1, 2, false, { "D=four" })
+      vim.cmd("redraw")
+      assert.equal("D=****", screen(2)[2])
+      assert.is_true(cloak.preview_line())
+      h.write(path, "A=one\nE=five\n")
+      vim.cmd("edit!")
+      vim.cmd("redraw")
+      assert.equal("E=****", screen(2)[2])
+      assert.equal(count, #api.nvim_get_autocmds({ group = "slop.cloak" }))
+    end)
+  end
 
   it("conceal render: inline masks, wrap-safe, marks only on visible rows, window opts restored", function()
     local lines = {}
@@ -165,8 +458,10 @@ describe("cloak render", function()
     assert.equal(2, vim.wo.conceallevel)
     assert.equal("nvic", vim.wo.concealcursor)
     assert.is_true(vim.wo.wrap, "conceal mode keeps wrap")
-    -- known Neovim limitation: wrapped line height ignores conceal, so the long line keeps 2 screen rows
-    assert.are.same({ "K1=***", "", "K2=***" }, screen(3))
+    -- 0.12 counts the original wrapped height; 0.13 uses the shorter concealed height.
+    local rows = screen(3)
+    assert.equal("K1=***", rows[1])
+    assert.equal("K2=***", rows[2] == "" and rows[3] or rows[2])
     local ns = require("slop.core.util").ns("cloak.conceal")
     local marks = api.nvim_buf_get_extmarks(buf, ns, 0, -1, {})
     assert.truthy(#marks > 10 and #marks < 40, "only visible rows: " .. #marks)

@@ -10,6 +10,15 @@ M.NAME = "rest/result"
 M.MAX_FORMAT = 1024 * 1024
 
 local current ---@type table?  last shown entry
+local formatters = {}
+
+local function stop_formatters()
+  M._token = nil
+  for handle in pairs(formatters) do
+    pcall(handle.kill, handle, 15)
+  end
+  formatters = {}
+end
 
 --- Filetype for a Content-Type value.
 ---@param ctype? string
@@ -124,8 +133,13 @@ function M.format(body, ft, enabled, cb)
     end
     return cb(body)
   end
-  local ok = pcall(vim.system, cmd, { stdin = body, text = true, timeout = 5000 }, function(r)
+  local ok, handle
+  ok, handle = pcall(vim.system, cmd, { stdin = body, text = true, timeout = 5000 }, function(r)
     vim.schedule(function()
+      if not formatters[handle] then
+        return
+      end
+      formatters[handle] = nil
       if r.code == 0 and r.stdout and r.stdout ~= "" and (ft ~= "json" or numbers_kept(body, r.stdout)) then
         cb((r.stdout:gsub("\n$", "")))
       elseif ft == "json" then
@@ -135,7 +149,9 @@ function M.format(body, ft, enabled, cb)
       end
     end)
   end)
-  if not ok then
+  if ok then
+    formatters[handle] = true
+  else
     cb(ft == "json" and M.json_pretty(body) or body)
   end
 end
@@ -310,6 +326,7 @@ end
 --- Show "running" state for an entry.
 ---@param e table { req, resolved?, env?, running = true|string }
 function M.running(e)
+  stop_formatters()
   current = e
   local buf = open()
   require("slop.core.ui.scratch").set_winbar(buf, M.winbar(e))
@@ -332,6 +349,7 @@ end
 ---@param e table
 ---@param on_shown? fun(buf: integer)
 function M.show(e, on_shown)
+  stop_formatters()
   current = e
   -- a pretty-print of an older response still running must not overwrite this one
   local token = {}
@@ -360,7 +378,7 @@ function M.show(e, on_shown)
   end
   local ft = M.filetype(res.content_type)
   M.format(res.body, ft, cfg().result.format, function(text)
-    if M._token ~= token or not api.nvim_buf_is_valid(buf) then
+    if M._token ~= token or scratch.find(M.NAME) ~= buf or not api.nvim_buf_is_loaded(buf) then
       return
     end
     scratch.get(M.NAME, { filetype = ft })
@@ -381,6 +399,27 @@ end
 
 function M.close()
   require("slop.core.ui.scratch").close(M.NAME)
+end
+
+function M.plan(lines)
+  local scratch = require("slop.core.ui.scratch")
+  local buf = scratch.open("rest/plan", { layout = "split", enter = true, filetype = "text" })
+  scratch.set_lines(buf, lines)
+  vim.keymap.set("n", "q", function()
+    scratch.close("rest/plan")
+  end, { buf = buf, desc = "slop: close request plan" })
+end
+
+function M.teardown()
+  stop_formatters()
+  current = nil
+  local scratch = require("slop.core.ui.scratch")
+  for _, name in ipairs({ M.NAME, "rest/plan" }) do
+    local buf = scratch.find(name)
+    if buf and vim.bo[buf].buftype == "nofile" and not vim.bo[buf].modifiable then
+      pcall(scratch.delete, name)
+    end
+  end
 end
 
 return M

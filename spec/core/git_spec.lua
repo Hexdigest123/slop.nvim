@@ -188,6 +188,16 @@ describe("core.git", function()
       assert.falsy(diff:find("b.txt", 1, true))
     end)
 
+    it("overrides custom source and destination prefixes that look like subdirectories", function()
+      sh(dir, { "config", "diff.srcPrefix", "a/x/" })
+      sh(dir, { "config", "diff.dstPrefix", "b/x/" })
+      h.write(dir .. "/a.txt", "two\n")
+      sh(dir, { "add", "a.txt" })
+      local diff = await(git.staged_diff, { cwd = dir })
+      assert.matches("^diff %-%-git a/a%.txt b/a%.txt\n", diff)
+      assert.matches("\n%-%-%- a/a%.txt\n%+%+%+ b/a%.txt\n", diff)
+    end)
+
     it("is empty when nothing is staged and falls back to the work tree on request", function()
       h.write(dir .. "/a.txt", "one\nchanged\n")
       assert.equal("", (await(git.staged_diff, { cwd = dir })))
@@ -269,12 +279,39 @@ describe("core.git", function()
       local old = os.time() - 3600
       vim.uv.fs_utime(lock, old, old)
       assert.is_nil(git.commit_index(dir))
-      -- an unreadable lock (e.g. the commit just ended) falls back to the default index
+      -- a still-present unreadable candidate falls back to the default index
       h.write(lock, "not an index")
       diff = await(git.staged_diff, { cwd = dir })
       assert.matches("b/b%.txt", diff)
       assert.falsy(diff:find("a.txt", 1, true))
       os.remove(lock)
+    end)
+
+    it("discards a successful deletion diff if the selected commit lock vanishes during spawn", function()
+      h.write(dir .. "/.git/COMMIT_EDITMSG", "\n# commit\n")
+      local run = git.run
+      local lock, attempts
+      git.run = function(args, opts, cb)
+        if args[1] == "diff" then
+          attempts = attempts + 1
+          if opts.env and opts.env.GIT_INDEX_FILE == lock then
+            assert(vim.uv.fs_unlink(lock))
+          end
+        end
+        return run(args, opts, cb)
+      end
+      for _, filename in ipairs({ "index.lock", "next-index-42.lock" }) do
+        lock, attempts = dir .. "/.git/" .. filename, 0
+        assert(vim.uv.fs_copyfile(dir .. "/.git/index", lock))
+        local diff, err = await(git.staged_diff, { cwd = dir })
+        assert.is_nil(diff)
+        assert.matches("index lock disappeared", err)
+        assert.equal(1, attempts, "never retry against a different index")
+        diff, err = await(git.staged_diff, { cwd = dir, env = { GIT_INDEX_FILE = lock } })
+        assert.is_nil(diff)
+        assert.matches("index lock disappeared", err)
+        assert.equal(1, attempts, "do not run git with an already missing pinned lock")
+      end
     end)
 
     it("amend in a shallow clone whose parent is missing shows what is staged, not the whole repository", function()
@@ -536,6 +573,32 @@ describe("core.git", function()
       assert.matches("unrecognised diff header", r.diff_error)
     end)
 
+    it("rejects unprefixed directories, ambiguous paths and inconsistent patch headers", function()
+      for _, body in ipairs({
+        { "diff --git x/file x/file" },
+        { "diff --git a/file a/file" },
+        { "diff --git a/file i/file" },
+        { "diff --git a/part b/file b/part b/file" },
+        { "diff --git a/file b/file", "rename from a/file", "rename to b/file" },
+        { "diff --git a/file b/file", "--- a/file", "+++ b/other" },
+        { "diff --git a/../file b/../file" },
+      }) do
+        local r = git.parse_commit_buffer(vim.list_extend({ "", SC }, body))
+        assert.is_nil(r.diff, vim.inspect(body))
+        assert.not_nil(r.diff_error)
+      end
+      local r = git.parse_commit_buffer({ "", SC, "diff --git c/a file i/a file", "--- c/a file\t", "+++ i/a file\t" })
+      assert.equal("diff --git a/a file b/a file\n--- a/a file\t\n+++ b/a file\t\n", r.diff)
+    end)
+
+    it("declines the sole unstaged section of commit -vv without relying on the language of git status", function()
+      local r = git.parse_commit_buffer({ "", SC, "diff --git i/file w/file", "+local" })
+      assert.is_nil(r.diff)
+      r = git.parse_commit_buffer({ "", SC, "# " .. ("-"):rep(50), "# Lokale Änderungen:", "diff --git a/x b/x" })
+      assert.is_nil(r.diff)
+      assert.matches("unstaged", r.diff_error)
+    end)
+
     it("honours another comment char (from the scissors line or opts)", function()
       local lines =
         { "", "; Please enter", "; ------------------------ >8 ------------------------", "diff --git a/x b/x" }
@@ -624,6 +687,23 @@ describe("core.git", function()
       assert.equal(3, r.first_blank)
       r = git.parse_commit_buffer({ "# only", "# comments", SC, "", "diff --git a/x b/x" })
       assert.is_nil(r.first_blank, "empty lines below the scissors do not count")
+    end)
+
+    it("preserves mixed trailer paragraphs without treating ordinary trailers as an empty message", function()
+      local sign = "Signed-off-by: Me <me@example.com>"
+      local r = git.parse_commit_buffer({ "Subject", "", "Fixes: #12", sign, "Refs: other", "  continued", "# end" })
+      assert.same({ 3, 6 }, r.trailers)
+      assert.is_false(r.only_trailers)
+      r = git.parse_commit_buffer({ "", "", "Fixes: #12", sign })
+      assert.same({ 3, 4 }, r.trailers)
+      assert.is_false(r.only_trailers)
+      assert.is_nil(git.parse_commit_buffer({ "Subject", "", "Ordinary paragraph", sign }).trailers)
+      assert.is_nil(git.parse_commit_buffer({ "Subject", "", "Fixes: #12" }).trailers)
+      local picked = "(cherry picked from commit " .. ("a"):rep(64) .. ")"
+      r = git.parse_commit_buffer({ "Subject", "", picked, sign })
+      assert.same({ 3, 4 }, r.trailers)
+      assert.is_false(r.only_trailers)
+      assert.is_nil(git.parse_commit_buffer({ "Subject", "", "(a parenthetical comment)", sign }).trailers)
     end)
   end)
 

@@ -7,6 +7,7 @@ CONTENTS                                                  *slop-marks-contents*
   2. Keymaps ................................. |slop-marks-keymaps|
   3. Quick menu .............................. |slop-marks-menu|
   4. Commands ................................ |slop-marks-commands|
+     Named sets .............................. |slop-marks-sets|
   5. Configuration ........................... |slop-marks-config|
   6. Storage ................................. |slop-marks-storage|
   7. Lua API ................................. |slop-marks-api|
@@ -15,17 +16,17 @@ CONTENTS                                                  *slop-marks-contents*
 ==============================================================================
 1. INTRODUCTION                                              *slop-marks-intro*
 
-The `marks` module replaces harpoon2: a short, ordered list of files per
-project that you jump to with one key each.
+The `marks` module replaces harpoon2. Keep a short, ordered list of files
+for each project and jump to each file with a shortcut.
 
 - `<leader>h` marks the current file, `<leader>1` .. `<leader>0` open marks
   1 .. 10, `<C-e>` toggles the quick menu,
-- every mark remembers its cursor position (updated when you leave the
-  buffer and when Neovim exits) and restores it when selected,
+- every mark remembers its cursor position when you leave the buffer,
+  switch sets or exit Neovim,
 - the quick menu is an editable buffer: reorder or delete marks by editing
   lines; the list is saved when the menu closes,
-- one list per project, stored in the project's `.nvim/state/` folder
-  (already gitignored, see |slop-project|),
+- `:Slop marks set review` starts a separate list for review. Switch back
+  with `:Slop marks set default` (see |slop-marks-sets|),
 - several Neovim instances can share a list: changes made by another instance
   are picked up before every change.
 
@@ -65,18 +66,28 @@ Example: map next/prev >lua
     marks = { keymaps = { next = "<C-S-N>", prev = "<C-S-P>" } },
   })
 <
-`next` / `prev` move relative to the current file when it is marked, else
-relative to the last selected mark (the file: it is followed when the list
-is reordered), or start at the first / last one when there is none or it
-was unmarked meanwhile. They wrap around unless `wrap = false`.
+`next` / `prev` start from the current file if marked, otherwise from the
+last file successfully selected in this set. They follow that file across
+reorders. If there is no such mark, they start at the first / last entry.
+They visit a new file before its first write if its buffer is still loaded.
+They skip missing files with no loaded buffer for at most one pass and leave
+those marks in the menu for repair. Set `wrap = false` to stop at either end.
+
+Selecting the current file leaves its cursor and jumplist alone. A file
+already visited and still loaded keeps its live cursor (or its last exit
+position when hidden). On the first visit, even after |bufload()|, Marks
+restores the saved position, clamped to the file. A regular jump from a
+terminal or help window uses a normal window in this tab, opening a split
+if needed. The terminal job keeps running.
 
 ==============================================================================
 3. QUICK MENU                                                 *slop-marks-menu*
 
-`<C-e>` opens a float with one path per line (relative to the project root).
+`<C-e>` opens a float titled `marks: project [set]` with one path per line
+(relative to the project root).
 The right edge of each line shows its index and select key (`1  <leader>1`),
-and `missing` when the file no longer exists. The cursor starts on the
-current file.
+and `missing` when the file is absent on disk, even if its buffer is still
+loaded. The cursor starts on the current file.
 
 Edit the buffer like any other: `dd` deletes a mark, `ddp` moves it down,
 typing a new path adds one (relative to the project root, absolute, or
@@ -101,12 +112,12 @@ Keys in the menu (normal mode, buffer-local):
 `<Plug>(slop-marks-menu-vsplit)`, `<Plug>(slop-marks-menu-split)`,
 `<Plug>(slop-marks-menu-tab)` (they act only in the menu).
 
-The menu is saved first, so the opened mark is the one you see, in the
-edited order (the entry is looked up by path, so it stays right when another
-instance changed the list meanwhile). A select key (`<leader>1` ...) or
-next / prev used in the menu works the same way: the menu is saved and
-closed, and the mark opens in the window the menu was opened from. The
-buffer has 'filetype' `slopmarks`.
+`<CR>` and the numbered shortcuts open the path you see, even if another
+instance reordered the list. A jump, an explicit add/remove, `clear` or a
+set switch saves and closes the menu first. The operation uses the menu's
+project and set, even when the working directory belongs to another
+project. A failed menu write cancels the operation. The menu buffer has
+'filetype' `slopmarks`.
 
 ==============================================================================
 4. COMMANDS                                               *slop-marks-commands*
@@ -122,7 +133,8 @@ buffer has 'filetype' `slopmarks`.
         path with a line break in it cannot be marked.
 
 :Slop marks remove [path]                                *:Slop-marks-remove*
-        Unmark the current file, or [path]. Completes marked paths.
+        Unmark the current file, or [path]. Completion gives paths relative
+        to the cwd for files beneath it and absolute paths elsewhere.
 
 :Slop marks select {n}                                   *:Slop-marks-select*
         Open mark {n}. Completes the existing indexes.
@@ -135,7 +147,31 @@ buffer has 'filetype' `slopmarks`.
         Echo the marks with their remembered line.
 
 :Slop marks clear                                         *:Slop-marks-clear*
-        Remove every mark of the project.
+        Empty the selected set. The set name and all other sets remain.
+
+Named sets                                                   *slop-marks-sets*
+
+:Slop marks set [name]                                     *:Slop-marks-set*
+        Without a name, pick from the project's sets using |vim.ui.select()|.
+        The current set is labelled. Cancel to leave it selected.
+
+        With a name, switch to that set or create an empty one. Tab completes
+        existing names. Use 1 to 64 lowercase ASCII letters, digits, `-`
+        or `_`, starting with a letter or digit. The original list is always
+        called `default`.
+
+Mark commands, the quick menu and the numbered keys use the selected set.
+For example: >vim
+  :Slop marks set review
+  :Slop marks add src/parser.lua
+  :Slop marks add tests/parser.lua
+  :Slop marks set default
+<
+Switch back to `review` to open `src/parser.lua` with `<leader>1`.
+On first use of a project, each Neovim instance adopts the last saved set
+for that project, or `default` if there is no index. From then on, each
+instance remembers its own choice. Switching in another instance does not
+change the set you are using.
 
 ==============================================================================
 5. CONFIGURATION                                            *slop-marks-config*
@@ -146,7 +182,7 @@ Defaults: >lua
       enabled = true,
       scope = "cwd",           -- "cwd" | "buffer" (see |slop-marks-storage|)
       wrap = true,             -- next/prev wrap around
-      notify = true,           -- confirm add/remove/clear
+      notify = true,           -- confirm add/remove/clear/set
       menu = {
         width = 0.6,           -- (0, 1] fraction, > 1 cells, or a function
         height = false,        -- false = fit the marks; else like width
@@ -167,34 +203,51 @@ The menu is never narrower than its longest path (plus room for the labels).
 ==============================================================================
 6. STORAGE                                                 *slop-marks-storage*
 
-Which list is used:
+Which project is used:
 - `scope = "cwd"` (default): the project root of the current directory (the
   nearest parent with a `project.root_markers` entry, `.git` by default).
   Jumping into a file of another repository (a plugin source, a dependency)
   keeps the same list.
 - `scope = "buffer"`: the project root of the current buffer
-  (|slop-project|), so each repository has its own list wherever you are.
-  This list is also used while the current directory does not exist (it was
-  removed under Neovim).
+  (|slop-project|). Help windows use the cwd so they do not select a
+  plugin's checkout. If the cwd disappears, both modes use the buffer.
 
-Where it lives:
+The `default` set keeps its original location:
 - with a project root: `<root>/.nvim/state/marks/marks.json`. The folder is
-  created on the first change (reading never creates it), and the first
-  creation of `.nvim/state/` writes `.nvim/.gitignore` with `state/`.
+  created on the first change. `.nvim/state/.gitignore` contains `*` so it
+  ignores itself and the generated files. `.nvim/.gitignore` stays untouched.
 - without one: `stdpath("data")/slop/marks/<cwd>.json`, where `<cwd>` is the
-  working directory with `/` replaced by `%`.
+  working directory with `/` replaced by `%`. Your `stdpath("data")/slop`
+  may be a symbolic link to an existing directory. Its `marks/` child must
+  be a real directory. Project state directories still refuse symbolic links.
 
-Format: >json
+In a project, `marks-sets.json` alongside `marks.json` stores the set names
+and selected name. A named set uses `marks-set-<name>.json`. Without a
+project root, the extra files include a hash of the cwd in their names.
+Creating a set records the name in the index. Its marks file is created on
+the first change. Switching reuses any existing list. Reading or opening
+the picker creates nothing.
+
+If the index is invalid or unreadable on first use, Marks blocks access to
+all sets, including `default`, until you repair the index. The original
+`marks.json` stays untouched.
+
+If two instances try to update the set index at once, one may report
+`cannot lock mark sets`. Retry the switch. If an editor crashed during
+the update, close other instances before removing the empty `.lock`
+directory named in the error.
+
+Marks file format: >json
   { "version": 1,
     "marks": [ { "path": "lua/slop/init.lua", "row": 12, "col": 4 } ] }
 <
 Paths are relative to the root (absolute for files outside it); `row` is
 1-based, `col` 0-based. Writes are atomic (temp file + rename). A missing
-file is an empty list. A file that is not valid JSON, or not a list of
-marks, is treated as empty (a warning is logged) and copied to
-`marks.json.bak` before it is overwritten. Entries without a `path` are
-skipped, also those whose path contains a line break or a NUL; a bare string
-is accepted as a path.
+file is an empty list. Malformed JSON or an invalid list triggers a warning
+and is treated as empty. A change requires a successful copy to a sibling
+`.bak` file first. If reading the original or saving the backup fails, the
+original stays untouched. Entries missing a `path` or containing a line
+break or NUL are skipped. A bare string is accepted as a path.
 
 Several instances: the file is the source of truth for which files are
 marked and in which order. Before every change the file is re-read when it
@@ -209,13 +262,21 @@ The marks file may come with a cloned repository, so nothing in it is
 trusted: a path is only ever used as a file name, a `marks.json` that is a
 symbolic link is replaced by a regular file (its target is neither written
 nor copied to the backup), and a `state/` or `state/marks` folder that is a
-symbolic link is not used at all (an error is reported).
+symbolic link is not used at all (an error is reported). The set index and
+named files must be regular files; symbolic links are refused.
 
 ==============================================================================
 7. LUA API                                                     *slop-marks-api*
 
 `local marks = require("slop").marks`
 
+marks.set([name])                                           *slop-marks.set()*
+        Switch to or create a set. Returns true on success, false on error.
+        With no argument, opens the picker and returns nil.
+marks.current_set()                                *slop-marks.current_set()*
+        The selected name in the current project. See |slop-marks-sets|.
+marks.sets()                                               *slop-marks.sets()*
+        A list of names, including `"default"`. See |slop-marks-sets|.
 marks.add({path})                                           *slop-marks.add()*
         Mark {path} (default: the current file, with its cursor). Returns the
         index, or nil when the buffer is not a file.
@@ -224,18 +285,19 @@ marks.remove({path})                                     *slop-marks.remove()*
 marks.toggle_menu()                                 *slop-marks.toggle_menu()*
         Open the quick menu, or close and save it.
 marks.select({i}, {opts})                                *slop-marks.select()*
-        Open mark {i} and restore its cursor (clamped to the file).
+        Open mark {i}, preferring a live cursor (see |slop-marks-keymaps|).
         {opts}.cmd: `"edit"` (default), `"split"`, `"vsplit"` or `"tab"`.
-        Out of range or a deleted file: notifies and returns false.
+        Returns false and notifies for an invalid index or missing file.
+        A loaded buffer can still be selected without a disk file.
 marks.next() / marks.prev()                                *slop-marks.next()*
         See |slop-marks-keymaps|. Return false when nothing was opened.
 marks.list()                                               *slop-marks.list()*
-        The marks of the current project: a list of
+        The marks of the selected set: a list of
         `{ path, file, row, col }` (`path` as stored, `file` absolute).
 marks.clear()                                             *slop-marks.clear()*
-        Remove every mark of the current project.
+        Remove every mark of the selected set.
 marks.file()                                               *slop-marks.file()*
-        Path of the current project's marks file (it may not exist yet).
+        Path of the selected set's marks file (it may not exist yet).
 
 ==============================================================================
 8. HIGHLIGHTS AND EVENTS                                *slop-marks-highlights*
@@ -244,10 +306,10 @@ marks.file()                                               *slop-marks.file()*
   SlopMarksMissing   -> DiagnosticWarn   "missing" label for deleted files
 
 Events (|User| autocmds, `ev.data` is a table):
-  `SlopMarksChanged`  { root, count, action }   the list was changed;
-                      action = "add" | "remove" | "menu" | "clear"
+  `SlopMarksChanged`  { root, set, count, action }   `set` is the set name.
+                      action = "add" | "remove" | "menu" | "clear" | "set"
 
-Cursor updates do not fire events.
+Switching sets reports the new set. Cursor updates do not fire events.
 
 `:checkhealth slop` shows the list file of the current project, the number
 of marks, missing files and an unreadable list file.

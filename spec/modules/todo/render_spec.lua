@@ -146,6 +146,27 @@ describe("todo render", function()
     assert.is_nil(items(buf, 0, 9)[1])
   end)
 
+  it("redraws unchanged continuation rows when the keyword or an intermediate line changes", function()
+    local buf = open("lines.unknown", "-- TODO: one\n--       two\n--       three\n", {
+      signs = false,
+      highlight = { comments_only = false },
+    })
+    local function drawn()
+      vim.cmd("redraw") -- only dirty rows: redraw! would hide a stale screen
+      assert.equal("t", vim.fn.screenstring(3, 10))
+      return vim.fn.screenattr(3, 10) ~= vim.fn.screenattr(3, 1)
+    end
+    assert.is_true(drawn())
+    api.nvim_buf_set_lines(buf, 0, 1, false, { "-- DONE: one" })
+    assert.is_false(drawn())
+    api.nvim_buf_set_lines(buf, 0, 1, false, { "-- TODO: one" })
+    assert.is_true(drawn())
+    api.nvim_buf_set_lines(buf, 1, 2, false, { "-- unrelated" })
+    assert.is_false(drawn())
+    api.nvim_buf_set_lines(buf, 1, 2, false, { "--       " .. ("x"):rep(400) })
+    assert.are.same({}, items(buf, 1, 2))
+  end)
+
   it("falls back to a 'commentstring' heuristic without a parser", function()
     local buf = open("x.sh", "echo 'TODO: no'\n# TODO: yes\nx=1 # FIX: tail\n")
     assert.equal("sh", vim.bo[buf].filetype)
@@ -307,11 +328,77 @@ describe("todo render", function()
     require("slop").setup({ todo = {} }) -- the limit is lifted
     vim.cmd("redraw")
     assert.equal(2, #signs(buf))
+    local tick = api.nvim_buf_get_changedtick(buf)
     vim.bo[buf].buftype = "nofile"
-    api.nvim_buf_set_lines(buf, 1, 2, false, { "local x = 2" })
     vim.cmd("redraw")
     assert.are.same({}, signs(buf))
+    assert.are.same({}, items(buf, 0, 2))
     vim.bo[buf].buftype = ""
+    vim.cmd("redraw")
+    assert.equal(2, #signs(buf))
+    assert.not_nil(items(buf, 0, 2)[0])
+    assert.equal(tick, api.nvim_buf_get_changedtick(buf))
+  end)
+
+  it("refreshes signs, highlights and jumps when only comment options change", function()
+    local buf = open("leaders.unknown", "top\n# TODO: hash\n// FIX: slash\nbottom\n")
+    local bo, tick = vim.bo[buf], api.nvim_buf_get_changedtick(buf)
+    bo.comments, bo.commentstring = "", "# %s"
+    local function check(expected)
+      vim.cmd("redraw")
+      assert.are.same(expected, rows(buf, 4))
+      local signed_rows = vim.tbl_map(function(s)
+        return s[1] + 1
+      end, signs(buf))
+      assert.are.same(expected, signed_rows)
+      api.nvim_win_set_cursor(0, { 1, 0 })
+      assert.equal(#expected > 0, todo.jump_next({ wrap = false }))
+      assert.equal(expected[1] or 1, api.nvim_win_get_cursor(0)[1])
+      api.nvim_win_set_cursor(0, { 4, 0 })
+      assert.equal(#expected > 0, todo.jump_prev({ wrap = false }))
+      assert.equal(expected[#expected] or 4, api.nvim_win_get_cursor(0)[1])
+      assert.equal(tick, api.nvim_buf_get_changedtick(buf))
+    end
+    check({ 2 })
+    bo.comments = "://"
+    check({ 2, 3 })
+    bo.commentstring = "// %s"
+    check({ 3 })
+    bo.commentstring = ""
+    check({})
+    bo.commentstring, bo.comments = "# %s", ""
+    check({ 2 })
+  end)
+
+  it("rechecks options changed by a non-nested autocmd without OptionSet or a text edit", function()
+    local buf = open("nested.unknown", "top\n# TODO: hash\n// FIX: slash\n")
+    local bo, tick = vim.bo[buf], api.nvim_buf_get_changedtick(buf)
+    bo.comments, bo.commentstring = "", "# %s"
+    vim.cmd("redraw!")
+    assert.are.same({ { 1, "SlopTodoTodo" } }, signs(buf))
+    local function change(name, value)
+      api.nvim_create_autocmd("User", {
+        pattern = "SlopTodoTestOptions",
+        once = true,
+        callback = function()
+          bo[name] = value
+        end,
+      })
+      api.nvim_exec_autocmds("User", { pattern = "SlopTodoTestOptions", modeline = false })
+      assert.equal(tick, api.nvim_buf_get_changedtick(buf))
+      vim.cmd("redraw!")
+    end
+    change("commentstring", "// %s")
+    assert.are.same({ { 2, "SlopTodoFix" } }, signs(buf))
+    assert.is_true(todo.jump_next({ wrap = false }))
+    assert.are.same({ 3, 3 }, api.nvim_win_get_cursor(0))
+    change("comments", ":#")
+    assert.are.same({ 2, 3 }, rows(buf, 3))
+    change("buftype", "nofile")
+    assert.are.same({}, signs(buf))
+    assert.are.same({}, rows(buf, 3))
+    change("buftype", "")
+    assert.are.same({ { 1, "SlopTodoTodo" }, { 2, "SlopTodoFix" } }, signs(buf))
   end)
 
   it("comments_only = false highlights anywhere", function()
@@ -340,20 +427,20 @@ describe("todo render", function()
       lines[i] = ("-- TODO: item %d"):format(i)
     end
     local buf = open("big.lua", table.concat(lines, "\n") .. "\n")
-    local rows = {}
+    local visible = {}
     local orig = api.nvim_buf_set_extmark
     local ns = require("slop.core.util").ns("todo")
     api.nvim_buf_set_extmark = function(b, n, r, c, o)
       if n == ns then
         assert.is_true(o.ephemeral)
-        rows[r] = true
+        visible[r] = true
       end
       return orig(b, n, r, c, o)
     end
     vim.cmd("normal! 1000Gzt")
     vim.cmd("redraw!")
     api.nvim_buf_set_extmark = orig
-    local drawn = vim.tbl_keys(rows)
+    local drawn = vim.tbl_keys(visible)
     table.sort(drawn)
     assert.truthy(#drawn > 0 and #drawn <= vim.o.lines, #drawn)
     assert.equal(999, drawn[1])
@@ -386,12 +473,12 @@ describe("todo render", function()
     K.match = orig
     assert.is_true(ok, err)
     assert.truthy(n < 200, "rows matched for one redraw: " .. n)
-    local rows = {}
+    local signed = {}
     for _, s in ipairs(signs(buf)) do
-      rows[s[1]] = true
+      signed[s[1]] = true
     end
-    assert.truthy(rows[0] and rows[1] and rows[2990], "the drawn rows keep their signs")
-    assert.is_nil(rows[1500], "no sign placed inside the fold")
+    assert.truthy(signed[0] and signed[1] and signed[2990], "the drawn rows keep their signs")
+    assert.is_nil(signed[1500], "no sign placed inside the fold")
   end)
 
   it("places signs for visible rows after the redraw; toggle clears and restores them", function()
@@ -523,6 +610,31 @@ describe("todo render", function()
     assert.is_true(res)
     assert.are.same({ 3003, 2 }, api.nvim_win_get_cursor(0), "the TODO in the vim.cmd() string's vim comment")
     assert.truthy(n < 50, "parses for one jump: " .. n)
+  end)
+
+  it("a look-back above the viewport does not lose an injected Vim comment when scrolled into view", function()
+    local lines = {}
+    for i = 1, 80 do
+      lines[i] = "local v = " .. i
+    end
+    lines[32], lines[33], lines[34] = "vim.cmd([[", '" TODO: embedded', "]])"
+    local buf = open("above.lua", table.concat(lines, "\n") .. "\n")
+    local tick = api.nvim_buf_get_changedtick(buf)
+    assert.are.same({}, signs(buf)) -- settle the initial viewport before scrolling
+    vim.cmd("normal! 38Gzt")
+    vim.cmd("redraw!")
+    assert.equal(38, vim.fn.line("w0"))
+    assert.are.same({}, signs(buf))
+    vim.cmd("normal! 31Gzt")
+    vim.cmd("redraw!")
+    assert.are.same({ { 32, "SlopTodoTodo" } }, signs(buf))
+    assert.not_nil(items(buf, 32, 32)[32])
+    assert.is_true(todo.jump_next({ wrap = false }))
+    assert.are.same({ 33, 2 }, api.nvim_win_get_cursor(0))
+    api.nvim_win_set_cursor(0, { 38, 0 })
+    assert.is_true(todo.jump_prev({ wrap = false }))
+    assert.are.same({ 33, 2 }, api.nvim_win_get_cursor(0))
+    assert.equal(tick, api.nvim_buf_get_changedtick(buf))
   end)
 
   it("next/prev are unmapped by default; mapped keys take a count", function()

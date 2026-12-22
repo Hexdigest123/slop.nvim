@@ -4,6 +4,13 @@ local M = {}
 
 local api = vim.api
 
+---@class slop.commit.Draft
+---@field tick integer
+---@field modified boolean
+---@field lines string[]       original lines above the scissors
+---@field cleared string[]     those lines after removal
+---@field remaining string[]   message text left by removal (e.g. mixed trailers)
+
 ---@class slop.commit.State
 ---@field buf integer
 ---@field kind "commit"|"unknown"      COMMIT_EDITMSG, or another gitcommit buffer (MERGE_MSG...: no auto)
@@ -18,7 +25,7 @@ local api = vim.api
 ---@field handle? slop.http.Handle
 ---@field ctx? table                   gathered + redacted context, reused by regenerate
 ---@field generation? integer          secrets policy used to gather ctx
----@field restore? fun()               put back an untouched draft after an unsuccessful regeneration
+---@field draft? slop.commit.Draft  saved until acceptance or a new message
 ---@field error? string
 ---@field explicit? boolean            the request was asked for (key, command): its failure is reported in full
 ---@field shown? string[]              the suggestion on screen, as given to show() (to place it again)
@@ -60,17 +67,29 @@ end
 
 ---@param buf integer
 ---@param cc? string
----@param diff? boolean  also read the verbose diff below the scissors (only gather() wants it: it is the costly part)
+---@param diff? boolean  read the verbose diff below the scissors for a local comparison
 ---@return slop.git.CommitBuffer
 local function parse(buf, cc, diff)
   local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
   return git().parse_commit_buffer(lines, { comment_char = cc, diff = diff == true })
 end
 
+-- After an edit, clearing everything (ggdG to abort a commit) also removes Git's comments and
+-- scissors. Distinguish that from an untouched blank placeholder left by regeneration itself.
+local function matches_after_edit(draft, p)
+  return (p.first_comment or p.scissors or not p.empty) and vim.deep_equal(p.message, draft.remaining)
+end
+
 --- Nothing was written yet: no message, or only the sign-off trailers git put there (`git commit -s`).
+---@param st slop.commit.State
 ---@param p slop.git.CommitBuffer
 ---@return boolean
-local function vacant(p)
+local function vacant(st, p)
+  -- The diff and comments can change independently of the message. A mixed trailer paragraph
+  -- left by forced generation is vacant only while the message still matches what we left.
+  if st.draft then
+    return api.nvim_buf_get_changedtick(st.buf) == st.draft.tick or matches_after_edit(st.draft, p)
+  end
   return p.empty or p.only_trailers
 end
 
@@ -159,7 +178,7 @@ local function with_comment_char(st, fn)
   local args = { "config", "--get-regexp", [[^core\.comment(char|string)$]] }
   git().run(args, { cwd = (repo_dir(st.buf)) }, function(res)
     if not util().buf_valid(st.buf) then
-      return
+      return resolved("#") -- release waiters; each verifies it still owns the buffer
     end
     local value
     for line in res.stdout:gmatch("[^\n]+") do
@@ -221,12 +240,57 @@ local function clear_ghost(st)
 end
 
 local function restore_draft(st)
-  local restore = st.restore
-  st.restore = nil
-  if restore and util().buf_valid(st.buf) then
-    clear_ghost(st)
-    restore()
+  local buf, draft = st.buf, st.draft
+  st.draft = nil
+  if not draft or not util().buf_valid(buf) then
+    return
   end
+  local unchanged = api.nvim_buf_get_changedtick(buf) == draft.tick
+  local count, lines = #draft.cleared, draft.lines
+  if not unchanged then
+    -- A BufWritePre hook (e.g. EditorConfig) can trim the verbose diff before we run. Check the
+    -- whole message, including any text appended below the old prefix, before restoring anything.
+    if not matches_after_edit(draft, parse(buf, st.cc)) then
+      return
+    end
+    local current = api.nvim_buf_get_lines(buf, 0, count, false)
+    if not vim.deep_equal(current, draft.cleared) then
+      -- Comments or spacing in the cleared area changed too. Keep them and the trailers in place;
+      -- only put back the missing subject and body, replacing at most the initial empty line.
+      local old = git().parse_commit_buffer(lines, { comment_char = st.cc, diff = false })
+      if #old.message == #draft.remaining then
+        return
+      end
+      local body = {}
+      for i = 1, old.trailers and old.trailers[1] - 1 or #lines do
+        if not vim.startswith(lines[i], st.cc) then
+          body[#body + 1] = lines[i]
+        end
+      end
+      count = current[1] == "" and 1 or 0
+      if body[#body] == "" and current[count + 1] == "" then
+        table.remove(body)
+      end
+      lines = body
+    end
+  end
+  clear_ghost(st)
+  api.nvim_buf_call(buf, function()
+    local modifiable = vim.bo[buf].modifiable
+    if not modifiable then
+      vim.bo[buf].modifiable = true -- it was modifiable when we cleared this draft
+    end
+    if unchanged then
+      pcall(vim.cmd, "undojoin") -- only join our removal, never somebody else's edit
+    end
+    api.nvim_buf_set_lines(buf, 0, count, false, lines)
+    if not modifiable then
+      vim.bo[buf].modifiable = false
+    end
+    if unchanged and not draft.modified then
+      vim.bo[buf].modified = false
+    end
+  end)
 end
 
 --- The user typed a message (or the buffer went away): drop whatever is in flight / shown.
@@ -236,14 +300,14 @@ local function check_stale(st)
     cancel(st)
     return true
   end
-  if not st.cc or vacant(parse(st.buf, st.cc)) then
+  if not st.cc or vacant(st, parse(st.buf, st.cc)) then
     return false -- (nothing runs before the comment character is known)
   end
   if st.status == "partial" then
     return true
   end
   if st.status == "gathering" or st.status == "streaming" or ours(st.buf) then
-    st.restore = nil -- the user is writing a new message
+    st.draft = nil -- the user is writing a new message
     cancel(st)
     clear_ghost(st)
     st.status = "stale"
@@ -296,7 +360,7 @@ local function show(st, lines, loading, row, gap)
     counter = (not loading and n > 1) and { st.index, n } or nil,
     loading = loading,
     on_accept = function(_, kind)
-      st.restore = nil
+      st.draft = nil
       cancel(st)
       set_status(st, nil)
       if kind ~= "all" and ours(buf) then
@@ -342,6 +406,8 @@ local function reason(err)
     return "HTTP " .. tostring(err.code)
   elseif err.kind == "timeout" then
     return "timeout"
+  elseif err.kind == "truncated" then
+    return "incomplete reply"
   elseif err.kind == "curl" or err.kind == "spawn" then
     return "network"
   end
@@ -352,16 +418,12 @@ local function fail(st, err)
   st.status = "error"
   st.handle = nil
   st.error = type(err) == "table" and (err.message or vim.inspect(err)) or tostring(err)
-  set_status(st, nil)
   restore_draft(st)
-  -- a partly streamed suggestion must not stay acceptable: back to the last complete variant, if there is one
-  if util().buf_valid(st.buf) and ours(st.buf) then
-    if st.variants[st.index] then
-      show(st, st.variants[st.index], false)
-    else
-      ghost().clear(st.buf)
-      st.shown = nil
-    end
+  -- Failure can precede the first chunk, or occur with streaming off. Discard any partial answer and
+  -- show the last complete variant only where it still belongs (never over a draft or another ghost).
+  clear_ghost(st)
+  if st.variants[st.index] and not check_stale(st) and not ghost().is_visible(st.buf) then
+    show(st, st.variants[st.index], false)
   end
   if st.explicit then
     log().warn("commit message generation failed: %s", st.error)
@@ -399,9 +461,9 @@ local function read_conventions(root, c)
 end
 
 --- Collect everything the prompt needs (async, in parallel) and redact it.
----@param st slop.commit.State
+---@param st {buf: integer, initial: string[], cc?: string}
 ---@param parsed slop.git.CommitBuffer  with the verbose diff (parse(buf, cc, true))
----@param opts {amend?: boolean}
+---@param opts {amend?: boolean, staged_only?: boolean}
 ---@param cb fun(ctx: table?, err: string?)
 local function gather(st, parsed, opts, cb)
   local g = git()
@@ -413,6 +475,7 @@ local function gather(st, parsed, opts, cb)
     cb(nil, "not inside a git repository")
     return
   end
+  local name = api.nvim_buf_get_name(st.buf)
   local raw = { comment_char = st.cc or parsed.comment_char }
   local pending = 1
   local function done()
@@ -422,6 +485,10 @@ local function gather(st, parsed, opts, cb)
     end
     if not util().buf_valid(st.buf) then
       cb(nil, "the commit buffer was closed") -- (wiped while git ran; generate() drops the answer)
+      return
+    end
+    if cfg() ~= c or api.nvim_buf_get_name(st.buf) ~= name or repo_dir(st.buf) ~= dir then
+      cb(nil, "the configuration or repository changed; try again")
       return
     end
     if not raw.diff or vim.trim(raw.diff) == "" then
@@ -445,14 +512,9 @@ local function gather(st, parsed, opts, cb)
       )
       return
     end
-    local function red(list)
-      return vim.tbl_map(function(s)
-        return (secrets.redact_text(s))
-      end, list or {})
-    end
-    local name = vim.fs.basename(dir)
-    if not root and name:match("^.+%.git$") then
-      name = name:sub(1, -5) -- "dotfiles.git"
+    local repo = vim.fs.basename(dir)
+    if not root and repo:match("^.+%.git$") then
+      repo = repo:sub(1, -5) -- "dotfiles.git"
     end
     cb({
       root = root,
@@ -460,19 +522,20 @@ local function gather(st, parsed, opts, cb)
       comment_char = raw.comment_char,
       source = raw.source,
       amend = raw.amend,
-      repo = name,
+      repo = secrets.redact_text(repo),
       branch = raw.branch and (secrets.redact_text(raw.branch)) or nil,
-      user_commits = red(raw.user_commits),
-      repo_commits = red(raw.repo_commits),
-      previous = raw.amend and #st.initial > 0 and red(st.initial) or nil,
+      user_commits = secrets.redact_lines(nil, raw.user_commits or {}),
+      repo_commits = secrets.redact_lines(nil, raw.repo_commits or {}),
+      previous = raw.amend and #st.initial > 0 and secrets.redact_lines(st.buf, st.initial) or nil,
       diff = budgeted,
       files = files,
+      max_diff_chars = c.max_diff_chars,
       max_files_chars = math.floor(c.max_diff_chars / 6),
       cut = cut,
       conventions = root and read_conventions(root, c) or nil,
       instructions = secrets.redact_text(c.instructions),
       style = c.style,
-      textwidth = textwidth(st.buf),
+      textwidth = vim.bo[st.buf].filetype == "gitcommit" and textwidth(st.buf) or 72,
     })
   end
   local function task(fn)
@@ -488,67 +551,61 @@ local function gather(st, parsed, opts, cb)
         fin()
       end)
     end
-    local function with_amend(amend)
-      raw.amend = amend
-      g.staged_diff({ cwd = dir, amend = amend }, function(diff, err)
-        if diff and vim.trim(diff) ~= "" then
-          return collected(diff, amend and "amend" or "index")
+    local parent_amend, known = g.parent_amend()
+    local index = vim.env.GIT_INDEX_FILE or g.commit_index(dir)
+    -- Pin an identified lock: if it disappears, the ordinary index may describe a different commit.
+    local env = index and { GIT_INDEX_FILE = index } or nil
+    local function describe(diff, err)
+      if diff and vim.trim(diff) ~= "" then
+        return collected(diff, raw.amend and "amend" or "index")
+      end
+      raw.diff_err = err
+      local may_use_worktree = c.unstaged_fallback and root and not opts.staged_only
+      if not may_use_worktree or err or raw.amend or known or index or parsed.scissors then
+        return fin()
+      end
+      g.staged_diff({ cwd = root, worktree = true }, function(wdiff)
+        if wdiff and vim.trim(wdiff) ~= "" then
+          return collected(wdiff, "worktree")
         end
-        raw.diff_err = err
-        -- Nvim is git's editor (git exports GIT_INDEX_FILE): that index is what gets committed, so an empty one
-        -- means an empty commit (--allow-empty), not changes to describe from the work tree
-        if not c.unstaged_fallback or amend or vim.env.GIT_INDEX_FILE or not root then
-          fin()
-          return
-        end
-        g.staged_diff({ cwd = root, worktree = true }, function(wdiff)
-          if wdiff and vim.trim(wdiff) ~= "" then
-            return collected(wdiff, "worktree")
-          end
-          fin()
-        end)
+        fin()
       end)
     end
-    --- slop's own `git diff` (--no-textconv, --no-ext-diff) of what gets committed.
-    local function own()
-      if opts.amend ~= nil then
-        return with_amend(opts.amend)
-      end
-      local amend, known = g.parent_amend()
-      if known then
-        with_amend(amend) -- git's own command line (`git commit -c HEAD` reuses HEAD's message and amends nothing)
-      elseif #st.initial > 0 then
-        g.head_message({ cwd = dir }, function(msg)
-          -- (read like the buffer was: a "#123" line of the message is a comment or not, depending on st.cc)
-          local lines = msg and vim.split(msg, "\n", { plain = true })
-          local prev = lines and g.parse_commit_buffer(lines, { comment_char = st.cc, diff = false }).message
-          with_amend(prev ~= nil and #prev > 0 and vim.deep_equal(prev, st.initial))
-        end)
-      else
-        with_amend(false)
-      end
+    local function with_amend(amend)
+      raw.amend = amend
+      -- Only our own fixed-prefix, no-textconv diff supplies content. A detached editor cannot
+      -- recover Git's command-line prefix overrides, and a hook may have changed the index.
+      g.staged_diff({ cwd = dir, amend = amend, env = env }, function(diff, err)
+        if not err and amend and not known and opts.amend == nil and parsed.diff and parsed.diff ~= diff then
+          -- `-c HEAD` also pre-fills HEAD's message. An exact match to the ordinary staged diff
+          -- but not the amend diff can disambiguate it without ever sending the buffer snapshot.
+          return g.staged_diff({ cwd = dir, env = env }, function(staged, staged_err)
+            if staged_err then
+              return describe(nil, staged_err)
+            end
+            if staged == parsed.diff then
+              raw.amend = false
+              return describe(staged)
+            end
+            describe(diff, err)
+          end)
+        end
+        describe(diff, err)
+      end)
     end
-    if not parsed.diff then
-      if parsed.diff_error then
-        log().debug("verbose diff ignored: %s", parsed.diff_error)
-      end
-      return own()
+    if opts.amend ~= nil then
+      with_amend(opts.amend)
+    elseif known then
+      with_amend(parent_amend) -- `git commit -c HEAD` reuses HEAD's message and amends nothing
+    elseif #st.initial > 0 then
+      g.head_message({ cwd = dir }, function(msg)
+        local lines = msg and vim.split(msg, "\n", { plain = true })
+        local prev = lines and g.parse_commit_buffer(lines, { comment_char = st.cc, diff = false }).message
+        with_amend(prev ~= nil and #prev > 0 and vim.deep_equal(prev, st.initial))
+      end)
+    else
+      with_amend(false)
     end
-    -- The verbose section is git's diff of exactly what gets committed (-a, pathspecs, --amend). But git runs the
-    -- textconv filters for it, and where such a filter decrypts (the sops / ansible-vault recipe) the buffer holds
-    -- clear text that slop's own diff never asks for.
-    local paths = {}
-    for _, f in ipairs(g.split_diff(parsed.diff)) do
-      paths[#paths + 1] = f.path
-      paths[#paths + 1] = f.old_path
-    end
-    g.uses_textconv(paths, { cwd = dir, bare = root == nil }, function(yes)
-      if yes then
-        log().debug("verbose diff ignored: a textconv diff filter applies to it")
-        return own()
-      end
-      collected(parsed.diff, "verbose")
-    end)
   end)
 
   if c.branch then
@@ -570,6 +627,17 @@ local function gather(st, parsed, opts, cb)
   end
 
   done()
+end
+
+--- Preview and generation must make the same choice between reusing a variant's context and gathering anew.
+local function cached(st, opts)
+  if opts.fresh or opts.amend ~= nil or not st.ctx then
+    return nil
+  end
+  local same_policy = st.generation == require("slop.core.secrets").generation()
+  if same_policy and repo_dir(st.buf) == (st.ctx.root or st.ctx.git_dir) then
+    return st.ctx
+  end
 end
 
 -- Requests ---------------------------------------------------------------------------------------
@@ -641,7 +709,6 @@ local function request(st)
             fail(st, "the model returned an empty message")
             return
           end
-          st.restore = nil
           st.variants[#st.variants + 1] = lines
           st.index = #st.variants
           st.status = "done"
@@ -682,6 +749,11 @@ function M.attach(buf, opts)
   if states[buf] then
     return states[buf]
   end
+  -- The FileType hook must stay quiet and avoid reading the index on a
+  -- fresh install. A local preview can still attach with auto = false.
+  if opts.auto ~= false and not require("slop.services.ai.backend").resolve("commit", cfg()).provider then
+    return nil
+  end
   if not util().buf_valid(buf) or vim.bo[buf].buftype ~= "" or not vim.bo[buf].modifiable then
     return nil
   end
@@ -709,7 +781,7 @@ function M.attach(buf, opts)
   end
   ids[1] = api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "TextChangedP" }, {
     group = group,
-    buf = buf,
+    buffer = buf,
     desc = "slop: commit: discard stale suggestions",
     callback = function()
       if states[buf] ~= st then
@@ -725,13 +797,13 @@ function M.attach(buf, opts)
   })
   ids[2] = api.nvim_create_autocmd({ "BufUnload", "BufWipeout" }, {
     group = group,
-    buf = buf,
+    buffer = buf,
     desc = "slop: commit: forget buffer",
     callback = forget,
   })
   ids[3] = api.nvim_create_autocmd("BufReadPost", {
     group = group,
-    buf = buf,
+    buffer = buf,
     desc = "slop: commit: the file was read again, start over",
     callback = function()
       -- The loaded buffer got the file's new content (:checktime, 'autoread') without being unloaded: git wrote
@@ -745,26 +817,113 @@ function M.attach(buf, opts)
       end)
     end,
   })
+  ids[4] = api.nvim_create_autocmd("BufWritePre", {
+    group = group,
+    buffer = buf,
+    desc = "slop: commit: save the draft until its replacement is accepted",
+    callback = function()
+      if states[buf] == st and (st.draft or not st.cc) then
+        M.dismiss(buf)
+      end
+    end,
+  })
   with_comment_char(st, function()
     if states[buf] ~= st then
       return
     end
     st.initial = git().parse_commit_buffer(lines, { comment_char = st.cc, diff = false }).message
-    if opts.auto ~= false and cfg().auto and kind == "commit" and vacant(parse(buf, st.cc)) then
-      M.generate(buf)
+    if opts.auto ~= false and st.seq == 0 and cfg().auto and kind == "commit" and vacant(st, parse(buf, st.cc)) then
+      -- An external editor can't distinguish --allow-empty from a manually opened empty buffer.
+      M.generate(buf, { staged_only = true })
     end
   end)
   return st
 end
 
+local preview_seq = 0
+
+--- Build locally, without starting a request or replacing a draft, suggestion or cached context.
+---@param buf? integer
+---@param opts? slop.commit.PreviewOpts
+---@return boolean started
+function M.preview(buf, opts)
+  opts = opts or {}
+  buf = resolve(buf)
+  local win, origin = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  if not opts.on_done then
+    preview_seq = preview_seq + 1
+  end
+  local seq = preview_seq
+  local function finish(ctx, err)
+    local moved = api.nvim_get_current_win() ~= win or api.nvim_get_current_buf() ~= origin
+    if not opts.on_done and (seq ~= preview_seq or moved) then
+      return -- the user left or started a newer preview
+    end
+    local preview = require("slop.modules.commit.preview")
+    local result = ctx and preview.build(ctx) or nil
+    if opts.on_done then
+      opts.on_done(result, err)
+    elseif result then
+      preview.open(result)
+    else
+      log().notify(err, vim.log.levels.WARN)
+    end
+  end
+  if not util().buf_valid(buf) or vim.bo[buf].buftype ~= "" or message_kind(buf) == "other" then
+    finish(nil, "preview needs a commit message or a repository file")
+    return false
+  end
+  if vim.bo[buf].filetype ~= "gitcommit" then
+    -- A source buffer supplies the repository only. Never parse its text as a message or verbose diff.
+    if api.nvim_buf_get_name(buf) == "" or not git().git_dir(buf) then
+      finish(nil, "not inside a git repository")
+      return false
+    end
+    local source = { buf = buf, initial = {}, cc = "#" }
+    gather(source, git().parse_commit_buffer({}), { amend = opts.amend == true, staged_only = true }, finish)
+    return true
+  end
+  local st = states[buf] or M.attach(buf, { auto = false })
+  if not st then
+    finish(nil, "this commit buffer is not modifiable")
+    return false
+  end
+  if not st.cc and st.seq == 0 then
+    cancel(st) -- the initial comment-character lookup must not trigger automatic generation
+  end
+  with_comment_char(st, function()
+    if states[buf] ~= st then
+      return finish(nil, "the commit buffer changed")
+    end
+    local ctx = cached(st, opts)
+    if ctx then
+      return finish(ctx)
+    end
+    gather(st, parse(buf, st.cc, #st.initial > 0), opts, function(result, err)
+      if states[buf] ~= st then
+        return finish(nil, "the commit buffer changed")
+      end
+      finish(result, err)
+    end)
+  end)
+  return true
+end
+
 --- Generate a message for `buf` (gitcommit). A non-empty message is only replaced with `force`. `explicit`: somebody
 --- asked for it (a key, a command), so what goes wrong is reported in full.
 ---@param buf? integer
----@param opts? {amend?: boolean, force?: boolean, fresh?: boolean, explicit?: boolean}
+---@param opts? {amend?: boolean, force?: boolean, fresh?: boolean, explicit?: boolean, staged_only?: boolean}
 ---@return boolean started
 function M.generate(buf, opts)
   opts = opts or {}
   buf = resolve(buf)
+  local backend = require("slop.services.ai.backend")
+  if not backend.resolve("commit", cfg()).provider then
+    if opts.explicit then
+      log().notify(backend.missing, vim.log.levels.WARN)
+    end
+    return false
+  end
   local function say(msg)
     if opts.explicit then
       log().notify(msg, vim.log.levels.WARN)
@@ -786,21 +945,27 @@ function M.generate(buf, opts)
     return false
   end
   local st = states[buf] or M.attach(buf, { auto = false })
-  if not st then
+  if not st or not vim.bo[buf].modifiable then
     log().notify("this commit buffer is not modifiable", vim.log.levels.WARN)
     return false
   end
   if not st.cc then
     -- what counts as the message depends on the comment character: go on once git answered
+    cancel(st)
+    local seq, tick = st.seq, api.nvim_buf_get_changedtick(buf)
+    st.status = "gathering"
     with_comment_char(st, function()
-      if states[buf] == st then
-        M.generate(buf, opts)
+      if states[buf] == st and st.seq == seq then
+        st.status = "idle"
+        if api.nvim_buf_get_changedtick(buf) == tick then
+          M.generate(buf, opts)
+        end
       end
     end)
     return true
   end
-  local parsed = parse(buf, st.cc, true)
-  if not vacant(parsed) then
+  local parsed = parse(buf, st.cc, #st.initial > 0)
+  if not vacant(st, parsed) then
     if not opts.force then
       say("the commit message is not empty (regenerate or :Slop commit! replaces it)")
       return false
@@ -825,21 +990,13 @@ function M.generate(buf, opts)
     end
     local modified = vim.bo[buf].modified
     api.nvim_buf_set_lines(buf, 0, last, false, keep)
-    local tick = api.nvim_buf_get_changedtick(buf)
-    local removed = vim.list_slice(lines, 1, last)
-    st.restore = function()
-      if api.nvim_buf_get_changedtick(buf) ~= tick or not vim.bo[buf].modifiable then
-        return -- edited since: the user is at it
-      end
-      api.nvim_buf_call(buf, function()
-        pcall(vim.cmd, "undojoin") -- with the removal: one undo step that changes nothing
-        api.nvim_buf_set_lines(buf, 0, #keep, false, removed)
-        if not modified then
-          vim.bo[buf].modified = false
-        end
-      end)
-    end
-    parsed = parse(buf, st.cc, true)
+    st.draft = {
+      tick = api.nvim_buf_get_changedtick(buf),
+      lines = vim.list_slice(lines, 1, last),
+      cleared = keep,
+      remaining = git().parse_commit_buffer(keep, { comment_char = st.cc, diff = false }).message,
+      modified = modified,
+    }
   end
   cancel(st)
   clear_ghost(st)
@@ -849,8 +1006,7 @@ function M.generate(buf, opts)
   local label = #st.variants > 0 and ("slop: generating variant %d…"):format(#st.variants + 1)
     or "slop: generating commit message…"
   set_status(st, label)
-  local secrets = require("slop.core.secrets")
-  if st.ctx and st.generation == secrets.generation() and not opts.fresh and opts.amend == nil then
+  if cached(st, opts) then
     request(st)
     return true
   end
@@ -867,7 +1023,7 @@ function M.generate(buf, opts)
       return
     end
     st.ctx = ctx
-    st.generation = secrets.generation()
+    st.generation = require("slop.core.secrets").generation()
     if check_stale(st) then
       return
     end
@@ -910,16 +1066,13 @@ local function pending(buf)
 end
 
 ---@param buf? integer
----@return boolean accepted  false when no commit suggestion is visible (keymaps fall through)
+---@return boolean accepted  false until a complete suggestion is visible
 function M.accept(buf)
   buf = resolve(buf)
   local st = shown(buf)
-  if not st then
+  if not st or st.status == "streaming" then
+    -- The final stop reason can still say the provider cut the message off.
     return false
-  end
-  if st.status == "streaming" then
-    cancel(st) -- accept what is visible now
-    set_status(st, nil)
   end
   return ghost().accept(buf)
 end
@@ -932,7 +1085,7 @@ function M.dismiss(buf)
   if not st then
     return false
   end
-  if not pending(buf) and not ours(buf) then
+  if not pending(buf) and not st.draft and not ours(buf) then
     return false
   end
   cancel(st)
@@ -1011,6 +1164,7 @@ end
 
 --- Forget every buffer (teardown).
 function M.reset()
+  preview_seq = preview_seq + 1
   for _, st in pairs(states) do
     cancel(st)
     clear_ghost(st)

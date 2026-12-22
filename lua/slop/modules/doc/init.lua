@@ -36,7 +36,15 @@ end
 ---@param kind? "func"|"class"|"type"
 ---@return slop.doc.Target? target, string? err
 function api.find(buf, pos, kind)
-  return require("slop.modules.doc.target").find(buf, pos, kind)
+  local target, err = require("slop.modules.doc.target").find(buf, pos, kind)
+  return target, err
+end
+
+--- Compare documented parameter names with the current signature locally.
+---@param opts? slop.doc.GenerateOpts
+---@return slop.doc.Check? result, string? err
+function api.check(opts)
+  return require("slop.modules.doc.check").check(opts)
 end
 
 local KINDS = { "func", "class", "type" }
@@ -70,11 +78,9 @@ return {
   name = "doc",
   description = "AI-written doc comments for the function/class/type at the cursor",
   services = { "ai" },
+  open_keys = { "provider", "api", "acp" },
   defaults = {
     enabled = true,
-    provider = "api",
-    api = {},
-    acp = {},
     max_tokens = 1024,
     timeout = 30000,
     temperature = 0.2,
@@ -128,6 +134,12 @@ return {
     func = cmd("func", "document the function at the cursor"),
     class = cmd("class", "document the class at the cursor"),
     type = cmd("type", "document the type at the cursor"),
+    check = {
+      desc = "check documented parameter names against the function signature locally",
+      impl = function()
+        require("slop.modules.doc.check").run()
+      end,
+    },
     cancel = {
       desc = "cancel the running request",
       impl = function()

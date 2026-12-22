@@ -57,6 +57,33 @@ function M.plug(module, name)
   return ("<Plug>(slop-%s-%s)"):format(module, (name:gsub("[_.]", "-")))
 end
 
+-- Multiple messages during BufReadPost can stop startup at a hit-enter
+-- prompt. Report explicit conflicts once, together, after startup.
+local conflicts, warned = {}, {}
+function M.warn_conflict(mode, lhs, plug)
+  local detail = ("%s %s already mapped; use %s"):format(mode, lhs, plug)
+  if warned[detail] then
+    return
+  end
+  warned[detail] = true
+  conflicts[#conflicts + 1] = detail
+  if #conflicts == 1 then
+    vim.schedule(function()
+      local batch = conflicts
+      conflicts = {}
+      local message = "slop: " .. batch[1]
+      if #batch > 1 or vim.fn.strdisplaywidth(message) > vim.o.columns - 15 then
+        local log = require("slop.core.log").scope("keymaps")
+        for _, item in ipairs(batch) do
+          log.info("%s", item)
+        end
+        message = ("slop: %d key conflict(s); see :Slop log"):format(#batch)
+      end
+      vim.notify_once(message, vim.log.levels.WARN)
+    end)
+  end
+end
+
 local function modes(m)
   return type(m) == "table" and m or { m }
 end
@@ -634,11 +661,17 @@ function M.apply(module, spec, cfg, opts)
       apply_local(km, nil)
     elseif not s.buffer and km.lhs and not (opts.skip_lhs and opts.skip_lhs[km.name]) then
       for _, mode in ipairs(km.modes) do
-        if vim.fn.maparg(km.lhs, mode) == "" and vim.fn.hasmapto(km.plug, mode) == 0 then
+        local current = vim.fn.maparg(km.lhs, mode)
+        if current == "" and vim.fn.hasmapto(km.plug, mode) == 0 then
           vim.keymap.set(mode, km.lhs, km.plug, { remap = true, desc = "slop: " .. s.desc:gsub("^slop: ", "") })
           local set = vim.fn.maparg(km.lhs, mode, false, true)
           -- the lhs as mapped (<leader> expanded): remove() must find it after a mapleader change
           table.insert(applied[module], { mode = mode, lhs = set.lhs or km.lhs, rhs = set.rhs })
+        elseif current ~= "" and current ~= km.plug then
+          local raw = require("slop.config").raw()[module]
+          if type(raw) == "table" and require("slop.core.util").tbl_get(raw.keymaps or {}, km.name) == km.lhs then
+            M.warn_conflict(mode, km.lhs, km.plug)
+          end
         end
       end
     end

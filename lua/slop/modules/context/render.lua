@@ -15,6 +15,10 @@ local uv = vim.uv
 ---@field tkey? string   what the text float shows (skip identical redraws)
 ---@field gkey? string   what the gutter float shows
 ---@field groups slop.context.Group[]
+---@field cursor? integer  cursor line and source tick at the last draw
+---@field tick? integer
+---@field winline? integer  cursor screen row at the last update
+---@field first_rel? integer  first header's relative distance when the gutter depends on it
 ---@field src? integer   source buffer the cached captures belong to
 ---@field caps? table<string, {segs: slop.context.Seg[], ms: number}>  treesitter captures per header (row + text)
 ---@field ncaps? integer
@@ -34,7 +38,7 @@ local S = {
   late = nil, ---@type slop.util.Debounced?  captures left out after a slow copy
   seen_buf = nil, ---@type integer?  buffer and changedtick of the last request()
   seen_tick = nil, ---@type integer?
-  pending = nil, ---@type boolean|string|nil  `force` of an update that waits for the buffer to be parsed
+  pending = nil, ---@type {win: integer, buf: integer, force?: boolean|string}?  update waiting for a parse
   announced = false, -- an update is scheduled for the end of that parse
 }
 M._state = S
@@ -98,6 +102,7 @@ function M.close(win)
     st.gwin = nil
   end
   st.tkey, st.gkey, st.groups = nil, nil, {}
+  st.winline, st.first_rel = nil, nil
 end
 
 --- Hide and forget the context of `win` (WinClosed).
@@ -125,16 +130,16 @@ function M.close_all()
   end
 end
 
---- Free the contexts of windows that are gone and, for an update of the current window `keep`, close the floats
---- of every other window. WinClosed / WinLeave do that, but they never arrive for a window closed or left with
+--- Free the contexts of windows that are gone and close the floats of every window except the current one.
+--- WinClosed / WinLeave do that, but they never arrive for a window closed or left with
 --- `:noautocmd`, under 'eventignore' or from inside another autocmd (autocmds do not nest by default): the floats
 --- of a closed window stayed on screen for good, re-anchored to the top left corner of the editor.
----@param keep? integer
+---@param keep integer
 local function sweep(keep)
   for win, st in pairs(S.wins) do
     if not valid_win(win) then
       M.free(win)
-    elseif keep and win ~= keep and (st.fwin or st.gwin) then
+    elseif win ~= keep and (st.fwin or st.gwin) then
       M.close(win)
     end
   end
@@ -216,7 +221,10 @@ local function place(w, buf, conf, winhl)
     log().debug("open float: %s", nw)
     return nil
   end
-  local o = { win = nw }
+  local o = { win = nw, scope = "local" }
+  -- The source may be bound to a diff or another split. Neither scratch window belongs to that group.
+  api.nvim_set_option_value("scrollbind", false, o)
+  api.nvim_set_option_value("cursorbind", false, o)
   api.nvim_set_option_value("winhighlight", winhl, o)
   api.nvim_set_option_value("wrap", false, o)
   api.nvim_set_option_value("foldenable", false, o)
@@ -477,12 +485,13 @@ local function fill_text(st, src, groups, rows, force)
   if late and S.late then
     S.late()
   end
+  -- Set the display policy before exposing any text, including when reusing another file's scratch buffer.
+  vim.b[buf].slop_context_source = src
+  vim.b[buf].slop_secret_path = require("slop.core.secrets").effective_path(src)
   api.nvim_buf_clear_namespace(buf, ns(), 0, -1)
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   set_option("tabstop", vim.bo[src].tabstop, { buf = buf })
   set_option("vartabstop", vim.bo[src].vartabstop, { buf = buf })
-  -- cloak (and core.secrets) treat the float like the file it shows
-  vim.b[buf].slop_secret_path = require("slop.core.secrets").effective_path(src)
   apply(buf, segs)
   if not cfg.separator then
     bottom(buf, #lines - 1)
@@ -545,6 +554,8 @@ local function draw(win, info, groups, height, force)
     S.wins[win] = st
   end
   st.groups = groups
+  st.cursor, st.tick = cursor, api.nvim_buf_get_changedtick(src)
+  st.winline = vim.fn.winline()
 
   -- the text is part of the key, not the buffer's changedtick: typing below the headers changes neither float
   local rows, shape, text = {}, {}, {}
@@ -595,11 +606,12 @@ local function draw(win, info, groups, height, force)
     if close_win(st.gwin) then
       st.gwin = nil
     end
-    st.gkey = nil
+    st.gkey, st.first_rel = nil, nil
     return
   end
   local moving = vim.wo[win].relativenumber or vim.wo[win].statuscolumn ~= ""
-  local gkey = layout .. ":" .. (moving and cursor or "")
+  st.first_rel = moving and relnum(win, groups[1].row + 1, cursor) or nil
+  local gkey = layout .. ":" .. (moving and cursor or "") .. ":" .. (st.first_rel or "")
   if force or st.gkey ~= gkey or not valid_win(st.gwin) then
     st.gkey = nil
     fill_gutter(st, win, groups, cursor, info.textoff)
@@ -615,6 +627,46 @@ local function draw(win, info, groups, height, force)
   end
 end
 
+--- Typing an unfinished `if ... then` can turn an enclosing Lua function into an ERROR. Keep only unchanged
+--- headers inside that error, while still typing on the same line or adding a line. pick() reapplies the
+--- current screen and cursor limits. Navigation always uses the parser's actual scopes.
+---@param win integer
+---@param cands slop.context.Candidate[]
+---@param first integer
+local function recover(win, cands, first)
+  local st = S.wins[win]
+  local src = api.nvim_win_get_buf(win)
+  if not st or st.src ~= src or not st.tkey or not valid_win(st.fwin) or not valid_buf(st.buf) then
+    return
+  end
+  local cursor = api.nvim_win_get_cursor(win)[1]
+  if cursor ~= st.cursor and (cursor - 1 ~= st.cursor or api.nvim_buf_get_changedtick(src) == st.tick) then
+    return
+  end
+  local present = {}
+  for _, c in ipairs(cands) do
+    present[c.row] = true
+  end
+  local offset = 0
+  for _, g in ipairs(st.groups) do
+    local last = g.row + g.rows
+    if last > cursor - 1 then
+      break
+    end
+    if g.row >= first and not present[g.row] then
+      local old = api.nvim_buf_get_lines(st.buf, offset, offset + g.rows, false)
+      if not vim.deep_equal(old, api.nvim_buf_get_lines(src, g.row, last, false)) then
+        break
+      end
+      cands[#cands + 1] = { row = g.row, col = g.col, last = last - 1 }
+    end
+    offset = offset + g.rows
+  end
+  table.sort(cands, function(a, b)
+    return a.row < b.row
+  end)
+end
+
 --- The parse an update waited for is done: update (once, however many updates waited).
 local function parsed()
   if S.announced then
@@ -623,7 +675,7 @@ local function parsed()
   S.announced = true
   vim.schedule(function()
     S.announced = false
-    if S.cfg then
+    if S.cfg and S.pending then
       M.update()
     end
   end)
@@ -655,9 +707,12 @@ end
 ---@param force? boolean|string
 ---@param sync? boolean
 function update(win, force, sync)
-  local current = win == nil or win == 0
-  win = current and api.nvim_get_current_win() or win
-  sweep(current and win or nil)
+  local current = api.nvim_get_current_win()
+  sweep(current)
+  if win and win ~= 0 and win ~= current then
+    return
+  end
+  win = current
   if M.hidden(win) then
     M.close(win)
     return
@@ -667,23 +722,31 @@ function update(win, force, sync)
   if not info then
     return
   end
-  if S.pending ~= nil then
+  local st = S.wins[win]
+  if st and st.src ~= info.bufnr then
+    M.close(win) -- a buffer switch without BufLeave: never carry its header across an async parse
+  end
+  local pending = S.pending
+  S.pending = nil
+  if pending and pending.win == win and pending.buf == info.bufnr then
     -- the update that waited for the parse wanted this much (true beats "soft")
-    force = (force == true or S.pending == true) and true or force or S.pending
-    S.pending = nil
+    force = (force == true or pending.force == true) and true or force or pending.force
   end
   local limit = info.height - 1 - (cfg.separator and 1 or 0)
-  local ok, groups, height = pcall(scopes().compute, win, cfg, limit, not sync and parsed or nil)
+  local ok, groups, height = pcall(scopes().compute, win, cfg, limit, not sync and parsed or nil, recover)
   if not ok then
     log().debug("compute: %s", groups)
+    M.close(win)
+    return
+  end
+  if win ~= api.nvim_get_current_win() or info.bufnr ~= api.nvim_get_current_buf() then
     M.close(win)
     return
   end
   if groups == false then
     -- the buffer is being parsed: what is shown stays (while typing in a scope its context does not change),
     -- unless it would cover the cursor line now
-    S.pending = force or false
-    local st = S.wins[win]
+    S.pending = { win = win, buf = info.bufnr, force = force }
     if st and valid_win(st.fwin) and api.nvim_win_get_height(st.fwin) > height then
       M.close(win)
     end
@@ -691,8 +754,10 @@ function update(win, force, sync)
   end
   if not groups or height == 0 then
     M.close(win)
-    if S.wins[win] then
-      S.wins[win].groups = {}
+    if groups and st and st.src == info.bufnr then
+      -- A closed fold can leave no space at all (e.g. with a separator). Notice it reopening, too.
+      st.winline = vim.fn.winline()
+      st.cursor, st.tick = api.nvim_win_get_cursor(win)[1], api.nvim_buf_get_changedtick(st.src)
     end
     return
   end
@@ -711,7 +776,10 @@ end
 function M.groups(win)
   win = (win == nil or win == 0) and api.nvim_get_current_win() or win
   local st = S.wins[win]
-  return st and valid_win(st.fwin) and st.groups or {}
+  if not st or win ~= api.nvim_get_current_win() or st.src ~= api.nvim_get_current_buf() then
+    return {}
+  end
+  return valid_win(st.fwin) and st.groups or {}
 end
 
 --- Leading + trailing throttle of M.update(current window): runs at once unless it ran within THROTTLE_MS, else
@@ -784,7 +852,7 @@ function M.start(cfg)
       S.recolor()
     end
   end)
-  au({ "BufEnter", "WinEnter", "WinResized", "VimResized", "BufReadPost", "BufNewFile" }, function()
+  au({ "BufEnter", "WinEnter", "WinResized", "VimResized", "BufReadPost", "BufNewFile", "InsertLeave" }, function()
     vim.schedule(M.request)
   end)
   -- 'incsearch' moves the view (and the cursor, to the match) while a pattern is typed, without CursorMoved or
@@ -801,6 +869,85 @@ function M.start(cfg)
   end
   -- FileType: the parser / treesitter highlighter usually starts there, after the first BufEnter
   au("FileType", forced)
+  -- A rename can put a displayed header under a new cloak rule. Retag the scratch buffer immediately,
+  -- even when the next parse will take several frames. A buffer-local toggle also changes its masks.
+  local function invalidate_masks(src)
+    for _, st in pairs(S.wins) do
+      if (not src or st.src == src) and valid_buf(st.buf) and valid_buf(st.src) then
+        vim.b[st.buf].slop_secret_path = require("slop.core.secrets").effective_path(st.src)
+        st.tkey = nil
+        if valid_win(st.fwin) then
+          pcall(api.nvim__redraw, { win = st.fwin, valid = false, flush = false })
+        end
+      end
+    end
+    vim.schedule(M.request)
+  end
+  au("BufFilePost", function(ev)
+    invalidate_masks(ev.buf)
+  end)
+  au("User", function(ev)
+    invalidate_masks(ev.data and ev.data.buf)
+  end, { pattern = "SlopCloakToggled" })
+
+  -- Closing a fold can move the cursor on screen without moving it in the buffer or scrolling the window.
+  -- `zE` doesn't change an option, and on 0.12.0 `zM` and `zR` don't fire OptionSet either.
+  local fold_pending, after_z = false, false
+  local function folds_changed()
+    if fold_pending then
+      return
+    end
+    fold_pending = true
+    vim.schedule(function()
+      fold_pending = false
+      if S.cfg then
+        local st = S.wins[api.nvim_get_current_win()]
+        if st then
+          st.gkey = nil -- a statuscolumn may also draw the fold itself
+        end
+        M.update()
+      end
+    end)
+  end
+  vim.on_key(function(key)
+    if after_z then
+      after_z = false
+      if key:match("^[aAcCdDEfFimMnNoOrRvxX]$") then
+        folds_changed()
+      end
+    elseif key == "z" and S.enabled and api.nvim_get_mode().mode:match("^[nvV\22]") then
+      after_z = true
+    end
+  end, ns())
+  au("OptionSet", function()
+    if not S.drawing and api.nvim_win_get_config(0).relative == "" then
+      folds_changed()
+    end
+  end, { pattern = { "foldenable", "foldlevel", "foldmethod", "foldexpr", "foldminlines", "foldnestmax" } })
+  -- :foldclose, :foldopen and fold-column clicks need not change an option, topline or cursor position.
+  -- Sample only the screen row and (for a moving gutter) one relative number. Never parse on an idle check.
+  au("SafeState", function()
+    local win = api.nvim_get_current_win()
+    local st = S.wins[win]
+    if fold_pending or S.drawing or (S.timer and S.timer:is_active()) then
+      return
+    end
+    if not st or not st.winline or st.src ~= api.nvim_get_current_buf() then
+      return
+    end
+    local cursor = api.nvim_win_get_cursor(win)[1]
+    if cursor ~= st.cursor or st.tick ~= api.nvim_buf_get_changedtick(st.src) then
+      return
+    end
+    local first = st.groups[1]
+    if
+      vim.fn.winline() ~= st.winline
+      or (st.first_rel and first and relnum(win, first.row + 1, cursor) ~= st.first_rel)
+    then
+      st.winline = nil -- disarm until the next completed update, including while a parse is pending
+      folds_changed()
+    end
+  end)
   -- skip draw()'s own option writes on the floats: each one would schedule another forced draw, which
   -- writes them again (an endless, growing loop that starves vim.wait, e.g. conform's format-on-save).
   -- Floats never get a context, so options set on one (progress, pickers, ...) are skipped too: during
@@ -824,7 +971,8 @@ function M.start(cfg)
       "wrap",
     },
   })
-  au("WinLeave", function()
+  au({ "BufLeave", "WinLeave" }, function()
+    S.pending = nil
     M.close(api.nvim_get_current_win())
   end)
   au("WinClosed", function(ev)
@@ -868,11 +1016,12 @@ function M.start(cfg)
         M.update(nil, true)
       end
     end, M.RECOLOR_MS)
-  S.late = S.late or util.debounce(function()
-    if S.cfg then
-      M.update(nil, "soft")
-    end
-  end, M.SLOW_PAUSE_MS)
+  S.late = S.late
+    or util.debounce(function()
+      if S.cfg then
+        M.update(nil, "soft")
+      end
+    end, M.SLOW_PAUSE_MS)
   vim.schedule(function()
     if S.cfg then
       M.update()
@@ -890,6 +1039,7 @@ function M.reconfigure(cfg)
 end
 
 function M.stop()
+  vim.on_key(nil, ns())
   for _, win in ipairs(vim.tbl_keys(S.wins)) do
     M.free(win)
   end

@@ -10,6 +10,7 @@
 local M = {}
 
 local group = nil ---@type integer?
+local silent = false
 
 local function pascal(s)
   return (s:gsub("[_%-.]+(%w)", string.upper):gsub("^%l", string.upper))
@@ -23,16 +24,55 @@ function M.pattern(module, event)
   return "Slop" .. ((module and module ~= "") and pascal(module) or "") .. pascal(event)
 end
 
+local function report(pattern, err)
+  -- An ERROR notification inside an Ex command can itself abort the command.
+  local log = require("slop.core.log")
+  local reason = tostring(err):match("^[^\n]*"):gsub("^Lua callback: ", "")
+  vim.schedule(function()
+    -- The default vim.notify also sets v:errmsg. Preserve any error raised since dispatch.
+    local saved = vim.v.errmsg
+    pcall(log.notify, ("slop: %s handler failed: %s"):format(pattern, reason), vim.log.levels.ERROR)
+    vim.v.errmsg = saved
+  end)
+end
+
+--- Preserve an explicit :silent Slop while dispatching its synchronous User events.
+---@private
+function M._silent(fn, ...)
+  local saved = silent
+  silent = true
+  local ok, result = pcall(fn, ...)
+  silent = saved
+  if not ok then
+    error(result, 0)
+  end
+  return result
+end
+
 --- Fire `User Slop<Module><Event>`. Safe from fast contexts (scheduled there).
---- A failing handler is reported by Neovim and does not stop the emitter; but inside a command (e.g. the
---- BufReadPre of a `:edit`) it fails that command, so don't emit from there (see registry.load()).
 ---@param module string?
 ---@param event string
 ---@param data? any  passed as `ev.data` (must be serialisable: no functions/userdata)
 function M.emit(module, event, data)
   local pattern = M.pattern(module, event)
   local function fire()
-    vim.api.nvim_exec_autocmds("User", { pattern = pattern, modeline = false, data = data })
+    -- An error in a native User autocmd can fail the enclosing :Slop and skip the other listeners.
+    -- pcall(nvim_exec_autocmds, ...) misses it. :silent! keeps dispatch going; :unsilent restores
+    -- ordinary messages. Keep the payload in Lua and restore the outer dispatch on nested emits.
+    local events = require("slop.core.events")
+    local previous, saved = events._fire, vim.v.errmsg
+    events._fire = function()
+      vim.api.nvim_exec_autocmds("User", { pattern = pattern, modeline = false, data = data })
+    end
+    vim.v.errmsg = ""
+    local mods = silent and "silent!" or "silent! unsilent"
+    local ok, err = pcall(vim.api.nvim_exec2, mods .. " lua require('slop.core.events')._fire()", {})
+    local message = vim.v.errmsg
+    events._fire, vim.v.errmsg = previous, saved
+    -- Vimscript errors such as E492 reach us only through v:errmsg, including in a successful exec2.
+    if not ok or message ~= "" then
+      report(pattern, ok and message or err)
+    end
   end
   if vim.in_fast_event() then
     vim.schedule(fire)
@@ -63,7 +103,12 @@ function M.on(module, event, cb, opts)
     once = opts.once,
     desc = opts.desc or ("slop: " .. M.pattern(module, event)),
     callback = function(ev)
-      return cb(ev.data, ev)
+      local ok, result = pcall(cb, ev.data, ev)
+      if not ok then
+        report(ev.match, result)
+        return
+      end
+      return result
     end,
   })
 end

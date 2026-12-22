@@ -9,23 +9,65 @@
             git diff --check
             npm test
             npm run build
+            @Test one :: npm test -- {{file}}
 <
         Blank lines and lines whose first non-blank character is `#` are
-        ignored. Keep the file and its directory local to the project;
-        slop refuses symbolic links at either path.
+        ignored. Slop refuses symbolic links at the file or any component
+        of `project.dir`, including a nested directory such as `.config/nvim`.
+
+        From help, the project is resolved from the working directory.
+        Editing reuses a list window in this tab or opens the file in a
+        normal window, splitting when needed. A directory browser or a
+        read-only start page may be reused. Editable `nofile` buffers,
+        terminals, help, fixed windows and Slop results are preserved.
+        Use |:write| before picking your changes.
 
 :Slop command [pick]                      *:Slop-command* *:Slop-command-pick*
         Open the picker with `<leader>!` in Normal mode or run this command.
-        Each invocation reads the saved file. Type to filter the commands.
+        Each invocation reads the saved file. Filter by command or label.
         In the built-in picker, use <C-n> and <C-p> to move and <Esc> to
         cancel. The picker follows `ui.picker` (|slop-config|).
 
-        Press <CR> to put the selection on the command line, for example
-        `:!npm test`. Review it, especially in a project you just cloned.
-        You can edit the command, press <Esc> to cancel, or press <CR>
-        again to run it with |:!| in Neovim's current working directory.
-        Normal |:!| expansions apply: use `\%`, `\#` and `\!` for literal
-        percent, hash and exclamation marks.
+        Press <CR> to select a command. After any argument prompts, review
+        the editable command line, e.g. `:!npm test`. Press <Esc> to cancel
+        or <CR> on that line to run it. Always check commands from a new
+        checkout.
+
+        The review shows the effective working directory (|:pwd|), including
+        a window-local |:lcd|. It warns if this differs from the project
+        supplying the list. Slop leaves the working directory unchanged.
+        With 'cmdheight' set to zero, the review temporarily reserves one
+        row so you can see the start of a wrapped command.
+
+        The review flags these |:!| expansions in the initial command, even
+        inside shell quotes: `!` recalls the previous shell command, `%` is
+        the current file and `#` normally means the alternate file. Use
+        `\!`, `\%` and `\#` for literals. Other |cmdline-special| items and
+        your edits follow the usual Ex and shell rules.
+
+Named commands and arguments                             *slop-command-args*
+
+Start a line with `@` followed by a label, whitespace, `::`, whitespace and
+the command. Only named commands prompt for arguments. For example: >
+
+    @Build all :: npm run build
+    @Test one :: npm test -- {{file}}
+    @Compare :: diff -- {{left}} {{right}}
+    @Repeat :: echo {{word}} {{word}}
+<
+Select "Test one" and enter `src/my test.js` at `Test one / file:`. With a
+POSIX shell the editable line reads `:!npm test -- 'src/my test.js'`.
+
+Use `{{name}}` for an unquoted shell argument. Names start with a letter
+or underscore and may also contain digits. Each distinct name prompts once
+in order of appearance via |vim.ui.input()|. <Esc> at any prompt cancels
+the whole command. An empty answer is an empty argument. Values must be
+single-line; slop uses `shellescape(value, 1)` to quote them for both the
+shell and |:!|. Slop rejects quoted or backslash-escaped placeholders. It
+does not validate arbitrary shell syntax. Avoid secrets: prompts and
+commands can enter history.
+Plain commands such as `echo before :: after` or `echo '{{word}}'` stay
+literal with respect to the named command syntax.
 
 Configuration and Lua API                                *slop-command-config*
 

@@ -16,7 +16,7 @@
 local M = {
   name = "ai",
   description = "AI providers (FIM/chat over HTTP), context gathering and ACP agents",
-  open_keys = { "providers", "agents" },
+  open_keys = { "provider", "api", "acp", "providers", "agents" },
 }
 
 ---@class slop.ai.ProviderConfig
@@ -44,28 +44,8 @@ local M = {
 
 M.defaults = {
   enabled = true,
-  provider = "api",
-  api = {},
-  acp = {},
-  providers = {
-    fim = {
-      kind = "fim",
-      service = "mistral",
-      url = "https://api.mistral.ai/v1/fim/completions",
-      model = "codestral-latest",
-    },
-    chat = {
-      kind = "chat",
-      service = "mistral",
-      url = "https://api.mistral.ai/v1/chat/completions",
-      model = "codestral-latest",
-    },
-  },
-  agents = {
-    vibe = { cmd = { "vibe-acp" } },
-    opencode = { cmd = { "opencode", "acp" } },
-    claude = { cmd = { "claude-agent-acp" } },
-  },
+  providers = {},
+  agents = {},
 }
 
 function M.check_api(pre, p, check, chat_only)
@@ -228,7 +208,8 @@ end
 
 -- api_key functions often ask a password manager (pass, op, security): call them once, not on every keystroke
 M.key_ttl = 5 * 60 * 1000
-local key_cache = setmetatable({}, { __mode = "k" }) ---@type table<slop.ai.ProviderConfig, {key: string, time: number}>
+M.key_failure_ttl = 60000
+local key_cache = setmetatable({}, { __mode = "k" }) ---@type table<slop.ai.ProviderConfig, {key?: string, err?: string, time: number, fn: function}>
 
 M.NOT_A_KEY = "more than a key (white space inside): give the key alone, e.g. the first line of a password entry"
 
@@ -269,22 +250,29 @@ function M.api_key(name_or_cfg)
   local source, var = M.api_key_source(p)
   if source == "function" then
     local cached = key_cache[p]
-    if cached and vim.uv.now() - cached.time < M.key_ttl then
-      return cached.key
+    if
+      cached
+      and cached.fn == p.api_key
+      and vim.uv.now() - cached.time < (cached.err and M.key_failure_ttl or M.key_ttl)
+    then
+      return cached.key, cached.err
     end
     local ok, key = pcall(p.api_key)
+    local err
     if not ok then
-      return nil, "api_key function failed: " .. tostring(key)
+      -- A helper's exception can contain its command line or credentials.
+      key, err = nil, "api_key function failed"
+    else
+      key = clean_key(type(key) == "string" and key or "")
+      if key == nil then
+        err = "api_key function returned " .. M.NOT_A_KEY
+      elseif key == "" then
+        key, err = nil, "api_key function returned no key"
+      end
     end
-    key = type(key) == "string" and key or ""
-    key = clean_key(key)
-    if key == nil then
-      return nil, "api_key function returned " .. M.NOT_A_KEY
-    elseif key == "" then
-      return nil, "api_key function returned no key"
-    end
-    key_cache[p] = { key = key, time = vim.uv.now() }
-    return key
+    vim.uv.update_time() -- a synchronous key helper may have taken seconds
+    key_cache[p] = { key = key, err = err, time = vim.uv.now(), fn = p.api_key }
+    return key, err
   elseif source == "env" then
     if not M.valid_var(var) then
       return nil, M.no_var_reason(p)
@@ -301,7 +289,7 @@ function M.api_key(name_or_cfg)
 end
 
 ---@class slop.ai.FimRequest
----@field provider? string|slop.ai.ProviderConfig  provider name (or an inline config)
+---@field provider string|slop.ai.ProviderConfig  provider name (or an inline config)
 ---@field prompt string                   text before the cursor (already redacted)
 ---@field suffix string                   text after the cursor (already redacted)
 ---@field max_tokens? integer
@@ -321,7 +309,8 @@ end
 ---@field content string                  already redacted
 
 ---@class slop.ai.ChatRequest
----@field provider? string|slop.ai.ProviderConfig
+---@field progress_id? string             id of the native spinner for this same request
+---@field provider string|slop.ai.ProviderConfig
 ---@field messages slop.ai.ChatMessage[]
 ---@field system? string                  prepended system prompt
 ---@field max_tokens? integer
@@ -334,7 +323,8 @@ end
 ---@field source? string                 label for User SlopAiRequest* events (default: the calling slop module)
 
 ---@class slop.ai.Error : slop.http.Error
----@field kind "timeout"|"cancelled"|"curl"|"http"|"spawn"|"decode"|"config"|"acp"
+---@field kind "timeout"|"cancelled"|"curl"|"http"|"spawn"|"decode"|"config"|"acp"|"truncated"|"incomplete"
+---@field partial? string   truncated Edit answer for the recovery buffer only
 
 local function dead_handle()
   return {
@@ -360,6 +350,19 @@ end
 
 local request_id = 0
 local active = {}
+
+--- Cancel exactly the request named by a SlopAiRequestStarted event.
+--- Completion still belongs to the transport's normal on_done callback.
+---@param id integer
+---@return boolean dispatched
+function M.cancel(id)
+  local handle = active[id]
+  if not handle or (handle.is_active and not handle:is_active()) then
+    return false
+  end
+  local ok, result = pcall(handle.cancel, handle)
+  return ok and result ~= false
+end
 
 function M.stop_all()
   for _, handle in pairs(active) do
@@ -389,6 +392,7 @@ function M.dispatch(kind, req, label, model, finish, start)
   local id, t0 = request_id, vim.uv.hrtime()
   local info = {
     id = id,
+    progress_id = req.progress_id,
     kind = kind,
     provider = label,
     model = model,
@@ -429,6 +433,32 @@ function M.dispatch(kind, req, label, model, finish, start)
   return handle
 end
 
+-- Some compatible servers omit this field. If a chat model does report a
+-- stop, require an ordinary completion before handing text to a review.
+local finished_normally = { stop = true, end_turn = true, stop_sequence = true, eos = true, eos_token = true }
+local function stop_error(reason)
+  if reason == nil or reason == vim.NIL or reason == "" then
+    return
+  end
+  local value = type(reason) == "string" and reason:lower() or ""
+  if finished_normally[value] then
+    return
+  end
+  if value == "model_context_window_exceeded" then
+    return {
+      kind = "truncated",
+      message = "AI answer cut off at the context window limit; reduce the input or requested change",
+    }
+  end
+  if value == "length" or value == "max_tokens" or value == "model_length" then
+    return {
+      kind = "truncated",
+      message = "AI answer cut off at max_tokens; increase the token limit or reduce the requested change",
+    }
+  end
+  return { kind = "incomplete", message = "The provider stopped without returning a complete answer" }
+end
+
 ---@param kind "fim"|"chat"
 ---@param req table
 ---@param finish fun(text: string?, items: string[]?, err: slop.ai.Error?)
@@ -443,6 +473,9 @@ local function run(kind, req, finish, on_text)
   end
   if not require("slop.config").ai_enabled() then
     return fail(cb, "config", "AI is disabled")
+  end
+  if req.provider == nil then
+    return fail(cb, "config", require("slop.services.ai.backend").missing)
   end
   if type(p) ~= "table" then
     return fail(cb, "config", ("unknown AI provider %s"):format(vim.inspect(req.provider)))
@@ -525,6 +558,7 @@ local function run(kind, req, finish, on_text)
   local acc = {}
   local text = ""
   local stream_err
+  local incomplete
   local bad_chunk -- first chunk the adapter could not read (an error only when no text came at all)
   local chunks = 0 -- events of the stream, whatever they held
   local shown = ""
@@ -533,13 +567,17 @@ local function run(kind, req, finish, on_text)
     hreq.stream = adapter.stream_mode or "sse"
     hreq.on_chunk = function(chunk)
       chunks = chunks + 1
-      local ok, delta, _, emsg = pcall(adapter.delta, chunk, akind)
+      local ok, delta, _, emsg, reason = pcall(adapter.delta, chunk, akind)
       if not ok then
         bad_chunk = bad_chunk or (tostring(delta):gsub("^[^\n]-:%d+: ", ""))
         return
       end
       if emsg then
         stream_err = stream_err or emsg
+      end
+      if kind == "chat" then
+        -- Later metadata / [DONE] must not clear an earlier refusal.
+        incomplete = incomplete or stop_error(reason)
       end
       if not delta then
         return
@@ -622,7 +660,12 @@ local function run(kind, req, finish, on_text)
       -- a body of another shape (another server's endpoint) must still end in exactly one on_done
       local parsed, perr = pcall(function()
         if akind == "chat" then
-          text = adapter.parse_chat(body) or ""
+          local stop_reason
+          text, stop_reason = adapter.parse_chat(body)
+          text = text or ""
+          if kind == "chat" then
+            incomplete = stop_error(stop_reason)
+          end
         else
           items = adapter.parse_fim(body) or {}
           text = items[1] or ""
@@ -632,9 +675,20 @@ local function run(kind, req, finish, on_text)
         local why = tostring(perr):gsub("^[^\n]-:%d+: ", "")
         return finish(nil, nil, { kind = "decode", message = "unexpected response: " .. why })
       end
-      if eventless and text == "" then
+      if eventless and text == "" and not incomplete then
         return no_stream()
       end
+    end
+    -- FIM is deliberately bounded mid-block. A chat answer, on the other
+    -- hand, may be about to replace an entire file, docstring or draft.
+    if incomplete then
+      -- Ask can show a clearly marked partial answer without making it part
+      -- of the next conversation. Never offer it as a replacement or draft.
+      local partial = req.source == "ask" and incomplete.kind == "truncated" and text ~= "" and text or nil
+      if req.source == "edit" and incomplete.kind == "truncated" and text ~= "" then
+        incomplete.partial = text
+      end
+      return finish(partial, nil, incomplete)
     end
     if chat_fim then
       items = require("slop.services.ai.chat_fim").parse(text)
@@ -678,8 +732,27 @@ end
 local function provider_health(name, p, path)
   path = path or "ai.providers." .. name
   local h = vim.health
+  if type(p.model) ~= "string" or not p.model:find("%S") then
+    h.error(path .. ".model is undefined. Choose a model in |slop-ai-api|.")
+  end
+  if type(p.url) ~= "string" or not p.url:find("%S") then
+    h.error(path .. ".url is undefined. Configure an endpoint in |slop-ai-api|.")
+  end
   local source, var = M.api_key_source(p)
-  local label = ("provider `%s` (%s, %s, %s)"):format(name, tostring(p.kind), tostring(p.service), tostring(p.model))
+  local label = ("provider `%s` (%s, %s, %s)"):format(
+    name,
+    tostring(p.kind or "undefined"),
+    tostring(p.service or "custom"),
+    tostring(p.model or "undefined")
+  )
+  if
+    (p.model == "codestral-latest" or p.model == "codestral-2508" or p.model == "codestral-25-08")
+    and (p.service == "mistral" or p.service == "codestral")
+  then
+    h.warn(("provider `%s`: Codestral retirement date: 2026-12-31"):format(name), {
+      "Choose another supported model and endpoint; see :help slop-ai",
+    })
+  end
   if source == "env" and not M.valid_var(var) then
     -- never echo the value: it is most likely the key itself
     h.error(("provider `%s`: %s"):format(name, M.no_var_reason(p)), {
@@ -699,10 +772,16 @@ local function provider_health(name, p, path)
           shown:match("^%$(.+)$") or "<the variable>",
           path
         ),
+        "See |slop-ai-api| for key configuration.",
       })
     end
   elseif source == "function" then
-    h.ok(label .. ": key from api_key function")
+    local cached = key_cache[p]
+    if cached and cached.err then
+      h.warn(label .. ": last api_key lookup failed; automatic retries are rate-limited")
+    else
+      h.info(label .. ": api_key function configured (not called by this check)")
+    end
   else
     h.info(label .. ": no API key configured")
   end
@@ -725,7 +804,9 @@ function M.health_provider(name, opts)
     name = opts.path or "ai.api"
   end
   if type(p) ~= "table" then
-    vim.health.error(("provider `%s` is not configured in ai.providers"):format(tostring(name)))
+    vim.health.error(
+      ("provider `%s` is not configured in ai.providers; see |slop-ai-overrides|"):format(tostring(name))
+    )
     return nil
   end
   if opts.kind and p.kind ~= opts.kind then
@@ -749,11 +830,8 @@ function M.health()
     return h.info("AI is disabled")
   end
   local c = cfg()
-  local raw = require("slop.config").raw().ai or {}
-  if raw.provider or raw.api or raw.acp then
-    -- The module sections report the provider actually used (including overrides).
-    return h.info("Default AI provider: " .. (c.provider == "acp" and "ACP" or "API"))
-  end
+  local route = require("slop.services.ai.backend").resolve("ai", c)
+  h.info("Shared AI provider: " .. (route.provider and route.provider:upper() or "undefined (see |slop-ai|)"))
   -- entries that are no table were reported with the config errors above
   for _, name in ipairs(M.providers()) do
     provider_health(name, c.providers[name])

@@ -556,9 +556,187 @@ describe("services.ai providers", function()
   end)
 
   it("providers() lists names, optionally by kind", function()
+    setup({ native = { kind = "fim", service = "ollama", model = "local", url = "http://localhost", api_key = false } })
+    assert.are.same({ "native" }, ai.providers())
+    assert.are.same({ "native" }, ai.providers("fim"))
+    assert.are.same({}, ai.providers("chat"))
+  end)
+
+  it("has no named providers or agents on a fresh install and refuses unconfigured requests", function()
     setup({})
-    assert.are.same({ "chat", "fim" }, ai.providers())
-    assert.are.same({ "fim" }, ai.providers("fim"))
+    assert.same({}, ai.providers())
+    assert.is_nil(ai.provider("chat"))
+    assert.is_nil(ai.provider("fim"))
+    for _, name in ipairs({ "vibe", "opencode", "claude" }) do
+      assert.is_nil(ai.agent(name))
+    end
+    for _, method in ipairs({ "chat", "complete_fim" }) do
+      local result = wait_done(function(done)
+        ai[method]({ prompt = "hello", suffix = "", messages = {}, on_done = done })
+      end)
+      assert.equal("config", result.err.kind)
+      assert.matches(":Slop health", result.err.message)
+      assert.is_nil(result.value)
+    end
+  end)
+
+  it("uses an explicitly chosen chat model for both chat and completion", function()
+    srv = mock.start(function(_, res)
+      res.json(200, { choices = { { message = { content = "answer" }, finish_reason = "stop" } } })
+    end)
+    local p = { kind = "chat", service = "mistral", url = srv.url, model = "test-chat", api_key = false }
+    setup({ chat = p, fim = p })
+    local text = wait_done(function(done)
+      ai.chat({ provider = "chat", messages = { { role = "user", content = "question" } }, on_done = done })
+    end)
+    assert.equal("answer", text.value)
+    local items = wait_done(function(done)
+      ai.complete_fim({ provider = "fim", prompt = "a = ", suffix = ";", stream = false, on_done = done })
+    end)
+    assert.same({ "answer" }, items.value)
+    local body = vim.json.decode(srv.requests[2].body)
+    assert.equal("test-chat", body.model)
+    assert.matches("a = </before_cursor>", body.messages[#body.messages].content)
+    assert.matches("<after_cursor>;", body.messages[#body.messages].content)
+  end)
+
+  it("preserves native request bodies for existing named fim URL overrides", function()
+    srv = mock.start(function(_, res)
+      res.json(200, { choices = { { text = "value" } } })
+    end)
+    setup({ fim = { service = "ollama", model = "old-local", url = srv.url, api_key = false } })
+    local out = wait_done(function(done)
+      ai.complete_fim({ provider = "fim", prompt = "a = ", suffix = ";", stream = false, on_done = done })
+    end)
+    assert.is_nil(out.err)
+    assert.same({ "value" }, out.value)
+    local body = vim.json.decode(srv.requests[1].body)
+    assert.equal("a = ", body.prompt)
+    assert.equal(";", body.suffix)
+    assert.is_nil(body.messages)
+  end)
+
+  it("rejects partial chat responses for both JSON and SSE, including a separate final event", function()
+    local body, chunks
+    srv = mock.start(function(_, res)
+      if chunks then
+        res.stream(200, chunks)
+      else
+        res.json(200, body)
+      end
+    end)
+    setup({})
+    for _, case in ipairs({
+      { "openai", { choices = { { message = { content = "partial" }, finish_reason = "length" } } } },
+      { "mistral", { choices = { { text = "partial", finish_reason = "length" } } } },
+      { "gemini", { candidates = { { content = { parts = { { text = "x" } } }, finishReason = "MAX_TOKENS" } } } },
+      { "anthropic", { content = { { type = "text", text = "partial" } }, stop_reason = "max_tokens" } },
+      {
+        "anthropic",
+        { content = { { type = "text", text = "partial" } }, stop_reason = "model_context_window_exceeded" },
+        "truncated",
+        "context window",
+      },
+      { "openai", { choices = { { text = "partial", finish_reason = "content_filter" } } }, "incomplete" },
+      { "openai", { choices = { { message = { content = "partial", refusal = "refused" } } } }, "incomplete" },
+      { "openai", { choices = { { text = "partial", finish_reason = "unknown" } } }, "incomplete" },
+      { "anthropic", { content = { { type = "text", text = "partial" } }, stop_reason = "refusal" }, "incomplete" },
+      {
+        "gemini",
+        { candidates = { { content = { parts = { { text = "x" } } }, finishReason = "SAFETY" } } },
+        "incomplete",
+      },
+    }) do
+      local p = { kind = "chat", service = case[1], url = srv.url, model = "test", api_key = false }
+      for _, stream in ipairs({ false, true }) do
+        body, chunks = case[2], nil
+        if stream and case[1] == "anthropic" then
+          chunks = {
+            mock.sse({ type = "content_block_delta", delta = { text = "partial" } }),
+            mock.sse({ type = "message_delta", delta = { stop_reason = body.stop_reason } }),
+            mock.sse({ type = "message_stop" }),
+          }
+        elseif stream then
+          chunks = { mock.sse(body), mock.sse("[DONE]") }
+        end
+        local out = wait_done(function(done)
+          ai.chat({ messages = {}, provider = p, stream = stream, on_done = done, source = "edit" })
+        end)
+        assert.is_nil(out.value)
+        assert.equal(case[3] or "truncated", out.err and out.err.kind, case[1] .. " stream=" .. tostring(stream))
+        assert.matches(case[4] or (case[3] and "complete answer" or "max_tokens"), out.err.message)
+        if case[4] then
+          assert.equal("partial", out.err.partial)
+        end
+      end
+    end
+  end)
+
+  it("allows Ask to display a truncated JSON answer, but never a filtered one", function()
+    local reason = "length"
+    srv = mock.start(function(_, res)
+      res.json(200, { choices = { { message = { content = "partial" }, finish_reason = reason } } })
+    end)
+    setup({ ask = { kind = "chat", service = "openai", url = srv.url, model = "test", api_key = false } })
+    local function request(done)
+      ai.chat({ messages = {}, provider = "ask", stream = false, source = "ask", on_done = done })
+    end
+    local partial = wait_done(request)
+    assert.equal("truncated", partial.err.kind)
+    assert.equal("partial", partial.value)
+    reason = "content_filter"
+    local filtered = wait_done(request)
+    assert.equal("incomplete", filtered.err.kind)
+    assert.is_nil(filtered.value)
+  end)
+
+  it("ignores an empty interim finish reason but honors the final status", function()
+    local final = "stop"
+    srv = mock.start(function(_, res)
+      res.stream(200, {
+        mock.sse({ choices = { { delta = { content = "answer" }, finish_reason = "" } } }),
+        mock.sse({ choices = { { delta = {}, finish_reason = final } } }),
+        mock.sse("[DONE]"),
+      })
+    end)
+    setup({ streamed = { kind = "chat", service = "openai", url = srv.url, model = "test", api_key = false } })
+    local function request(done)
+      ai.chat({ messages = {}, provider = "streamed", stream = true, source = "commit", on_done = done })
+    end
+    local ok = wait_done(request)
+    assert.is_nil(ok.err)
+    assert.equal("answer", ok.value)
+    final = "content_filter"
+    local rejected = wait_done(request)
+    assert.is_nil(rejected.value)
+    assert.equal("incomplete", rejected.err.kind)
+  end)
+
+  it("cancels the request identified by the AI event and preserves its native progress id", function()
+    setup({})
+    local seen, done, calls = {}, nil, 0
+    for _, event in ipairs({ "RequestStarted", "RequestFinished" }) do
+      require("slop.core.events").on("ai", event, function(data)
+        seen[#seen + 1] = data
+      end)
+    end
+    ai.dispatch("chat", { source = "doc", progress_id = "spinner-test" }, "mock", "model", function(_, _, err)
+      done = err.kind
+    end, function(finish)
+      return {
+        cancel = function()
+          calls = calls + 1
+          finish(nil, nil, { kind = "cancelled" })
+        end,
+      }
+    end)
+    assert.is_false(ai.cancel(-1))
+    assert.is_true(ai.cancel(seen[1].id))
+    assert.is_false(ai.cancel(seen[1].id))
+    assert.equal(1, calls)
+    assert.equal("cancelled", done)
+    assert.equal("spinner-test", seen[1].progress_id)
+    assert.equal("spinner-test", seen[2].progress_id)
   end)
 
   it("chat_fim.parse handles fences and separators", function()
@@ -1045,8 +1223,8 @@ describe("services.ai providers", function()
       local out = wait_done(function(done)
         ai.chat({ provider = name, stream = false, messages = { { role = "user", content = "hi" } }, on_done = done })
       end)
-      local h = #srv.requests > n and srv.requests[#srv.requests].headers or {}
-      return h.authorization or h["x-api-key"] or h["x-goog-api-key"], out
+      local headers = #srv.requests > n and srv.requests[#srv.requests].headers or {}
+      return headers.authorization or headers["x-api-key"] or headers["x-goog-api-key"], out
     end
     assert.equal("Bearer sk-one-line", (header("bearer")))
     assert.equal("sk-one-line", (header("anthropic")))

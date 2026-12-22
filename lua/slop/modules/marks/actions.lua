@@ -4,6 +4,7 @@ local M = {}
 local api = vim.api
 local uv = vim.uv
 local store = require("slop.modules.marks.store")
+local sets = require("slop.modules.marks.sets")
 local events = require("slop.core.events")
 local log = require("slop.core.log").scope("marks")
 
@@ -28,7 +29,41 @@ end
 ---@param list slop.marks.List
 ---@param action string
 function M.changed(list, action)
-  events.emit("marks", "Changed", { root = list.root, count = #list.items, action = action })
+  events.emit("marks", "Changed", { root = list.root, set = list.name, count = #list.items, action = action })
+end
+
+local function focused_list()
+  local menu = package.loaded["slop.modules.marks.menu"]
+  return menu and menu.focused_list()
+end
+
+--- Queries and completion must not close a menu.
+function M.scope()
+  local list = focused_list()
+  return list and list.scope or store.scope()
+end
+
+--- Settle any menu edits first. Retain the actual list across the close: an
+--- unnamed menu, or a different window gaining focus, may resolve to another project.
+---@param switching? boolean  switching away is possible even if the old set cannot be read
+---@return slop.marks.List? list, string[]? paths
+local function list_for_action(switching)
+  local list, paths = focused_list(), nil
+  if list then
+    local ok
+    ok, paths = require("slop.modules.marks.menu").close()
+    if not ok then
+      return nil
+    end
+    store.sync(list)
+  else
+    list = store.current()
+  end
+  if list.read_error and not switching then
+    log.notify("cannot read marks: " .. list.read_error, vim.log.levels.ERROR)
+    return nil
+  end
+  return list, paths
 end
 
 --- Absolute path of a buffer that can be marked (a normal file buffer), else nil.
@@ -49,24 +84,34 @@ end
 --- Absolute path of a path the user gave (relative to the cwd, or absolute). A file of exactly that name wins
 --- (`posts.$id.tsx`, `~notes.md`, as completion offers them); otherwise `~` and `$VAR` are expanded.
 ---@param path string
+---@param removing? boolean
 ---@return string
-local function resolve(path)
+local function resolve(path, removing)
   local cwd = vim.fn.getcwd()
-  local literal = path:sub(1, 1) == "/" and path or (cwd ~= "" and vim.fs.joinpath(cwd, path) or nil)
+  local absolute = path:sub(1, 1) == "/" or path:match("^%a:[/\\]")
+  local literal = absolute and path or (cwd ~= "" and vim.fs.joinpath(cwd, path) or nil)
   if literal and uv.fs_stat(literal) then
     return vim.fs.normalize(literal, { expand_env = false })
+  end
+  if literal and removing and (path:find("$", 1, true) or path:sub(1, 1) == "~") then
+    -- Completion can still name a missing file whose literal name contains $VAR.
+    local list = focused_list() or store.current()
+    if store.index(list, store.rel(list, literal)) then
+      return vim.fs.normalize(literal, { expand_env = false })
+    end
   end
   return vim.fs.normalize(vim.fn.fnamemodify(vim.fs.normalize(path), ":p"))
 end
 
 --- Resolve a user-given path (relative to cwd, or absolute) or the current buffer.
 ---@param path? string
+---@param removing? boolean
 ---@return string? abs, integer? buf  buf = the current buffer when it is the target (its cursor is used)
-local function target(path)
+local function target(path, removing)
   local buf = api.nvim_get_current_buf()
   local cur = buf_file(buf)
   if path and path ~= "" then
-    local abs = resolve(path)
+    local abs = resolve(path, removing)
     return abs, abs == cur and buf or nil
   end
   return cur, buf
@@ -84,7 +129,10 @@ function M.add(path)
     log.notify("a path with a line break in it cannot be marked", vim.log.levels.WARN)
     return nil
   end
-  local list = store.current()
+  local list = list_for_action()
+  if not list then
+    return nil
+  end
   local rel = store.rel(list, abs)
   local i = store.index(list, rel)
   if i then
@@ -107,12 +155,15 @@ end
 ---@param path? string
 ---@return boolean removed
 function M.remove(path)
-  local abs = target(path)
+  local abs = target(path, true)
   if not abs then
     log.notify("current buffer is not a file", vim.log.levels.WARN)
     return false
   end
-  local list = store.current()
+  local list = list_for_action()
+  if not list then
+    return false
+  end
   local rel = store.rel(list, abs)
   local i = store.index(list, rel)
   if not i then
@@ -130,7 +181,10 @@ function M.remove(path)
 end
 
 function M.clear()
-  local list = store.current()
+  local list = list_for_action()
+  if not list then
+    return
+  end
   local n = #list.items
   list.items, list.touched = {}, {}
   if store.save(list) then
@@ -141,12 +195,81 @@ end
 
 ---@return slop.marks.Entry[]
 function M.list()
-  local list = store.current()
+  local list = focused_list() or store.current()
   local out = {}
   for i, item in ipairs(list.items) do
     out[i] = { path = item.path, file = store.abs(list, item.path), row = item.row, col = item.col }
   end
   return out
+end
+
+---@return string[]
+function M.sets()
+  local names, err = sets.names(M.scope())
+  if not names then
+    log.notify("cannot list mark sets: " .. err, vim.log.levels.ERROR)
+    return {}
+  end
+  return names
+end
+
+--- Switch or create a set. No marks file is written until the first change.
+---@param name string
+---@return boolean
+function M.set(name)
+  if not sets.valid(name) then
+    log.notify(
+      "invalid mark set: use 1–64 lowercase letters, digits, - or _; start with a letter or digit",
+      vim.log.levels.ERROR
+    )
+    return false
+  end
+  local list = list_for_action(true)
+  if not list then
+    return false
+  end
+  local target_list = store.get(list.scope, name)
+  if target_list.read_error then
+    log.notify("cannot read marks: " .. target_list.read_error, vim.log.levels.ERROR)
+    return false
+  end
+  if list.name ~= name and not list.read_error then
+    M.record(api.nvim_get_current_buf(), list)
+  end
+  local ok, err = sets.activate(list.scope, name)
+  if not ok then
+    log.notify("cannot switch mark set: " .. err, vim.log.levels.ERROR)
+    return false
+  end
+  info(("mark set: %s (%d)"):format(name, #target_list.items))
+  if list.name ~= name then
+    M.changed(target_list, "set")
+  end
+  return true
+end
+
+function M.pick_set()
+  local scope = M.scope()
+  local name = scope.name
+  local names = M.sets()
+  if #names == 0 then
+    return
+  end
+  vim.ui.select(names, {
+    prompt = "Mark set for " .. vim.fn.fnamemodify(scope.root, ":t"),
+    format_item = function(item)
+      return item == name and (item .. " (current)") or item
+    end,
+  }, function(choice)
+    if not choice or not require("slop.core.registry").is_loaded("marks") then
+      return
+    end
+    if M.scope() ~= scope or scope.name ~= name then
+      log.notify("project or set changed; pick a mark set again", vim.log.levels.WARN)
+      return
+    end
+    M.set(choice)
+  end)
 end
 
 --- Buffer of the file `file` (absolute, normalized), if there is one. An exact match of the name: vim.fn.bufnr()
@@ -161,29 +284,67 @@ local function file_buf(file)
   end
 end
 
+--- A visible window has the freshest cursor. A hidden file visited in this
+--- session has a last-exit mark; a mere bufload() has lastused == 0.
+local function live_cursor(buf)
+  if not (buf and api.nvim_buf_is_loaded(buf)) then
+    return
+  end
+  if buf == api.nvim_get_current_buf() then
+    return api.nvim_win_get_cursor(0)
+  end
+  if vim.fn.getbufinfo(buf)[1].lastused == 0 then
+    return
+  end
+  local win = vim.fn.bufwinid(buf)
+  if win == -1 then
+    win = vim.fn.win_findbuf(buf)[1]
+  end
+  if win then
+    return api.nvim_win_get_cursor(win)
+  end
+  return api.nvim_buf_get_mark(buf, '"')
+end
+
 --- Open a file (absolute path) with `cmd` and restore `row`/`col`.
 ---@param file string
 ---@param row integer
 ---@param col integer
 ---@param cmd? slop.marks.OpenCmd
----@return boolean ok
-function M.open(file, row, col, cmd)
+---@param skip_missing? boolean
+---@return boolean ok, boolean? missing
+function M.open(file, row, col, cmd, skip_missing)
   local b = file_buf(file)
+  -- A new file may have unsaved text in a hidden buffer before its first write.
   if vim.fn.filereadable(file) == 0 and not (b and api.nvim_buf_is_loaded(b)) then
-    log.notify(("file not found: %s"):format(vim.fn.fnamemodify(file, ":~:.")), vim.log.levels.WARN)
-    return false
+    if not skip_missing then
+      log.notify(("file not found: %s"):format(vim.fn.fnamemodify(file, ":~:.")), vim.log.levels.WARN)
+    end
+    return false, true
   end
   cmd = OPEN[cmd] and cmd or "edit"
-  if not (cmd == "edit" and b == api.nvim_get_current_buf()) then
-    -- The name is an argument, never part of a command line: a path may hold anything (`|`, `%`, a line break
-    -- followed by an Ex command), and the marks file may have come with a cloned repository.
-    local ok, err = pcall(vim.cmd[OPEN[cmd]], { args = { file }, magic = { file = false, bar = false } })
+  if cmd == "edit" and vim.bo.buftype ~= "" then
+    local ok, err = require("slop.core.util").focus_file_window()
     if not ok then
-      -- "Vim:E37: No write since last change ..." -> "E37: ..."
-      local msg = tostring(err)
-      log.notify(msg:match("E%d+: .*$") or msg, vim.log.levels.ERROR)
+      log.notify("cannot open mark: " .. err, vim.log.levels.ERROR)
       return false
     end
+  end
+  if cmd == "edit" and b == api.nvim_get_current_buf() then
+    return true
+  end
+  local pos = live_cursor(b)
+  if pos then
+    row, col = pos[1], pos[2]
+  end
+  -- The name is an argument, never part of a command line: a path may hold anything (`|`, `%`, a line break
+  -- followed by an Ex command), and the marks file may have come with a cloned repository.
+  local ok, err = pcall(vim.cmd[OPEN[cmd]], { args = { file }, magic = { file = false, bar = false } })
+  if not ok then
+    -- "Vim:E37: No write since last change ..." -> "E37: ..."
+    local msg = tostring(err)
+    log.notify(msg:match("E%d+: .*$") or msg, vim.log.levels.ERROR)
+    return false
   end
   row = math.min(math.max(row, 1), api.nvim_buf_line_count(0))
   local len = #(api.nvim_buf_get_lines(0, row - 1, row, false)[1] or "")
@@ -191,34 +352,37 @@ function M.open(file, row, col, cmd)
   return true
 end
 
---- A mark opened while the quick menu is focused (a select key, :Slop marks next) opens in the window the menu came
---- from, not in the menu float: the menu is closed (and saved) first, so an index means what the menu showed.
-local function leave_menu()
-  local menu = package.loaded["slop.modules.marks.menu"]
-  if menu and menu.focused() then
-    menu.close()
+local function jump(list, item, cmd, skip_missing)
+  local ok, missing = M.open(store.abs(list, item.path), item.row, item.col, cmd, skip_missing)
+  if ok then
+    last[list.file] = item.path
   end
+  return ok, missing
 end
 
 ---@param i integer
 ---@param opts? {cmd?: slop.marks.OpenCmd}
 ---@return boolean ok
 function M.select(i, opts)
-  leave_menu()
-  local list = store.current()
+  local list, paths = list_for_action()
+  if not list then
+    return false
+  end
   i = tonumber(i)
   i = i and i == math.floor(i) and i or nil
-  local item = i and list.items[i]
-  if not item then
+  local n = #(paths or list.items)
+  if not i or i < 1 or i > n then
     log.notify(
-      #list.items == 0 and "no marks in this project"
-        or ("no mark %s (%d mark%s)"):format(i or "?", #list.items, #list.items == 1 and "" or "s"),
+      n == 0 and ("no marks in set %s"):format(list.name)
+        or ("no mark %s (%d mark%s)"):format(i or "?", n, n == 1 and "" or "s"),
       vim.log.levels.WARN
     )
     return false
   end
-  last[list.file] = item.path
-  return M.open(store.abs(list, item.path), item.row, item.col, opts and opts.cmd)
+  if paths then
+    return M.select_path(list, paths[i], opts)
+  end
+  return (jump(list, list.items[i], opts and opts.cmd))
 end
 
 --- Open the mark stored as `path` in `list` (re-read first): at its remembered cursor, or at line 1 when another
@@ -231,40 +395,53 @@ function M.select_path(list, path, opts)
   store.sync(list)
   local i = store.index(list, path)
   local item = i and list.items[i]
-  if i then
-    last[list.file] = path
+  if item then
+    return (jump(list, item, opts and opts.cmd))
   end
-  return M.open(store.abs(list, path), item and item.row or 1, item and item.col or 0, opts and opts.cmd)
+  return (M.open(store.abs(list, path), 1, 0, opts and opts.cmd))
 end
 
 ---@param step integer  1 or -1
 ---@return boolean ok
 local function cycle(step)
-  leave_menu()
-  local list = store.current()
+  local list = list_for_action()
+  if not list then
+    return false
+  end
   local n = #list.items
   if n == 0 then
-    log.notify("no marks in this project", vim.log.levels.WARN)
+    log.notify("no marks in set " .. list.name, vim.log.levels.WARN)
     return false
   end
   local file = buf_file(api.nvim_get_current_buf())
-  local cur = file and store.index(list, store.rel(list, file))
+  local current = file and store.index(list, store.rel(list, file))
+  local cur = current
   if not cur and last[list.file] then
     cur = store.index(list, last[list.file]) -- (nil when that mark is gone: start at the first / last one)
   end
-  local i
-  if not cur then
-    i = step > 0 and 1 or n
-  else
-    i = cur + step
+  local i = cur or (step > 0 and 0 or n + 1)
+  local skipped = false
+  for _ = 1, n do
+    i = i + step
     if i < 1 or i > n then
       if not cfg().wrap then
-        return false
+        break
       end
       i = (i - 1) % n + 1
     end
+    if i == current and skipped then
+      break
+    end
+    local ok, missing = jump(list, list.items[i], nil, true)
+    if not missing then
+      return ok
+    end
+    skipped = true
   end
-  return M.select(i)
+  if skipped then
+    log.notify("no available mark in that direction", vim.log.levels.WARN)
+  end
+  return false
 end
 
 function M.next()
@@ -277,12 +454,13 @@ end
 
 --- Remember the cursor of `buf` (current window) when it is marked.
 ---@param buf integer
-function M.record(buf)
+---@param list? slop.marks.List
+function M.record(buf, list)
   local file = buf_file(buf)
   if not file or api.nvim_get_current_buf() ~= buf then
     return
   end
-  local list = store.current(buf)
+  list = list or store.current(buf)
   local row, col = unpack(api.nvim_win_get_cursor(0))
   store.touch(list, store.rel(list, file), row, col)
 end

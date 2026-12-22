@@ -228,7 +228,7 @@ function M.completion(buf, enabled)
       -- cmp not loaded yet (lazy on InsertEnter): disable it as soon as it is, before the first TextChangedI.
       s.au = api.nvim_create_autocmd("InsertEnter", {
         group = require("slop.core.util").augroup("cloak"),
-        buf = buf,
+        buffer = buf,
         desc = "slop: cloak disable nvim-cmp",
         callback = function()
           local function try()

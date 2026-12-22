@@ -67,7 +67,7 @@ local function lines(buf)
 end
 
 describe("commit module", function()
-  local dir, calls, commit, ghost
+  local dir, calls, commit, ghost, real_chat
 
   local function open(content, name)
     local path = dir .. "/.git/" .. (name or "COMMIT_EDITMSG")
@@ -78,13 +78,29 @@ describe("commit module", function()
     return buf
   end
 
+  -- Git wrote the editor buffer, but this Neovim didn't inherit its environment (remote editor).
+  local function detached_buffer(args, git_opts)
+    local cmd = vim.list_extend({ "git" }, git_opts or {})
+    cmd[#cmd + 1] = "commit"
+    local proc = vim.system(vim.list_extend(cmd, args), {
+      cwd = dir,
+      env = { GIT_EDITOR = "false" },
+    })
+    local res = proc:wait(10000)
+    assert.not_equal(0, res.code)
+    local content = vim.fn.readfile(dir .. "/.git/COMMIT_EDITMSG")
+    return open(content), table.concat(content, "\n")
+  end
+
   before_each(function()
     h.reset()
     vim.env.GIT_INDEX_FILE = nil
     pcall(vim.cmd, "silent! %bwipeout!")
     dir = repo()
     vim.cmd.cd(dir)
+    vim.g.slop = { ai = h.mock_api() }
     require("slop").setup({})
+    real_chat = require("slop.services.ai").chat
     calls = fake_ai()
     commit = assert(require("slop.core.registry").load("commit"))
     ghost = require("slop.core.ui.ghost")
@@ -99,7 +115,7 @@ describe("commit module", function()
       return #calls == 1
     end, "ai.chat was not called")
     local req = calls[1].req
-    assert.equal("chat", req.provider)
+    assert.equal("mock", req.provider.model)
     assert.is_true(req.stream)
     assert.equal(0.3, req.temperature)
     local user = req.messages[2].content
@@ -268,7 +284,7 @@ describe("commit module", function()
     calls[1].chunk("```text\nfeat: partial")
     assert.is_true(commit.is_visible(buf))
     vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "my own message" })
-    vim.api.nvim_exec_autocmds("TextChanged", { buf = buf })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
     assert.is_true(calls[1].cancelled)
     assert.is_false(ghost.is_visible(buf))
     calls[1].done("```text\nfeat: late\n```")
@@ -338,7 +354,8 @@ describe("commit module", function()
     assert.equal("fix: again", lines(buf)[1])
   end)
 
-  it("reads the diff from the verbose scissors section when present", function()
+  it("does not send an unverifiable verbose snapshot if the index is empty", function()
+    require("slop").setup({ commit = { auto = false } })
     local content = vim.list_extend(vim.deepcopy(TEMPLATE), {
       "# ------------------------ >8 ------------------------",
       "# Do not modify or remove the line above.",
@@ -351,11 +368,106 @@ describe("commit module", function()
       "+from the scissors section",
     })
     local buf = open(content)
+    assert.is_true(commit.generate(buf))
+    wait(function()
+      return #calls > 0 or commit.state(buf).status == "idle"
+    end)
+    assert.equal(0, #calls)
+  end)
+
+  it("uses the protected index for real no-prefix paths that look like git prefixes", function()
+    require("slop").setup({ secrets = { block = { "x/omit.txt" } } })
+    sh(dir, { "config", "diff.noprefix", "true" })
+    sh(dir, { "config", "diff.fixture.textconv", "sed s/STORED/CONVERTED/" })
+    h.write(dir .. "/.gitattributes", "x/data.txt diff=fixture\n")
+    h.write(dir .. "/x/data.txt", "STORED\n")
+    h.write(dir .. "/x/omit.txt", "BLOCKED-CONTENT\n")
+    sh(dir, { "add", "x" })
+    local buf, raw = detached_buffer({ "-v" })
+    assert.matches("diff %-%-git x/data%.txt x/data%.txt", raw)
+    assert.matches("CONVERTED", raw)
     wait(function()
       return #calls == 1
     end)
-    assert.equal("verbose", commit.state(buf).source)
-    assert.matches("%+from the scissors section", calls[1].req.messages[2].content)
+    local sent = calls[1].req.messages[2].content
+    assert.equal("index", commit.state(buf).source)
+    assert.matches("%+STORED", sent)
+    assert.matches("diff of x/omit%.txt omitted", sent)
+    assert.falsy(sent:find("CONVERTED", 1, true))
+    assert.falsy(sent:find("BLOCKED-CONTENT", 1, true))
+  end)
+
+  it("uses the real paths when a detached editor cannot see custom diff prefix settings", function()
+    require("slop").setup({ secrets = { block = { dir .. "/omit.txt" } } })
+    sh(dir, { "config", "diff.fixture.textconv", "sed s/STORED/CONVERTED/" })
+    h.write(dir .. "/.gitattributes", "/data.txt diff=fixture\n")
+    h.write(dir .. "/data.txt", "STORED\n")
+    h.write(dir .. "/omit.txt", "BLOCKED-CONTENT\n")
+    sh(dir, { "add", "data.txt", "omit.txt" })
+    local buf, raw = detached_buffer({ "-v" }, { "-c", "diff.srcPrefix=a/x/", "-c", "diff.dstPrefix=b/x/" })
+    assert.matches("diff %-%-git a/x/omit%.txt b/x/omit%.txt", raw)
+    assert.matches("CONVERTED", raw)
+    wait(function()
+      return #calls == 1
+    end)
+    local sent = calls[1].req.messages[2].content
+    assert.equal("index", commit.state(buf).source)
+    assert.matches("%+STORED", sent)
+    assert.matches("diff of omit%.txt omitted", sent)
+    assert.falsy(sent:find("CONVERTED", 1, true))
+    assert.falsy(sent:find("BLOCKED-CONTENT", 1, true))
+  end)
+
+  it("never automatically sends local edits for a detached --allow-empty commit without scissors", function()
+    h.write(dir .. "/a.txt", "unstaged marker\n")
+    local buf, raw = detached_buffer({ "--allow-empty" })
+    assert.falsy(raw:find(">8", 1, true))
+    local st = require("slop.modules.commit.session").attach(buf)
+    wait(function()
+      return #calls > 0 or (st.seq > 0 and st.status == "idle")
+    end)
+    assert.equal(0, #calls)
+  end)
+
+  it("ignores real -vv --allow-empty unstaged output even in a remote editor with fallback enabled", function()
+    require("slop").setup({ commit = { auto = false } })
+    h.write(dir .. "/a.txt", "unstaged marker\n")
+    local buf, raw = detached_buffer({ "-vv", "--allow-empty" })
+    assert.matches("unstaged marker", raw)
+    assert.is_true(commit.generate(buf))
+    wait(function()
+      return #calls > 0 or commit.state(buf).status == "idle"
+    end)
+    assert.equal(0, #calls)
+  end)
+
+  it("detects remote verbose amend and redacts the previous message as a block", function()
+    local old = "Subject\n\n-----BEGIN PRIVATE KEY-----\nFixtureOnly0123456789\n-----END PRIVATE KEY-----"
+    sh(dir, { "commit", "--amend", "-qm", old })
+    local buf = detached_buffer({ "--amend", "-v" })
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls == 1
+    end)
+    assert.is_true(commit.state(buf).amend)
+    assert.matches("<amended%-commit>.-Subject.-<redacted>", calls[1].req.messages[2].content)
+    assert.falsy(calls[1].req.messages[2].content:find("FixtureOnly", 1, true))
+  end)
+
+  it("recognises a detached -v -c HEAD when only the ordinary staged diff matches", function()
+    h.write(dir .. "/a.txt", "one\nnew change\n")
+    sh(dir, { "add", "a.txt" })
+    local buf, raw = detached_buffer({ "-v", "-c", "HEAD" })
+    assert.matches("diff %-%-git ", raw)
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls == 1
+    end)
+    local sent = calls[1].req.messages[2].content
+    assert.equal("index", commit.state(buf).source)
+    assert.matches("%+new change", sent)
+    assert.falsy(sent:find("+one\n", 1, true))
+    assert.falsy(sent:find("<amended-commit>", 1, true))
   end)
 
   it("honours GIT_INDEX_FILE exported by `git commit -a/<paths>`", function()
@@ -370,6 +482,29 @@ describe("commit module", function()
     end)
     vim.env.GIT_INDEX_FILE = nil
     assert.matches("%+temporary index", calls[1].req.messages[2].content)
+  end)
+
+  it("restores a detached editor's draft without a request if the selected lock disappears", function()
+    local lock = dir .. "/.git/index.lock"
+    assert(vim.uv.fs_copyfile(dir .. "/.git/index", lock))
+    local git = require("slop.core.git")
+    local select_index = git.commit_index
+    git.commit_index = function(cwd)
+      local selected = select_index(cwd)
+      if selected then
+        assert(vim.uv.fs_unlink(selected))
+      end
+      return selected
+    end
+    local draft = { "My draft", "", "# notes" }
+    local buf = open(draft)
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls > 0 or commit.state(buf).status == "idle"
+    end)
+    assert.is_nil(vim.uv.fs_stat(lock))
+    assert.equal(0, #calls)
+    assert.same(draft, lines(buf))
   end)
 
   it("detects an amend (message == HEAD's) and sends the amended commit's diff", function()
@@ -403,6 +538,30 @@ describe("commit module", function()
     assert.matches("Keep it short%.", user)
     assert.falsy(user:find(token, 1, true))
     assert.matches("Do not use Conventional Commits prefixes", user)
+  end)
+
+  it("skips a conventions symlink and a symlinked project directory on automatic generation", function()
+    local outside = h.tmpdir("outside")
+    h.write(outside .. "/commit.md", "OUTSIDE-CONVENTIONS\n")
+    h.write(dir .. "/a.txt", "staged\n")
+    sh(dir, { "add", "a.txt" })
+    local folder = dir .. "/.nvim"
+    assert(vim.uv.fs_mkdir(folder, 448))
+    assert(vim.uv.fs_symlink(outside .. "/commit.md", folder .. "/commit.md"))
+    local buf = open()
+    wait(function()
+      return #calls == 1
+    end)
+    assert.falsy(calls[1].req.messages[2].content:find("OUTSIDE-CONVENTIONS", 1, true))
+    vim.api.nvim_buf_delete(buf, { force = true })
+    assert(vim.uv.fs_unlink(folder .. "/commit.md"))
+    assert(vim.uv.fs_rmdir(folder))
+    assert(vim.uv.fs_symlink(outside, folder, { dir = true }))
+    open()
+    wait(function()
+      return #calls == 2
+    end)
+    assert.falsy(calls[2].req.messages[2].content:find("OUTSIDE-CONVENTIONS", 1, true))
   end)
 
   it("reports provider errors without leaving a ghost behind", function()
@@ -517,6 +676,219 @@ describe("commit module", function()
     assert.same({ "feat: complete" }, ghost.get(buf).lines)
     assert.is_true(commit.accept(buf))
     assert.equal("feat: complete", lines(buf)[1])
+  end)
+
+  for _, stream in ipairs({ true, false }) do
+    it("restores the prior variant on failure before the first chunk, stream=" .. tostring(stream), function()
+      require("slop").setup({ commit = { stream = stream } })
+      h.write(dir .. "/a.txt", "staged\n")
+      sh(dir, { "add", "a.txt" })
+      local buf = open()
+      wait(function()
+        return #calls == 1
+      end)
+      calls[1].done("first complete variant")
+      assert.is_true(commit.next(buf))
+      assert.equal(stream, calls[2].req.stream)
+      calls[2].done(nil, { kind = "http", code = 500, message = "rejected" })
+      assert.same({ "first complete variant" }, ghost.get(buf).lines)
+      assert.is_true(commit.accept(buf))
+      assert.equal("first complete variant", lines(buf)[1])
+    end)
+
+    it("keeps the draft on an API token limit, stream=" .. tostring(stream), function()
+      local transport
+      require("slop.core.http").request = function(req)
+        transport = req
+        return { cancel = function() end }
+      end
+      require("slop.services.ai").chat = real_chat
+      require("slop").setup({
+        commit = {
+          stream = stream,
+          api = { service = "openai", model = "test", url = "http://127.0.0.1:9", api_key = false },
+        },
+      })
+      h.write(dir .. "/a.txt", "staged\n")
+      sh(dir, { "add", "a.txt" })
+      local draft = { "My original draft", "", "# comments" }
+      local buf = open(draft)
+      assert.is_true(commit.regenerate(buf))
+      wait(function()
+        return transport ~= nil
+      end)
+      local partial = { content = "fix: incomplete answer" }
+      if stream then
+        transport.on_chunk({ data = vim.json.encode({ choices = { { delta = partial } } }) })
+        assert.is_true(commit.is_visible(buf))
+        assert.is_false(commit.accept(buf))
+        h.feed("<C-y>")
+        assert.equal("", lines(buf)[1])
+        transport.on_chunk({ data = vim.json.encode({ choices = { { finish_reason = "length" } } }) })
+      end
+      transport.on_done({
+        status = 200,
+        json = function()
+          return { choices = { { message = partial, finish_reason = "length" } } }
+        end,
+      })
+      assert.matches("max_tokens", commit.state(buf).error)
+      assert.same({}, commit.state(buf).variants)
+      assert.is_false(commit.accept(buf))
+      assert.same(draft, lines(buf))
+    end)
+  end
+
+  it("keeps the original draft across completed variants until acceptance", function()
+    h.write(dir .. "/a.txt", "staged\n")
+    sh(dir, { "add", "a.txt" })
+    local draft = { "Written", "", "Details", "", "Fixes: #42", "Signed-off-by: Me <me@example.com>", "# notes" }
+    local buf = open(draft)
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls == 1
+    end)
+    calls[1].done("one")
+    assert.is_true(commit.next(buf))
+    calls[2].done("two")
+    assert.is_true(commit.prev(buf))
+    assert.is_true(commit.dismiss(buf))
+    assert.same(draft, lines(buf))
+    assert.is_false(vim.bo[buf].modified)
+    assert.is_true(commit.regenerate(buf))
+    calls[3].done(nil, { kind = "timeout", message = "timed out" })
+    assert.same(draft, lines(buf))
+    assert.is_false(commit.is_visible(buf), "no old ghost over the restored draft")
+    assert.is_true(commit.regenerate(buf))
+    calls[4].done("accepted")
+    assert.is_true(commit.accept(buf))
+    vim.cmd("silent write")
+    assert.equal("accepted", lines(buf)[1])
+    assert.same({ draft[5], draft[6], draft[7] }, vim.list_slice(lines(buf), 3))
+  end)
+
+  it("only generates on request over a mixed trailer block left by git commit -s --trailer", function()
+    h.write(dir .. "/a.txt", "staged\n")
+    sh(dir, { "add", "a.txt" })
+    local sign = "Signed-off-by: Me <me@example.com>"
+    local buf = open({ "", "", sign, "Fixes: #42", "", "# notes" })
+    local st = require("slop.modules.commit.session").attach(buf)
+    wait(function()
+      return st.cc ~= nil
+    end)
+    assert.equal("idle", st.status)
+    assert.equal(0, #calls)
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls == 1
+    end)
+    calls[1].done("New subject")
+    assert.is_true(commit.accept(buf))
+    assert.same({ "New subject", "", sign, "Fixes: #42", "# notes" }, lines(buf))
+  end)
+
+  it("writes the draft during or after generation, preserving newer edits and ignoring late answers", function()
+    h.write(dir .. "/a.txt", "staged\n")
+    sh(dir, { "add", "a.txt" })
+    local buf = open({ "Saved", "", "# notes" })
+    local draft = { "Unsaved draft", "", "Body", "", "# notes" }
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, draft)
+    local function check_write(expected)
+      vim.cmd("silent write")
+      assert.same(expected, vim.fn.readfile(dir .. "/.git/COMMIT_EDITMSG"))
+      assert.same(expected, lines(buf))
+      assert.is_false(commit.is_visible(buf))
+    end
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls == 1
+    end)
+    calls[1].chunk("partial message")
+    check_write(draft)
+    assert.is_true(calls[1].cancelled)
+    calls[1].done("late")
+    assert.same(draft, lines(buf))
+    assert.is_true(commit.regenerate(buf))
+    calls[2].done("complete")
+    check_write(draft)
+    assert.is_true(commit.regenerate(buf))
+    calls[3].done("complete")
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "My newer edit" })
+    check_write({ "My newer edit", "# notes" })
+  end)
+
+  it("leaves an intentionally erased amend buffer empty on ggdG followed immediately by :wq", function()
+    local buf = open({ "feat(core): first commit", "", "# amend" })
+    h.feed(" ac")
+    wait(function()
+      return #calls == 1
+    end)
+    assert.is_true(commit.state(buf).amend)
+    calls[1].done("replacement")
+    assert.is_true(commit.is_visible(buf))
+    vim.cmd("split") -- keep the test process alive when :wq closes the editor window
+    h.feed("ggdG:wq<CR>")
+    assert.equal("", vim.trim(assert(h.read(dir .. "/.git/COMMIT_EDITMSG"))))
+    assert.same({ "" }, lines(buf))
+    assert.is_false(commit.is_visible(buf))
+  end)
+
+  it("distinguishes an untouched empty placeholder from deleting the whole buffer during generation", function()
+    local subject = "feat(core): first commit"
+    local buf = open({ subject })
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls == 1
+    end)
+    assert.same({ "" }, lines(buf))
+    calls[1].done("replacement")
+    vim.cmd("silent write")
+    assert.same({ subject }, vim.fn.readfile(dir .. "/.git/COMMIT_EDITMSG"))
+    vim.api.nvim_buf_set_lines(buf, -1, -1, false, { "", "# amend" })
+    assert.is_true(commit.regenerate(buf))
+    calls[2].chunk("partial message")
+    h.feed("ggdG")
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
+    assert.is_true(calls[2].cancelled)
+    calls[2].done("late")
+    assert.is_false(commit.is_visible(buf))
+    assert.same({ "" }, lines(buf))
+  end)
+
+  it("keeps a mixed-trailer draft through diff and comment edits, and honours a new message anywhere", function()
+    h.write(dir .. "/a.txt", "one\nnew\n")
+    sh(dir, { "add", "a.txt" })
+    local sign = "Signed-off-by: Me <me@example.com>"
+    local scissors = "# ------------------------ >8 ------------------------"
+    local draft = { "Original", "", "Body  ", "", "Fixes: #42", sign, "# note", scissors, "+old  " }
+    local buf = open(draft)
+    assert.is_true(commit.regenerate(buf))
+    wait(function()
+      return #calls == 1
+    end)
+    vim.api.nvim_buf_set_lines(buf, -2, -1, false, { "+trimmed" })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
+    calls[1].done("variant")
+    assert.is_true(commit.is_visible(buf))
+    assert.is_true(commit.dismiss(buf))
+    draft[#draft] = "+trimmed"
+    assert.same(draft, lines(buf))
+    assert.is_true(vim.bo[buf].modified, "the independent diff edit is still unsaved")
+
+    assert.is_true(commit.regenerate(buf))
+    vim.api.nvim_buf_set_lines(buf, 4, 5, false, { "# edited note" })
+    calls[2].done(nil, { kind = "timeout", message = "timed out" })
+    draft[7] = "# edited note"
+    assert.same(draft, lines(buf))
+
+    assert.is_true(commit.regenerate(buf))
+    calls[3].done("another variant")
+    -- Type just before the scissors, leaving the cleared prefix intact; no TextChanged yet.
+    vim.api.nvim_buf_set_lines(buf, 5, 5, false, { "New message" })
+    vim.cmd("silent write")
+    local expected = { "", "", "Fixes: #42", sign, "# edited note", "New message", scissors, "+trimmed" }
+    assert.same(expected, lines(buf))
+    assert.same(expected, vim.fn.readfile(dir .. "/.git/COMMIT_EDITMSG"))
   end)
 
   it("failed and cancelled regenerations restore an untouched draft, including with cached context", function()
@@ -737,13 +1109,13 @@ describe("commit module", function()
     calls[2].done("```text\nfeat: ghost\n```")
     assert.same({ "feat: ghost" }, ghost.get(buf).lines)
     vim.api.nvim_buf_set_lines(buf, 0, 1, false, {})
-    vim.api.nvim_exec_autocmds("TextChanged", { buf = buf })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
     assert.same({ "feat: ghost", "" }, ghost.get(buf).lines, "a line break of its own above the comment")
     assert.equal(0, ghost.get(buf).row)
     assert.equal("done", commit.state(buf).status)
     -- a comment typed in front of it (the mark moved along): still above that line
     vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "# note " })
-    vim.api.nvim_exec_autocmds("TextChangedI", { buf = buf })
+    vim.api.nvim_exec_autocmds("TextChangedI", { buffer = buf })
     assert.equal(0, ghost.get(buf).col)
     assert.is_true(commit.accept(buf))
     assert.same({ "feat: ghost", "# note " .. TEMPLATE[2], TEMPLATE[3] }, vim.list_slice(lines(buf), 1, 3))
@@ -853,7 +1225,7 @@ describe("commit module", function()
       assert.equal("slop: no suggestion (no API key), see :Slop log", marks[1][4].virt_text[1][1])
       -- the note goes away with the next change
       vim.api.nvim_buf_set_lines(buf, 1, 1, false, { "# one more comment" })
-      vim.api.nvim_exec_autocmds("TextChanged", { buf = buf })
+      vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
       assert.same({}, status_marks(buf))
       assert.same({}, notes)
       -- asked for: the error itself is shown
@@ -1027,7 +1399,7 @@ describe("commit module", function()
     calls[2].chunk("```text\nfeat: again")
     assert.is_true(commit.is_visible(buf))
     vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "my own" })
-    vim.api.nvim_exec_autocmds("TextChanged", { buf = buf })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
     assert.equal("stale", commit.state(buf).status)
     assert.is_false(ghost.is_visible(buf))
   end)

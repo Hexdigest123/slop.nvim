@@ -15,6 +15,15 @@ local function echo(text, opts)
   return api.nvim_echo({ { text } }, false, vim.tbl_extend("force", { kind = "progress", source = "myplug" }, opts))
 end
 
+-- 0.13 reserves source="nvim" for its own messages; small writes may emit no progress at all.
+local function write_event(text, status)
+  api.nvim_exec_autocmds("Progress", {
+    pattern = "nvim",
+    modeline = false,
+    data = { source = "nvim", id = "bufwrite", text = { text }, status = status },
+  })
+end
+
 local function ai(event, data)
   api.nvim_exec_autocmds("User", { pattern = "SlopAi" .. event, modeline = false, data = data })
 end
@@ -287,14 +296,14 @@ describe("progress module", function()
 
   it("Neovim's own messages (a file write): a running one is no task, every final one is", function()
     setup({ linger = 5000 })
-    echo('"f" ', { status = "running", source = "nvim", id = "bufwrite" })
+    write_event('"f" ', "running")
     assert.equal(0, #p.items(), "a write that fails sends nothing after this: it would spin for good")
-    echo('"f" 1L, 2B written', { status = "success", source = "nvim", id = "bufwrite" })
+    write_event('"f" 1L, 2B written', "success")
     assert.equal(1, #p.items())
     -- the next write while the last one lingers
-    echo('"f" ', { status = "running", source = "nvim", id = "bufwrite" })
+    write_event('"f" ', "running")
     assert.equal("success", p.items()[1].status)
-    echo('"f" 2L, 4B written', { status = "success", source = "nvim", id = "bufwrite" })
+    write_event('"f" 2L, 4B written', "success")
     assert.equal(1, #p.items())
     assert.equal('"f" 2L, 4B written', p.items()[1].message)
     assert.equal(2, #p.history())
@@ -302,6 +311,8 @@ describe("progress module", function()
       return view.win() ~= nil
     end))
     assert.matches("2L, 4B written", shows("2L, 4B written"))
+    write_event('"f" 2L, 4B written', "success")
+    assert.equal(3, #p.history())
     -- a real write that cannot open its file (E212)
     p.clear("all")
     local dir = h.tmpdir("progress-write")
@@ -314,6 +325,35 @@ describe("progress module", function()
     assert.equal(0, #p.items())
     vim.bo.modified = false
     vim.cmd("enew")
+  end)
+
+  it("preserves a real :write and records the native final when this Neovim emits one", function()
+    setup()
+    local path = h.tmpdir("progress-save") .. "/notes.txt"
+    vim.cmd.edit(vim.fn.fnameescape(path))
+    api.nvim_buf_set_lines(0, 0, -1, false, { "hello" })
+    local finals = 0
+    local id = api.nvim_create_autocmd("Progress", {
+      pattern = "nvim",
+      callback = function(ev)
+        if ev.data.status == "success" then
+          finals = finals + 1
+        end
+      end,
+    })
+    vim.cmd.write()
+    api.nvim_del_autocmd(id)
+    assert.equal("hello\n", h.read(path))
+    assert.equal(finals, #p.history())
+    assert.equal(finals, #p.items())
+    if finals > 0 then
+      assert.matches("notes%.txt.*written", p.history()[1].message)
+      assert.truthy(wait(function()
+        return view.win() ~= nil
+      end))
+      assert.matches("nvim.*✓", text())
+    end
+    vim.cmd.enew()
   end)
 
   it("a :bdelete'd window buffer (:%bd) is replaced: no modified [No Name] buffer, no blank window", function()
@@ -340,6 +380,30 @@ describe("progress module", function()
       assert.falsy(vim.bo[b].modified and vim.bo[b].buftype == "", "a modified normal buffer blocks :q")
     end
   end)
+
+  for _, action in ipairs({ "redraw", "teardown" }) do
+    it("preserves a deleted scratch buffer reopened and edited before " .. action, function()
+      setup()
+      echo("done", { status = "success" })
+      local old = assert(view.buf())
+      p.clear()
+      vim.cmd("silent %bdelete")
+      vim.cmd("buffer " .. old)
+      api.nvim_buf_set_lines(old, 0, -1, false, { "unsaved draft" })
+      if action == "redraw" then
+        echo("new", { status = "running" })
+        assert.not_equal(old, view.buf())
+        assert.matches("new", text())
+      else
+        vim.cmd("Slop modules disable progress")
+      end
+      assert.equal(old, api.nvim_get_current_buf())
+      assert.equal("", vim.bo[old].buftype)
+      assert.is_true(vim.bo[old].modified)
+      assert.same({ "unsaved draft" }, api.nvim_buf_get_lines(old, 0, -1, false))
+      vim.cmd("bwipeout!")
+    end)
+  end
 
   it("the window does not take over the user's fold, bind and rightleft options", function()
     -- (a float starts with the values `:set` gave the window it is opened from)
@@ -399,15 +463,76 @@ describe("progress module", function()
     assert.truthy(vim.tbl_contains(hl, "SlopProgressGroup"))
   end)
 
+  it("clears native percentages when progress becomes unspecified", function()
+    setup()
+    local id = echo("compiling", { status = "running", percent = 40, title = "build" })
+    echo("linking", { id = id, status = "running" })
+    assert.is_nil(p.items()[1].percent)
+    assert.matches("linking  build", shows("linking"))
+    echo("done", { id = id, status = "success" })
+  end)
+
   it("draws Neovim's own Progress (bufwrite) after the autocmd: drawing inside it clobbers the echo", function()
     setup()
-    echo('"f" 1L, 2B written', { status = "success", source = "nvim", id = "bufwrite" })
+    write_event('"f" 1L, 2B written', "success")
     assert.equal(1, #p.history())
     assert.is_nil(view.win())
     assert.truthy(wait(function()
       return view.win() ~= nil
     end))
     assert.matches("written", text())
+  end)
+
+  it("records distinct results under a reused ID and ignores duplicate finals and late cancels", function()
+    setup()
+    local opts = { status = "success", id = "myplug.build", title = "build" }
+    echo("done", opts)
+    echo("done", opts)
+    assert.equal(1, #p.history())
+    opts.status = "failed"
+    echo("compilation failed", opts)
+    echo("compilation failed", opts)
+    opts.status = "cancel"
+    echo("", opts)
+    assert.equal(2, #p.history())
+    assert.equal("success", p.history()[1].status)
+    assert.equal("failed", p.history()[2].status)
+    assert.matches("compilation failed  build ✗", text())
+    opts.status = "running"
+    echo("retry", opts)
+    assert.equal("running", p.items()[1].status)
+    opts.status = "success"
+    echo("done", opts)
+    assert.equal(3, #p.history())
+  end)
+
+  it("an ignored cancellation request leaves the spinner running until its owner finishes", function()
+    setup()
+    local prog = require("slop.core.ui.spinner").progress({ title = "slop rest" })
+    echo("", { id = prog.id, status = "cancel", source = "slop" })
+    assert.equal("running", p.items()[1].status)
+    assert.equal(0, #p.history())
+    prog:finish("success", "done")
+    assert.equal(1, #p.history())
+    assert.equal("success", p.history()[1].status)
+  end)
+
+  it("counts a UI cancellation and synchronous owner confirmation once, even with no linger", function()
+    slop.setup({ progress = { linger = 0 } })
+    -- Let the spinner install its own listener before progress lazy-loads.
+    local prog
+    prog = require("slop.core.ui.spinner").progress({
+      title = "slop edit",
+      on_cancel = function()
+        prog:finish("cancel", "confirmed")
+      end,
+    })
+    echo("request", { source = "slop", status = "cancel", id = prog.id })
+    assert.equal(0, #slop.progress.items())
+    local hist = slop.progress.history()
+    assert.equal(1, #hist)
+    assert.equal("cancel", hist[1].status)
+    assert.equal("confirmed", hist[1].message)
   end)
 
   it("drops Progress messages that only mirror LSP progress", function()
@@ -444,28 +569,74 @@ describe("progress module", function()
     assert.equal("ai", p.items()[1].title)
   end)
 
-  it("dedupes an AI request with slop's own spinner.progress (either order)", function()
+  it("pairs a delayed AI request with its spinner by ID, preserving concurrent failures", function()
     setup()
     local spinner = require("slop.core.ui.spinner")
-    local prog = spinner.progress({ title = "slop rest", message = "asking AI…" })
-    ai("RequestStarted", { id = 1, kind = "chat", provider = "mistral", source = "rest" })
-    assert.equal(1, #p.items())
-    assert.equal("slop rest", p.items()[1].title)
-    ai("RequestFinished", { id = 1 })
-    prog:finish("success", "done")
-    assert.equal(1, #p.history())
-    assert.equal("mistral", p.history()[1].detail)
+    local clock = require("slop.modules.progress.store")
+    local now = 100
+    clock.now = function()
+      return now
+    end
+    ai("RequestStarted", { id = 1, kind = "chat", source = "commit", provider = "a" })
+    local doc = spinner.progress({ title = "slop doc", message = "documenting" })
+    ai("RequestStarted", { id = 2, kind = "chat", source = "ask", provider = "b" })
+    assert.equal(3, #p.items())
+    now = now + 5000 -- a slow key lookup is irrelevant to pairing
+    ai("RequestStarted", {
+      id = 3,
+      kind = "chat",
+      source = "doc",
+      provider = "c",
+      model = "m",
+      progress_id = doc.id,
+    })
+    assert.equal(3, #p.items())
+    ai("RequestFinished", { id = 1, error = "HTTP 500" })
+    ai("RequestFinished", { id = 3, progress_id = doc.id })
+    doc:finish("success", "done")
+    ai("RequestFinished", { id = 2, error = "cancelled" })
+    local hist = p.history()
+    assert.equal(3, #hist)
+    assert.equal("commit", hist[1].title)
+    assert.equal("failed", hist[1].status)
+    assert.equal("HTTP 500", hist[1].message)
+    assert.equal("slop doc", hist[2].title)
+    assert.equal("success", hist[2].status)
+    assert.equal("c · m", hist[2].detail)
+    assert.equal("ask", hist[3].title)
+    assert.equal("cancel", hist[3].status)
+  end)
 
-    ai("RequestStarted", { id = 2, kind = "chat", provider = "openai", source = "rest" })
-    local prog2 = spinner.progress({ title = "slop rest", message = "asking AI…" })
-    local running = vim.tbl_filter(function(i)
-      return i.status == "running"
-    end, p.items())
-    assert.equal(1, #running)
-    assert.equal("native", running[1].origin)
-    ai("RequestFinished", { id = 2 })
-    prog2:finish("success", "done")
-    assert.equal(2, #p.history())
+  it("pairs AI-first events by exact spinner ID, including out-of-order concurrent requests", function()
+    setup()
+    for i = 1, 2 do
+      ai("RequestStarted", { id = i, kind = "chat", provider = "model" .. i, progress_id = "task." .. i })
+    end
+    for i = 2, 1, -1 do
+      local opts = { source = "slop", title = "edit " .. i, id = "task." .. i, status = "running" }
+      echo("working", opts)
+      assert.equal(2, #p.items())
+      ai("RequestFinished", { id = i, progress_id = opts.id })
+      opts.status = "success"
+      echo("done", opts)
+    end
+    local hist = p.history()
+    assert.equal(2, #hist)
+    assert.equal("edit 2", hist[1].title)
+    assert.equal("model2", hist[1].detail)
+    assert.equal("edit 1", hist[2].title)
+    assert.equal("model1", hist[2].detail)
+  end)
+
+  it("drops standalone AI tasks when the corresponding source is turned off", function()
+    setup({ sources = { ai = { fim = true } } })
+    ai("RequestStarted", { id = 1, kind = "chat", source = "ask" })
+    ai("RequestStarted", { id = 2, kind = "fim", source = "complete" })
+    slop.setup({ progress = { sources = { ai = { chat = false, fim = true } } } })
+    assert.equal(1, #p.items())
+    assert.equal("complete", p.items()[1].title)
+    ai("RequestFinished", { id = 1 })
+    assert.equal(0, #p.history())
   end)
 
   it("window: bottom-right above statusline + cmdline, unfocusable, borderless, winblend; relayout", function()
@@ -523,6 +694,51 @@ describe("progress module", function()
     assert.truthy(vim.tbl_contains(frames, last), "spinner at the end of: " .. item)
     assert.matches("12/40 files  Indexing the workspace", item, "the message keeps its room")
     assert.matches("%(40%%%) ", lines[4], "a percentage alone is spaced from the spinner")
+  end)
+
+  it("bounds and caches clipping work for long errors and wide titles; resizing invalidates the cuts", function()
+    setup()
+    local message = ("x"):rep(16000)
+    ai("RequestStarted", { id = 1, kind = "chat", provider = "provider", source = ("界"):rep(8000) })
+    local part, width = vim.fn.strcharpart, vim.fn.strdisplaywidth
+    local calls, longest = 0, 0
+    vim.fn.strcharpart = function(...)
+      calls = calls + 1
+      return part(...)
+    end
+    vim.fn.strdisplaywidth = function(s, ...)
+      longest = math.max(longest, #s)
+      return width(s, ...)
+    end
+    local ok, err = pcall(function()
+      ai("RequestFinished", { id = 1, error = message })
+      assert.equal(message, p.history()[1].message)
+      assert.matches("x+…  界.*界… ✗", text())
+      assert.is_true(calls > 0 and calls < 40, tostring(calls))
+      assert.is_true(longest <= 150, tostring(longest))
+      calls = 0
+      view.render()
+      assert.equal(0, calls, "the spinner tick reuses the previous cuts")
+      vim.o.columns = 60
+      view.render()
+      assert.is_true(calls > 0 and calls < 40)
+      assert.is_true(width(api.nvim_buf_get_lines(view.buf(), 1, 2, false)[1]) <= 30)
+    end)
+    vim.fn.strcharpart, vim.fn.strdisplaywidth = part, width
+    assert.is_true(ok, err)
+  end)
+
+  it("keeps the mark inside even a very narrow window", function()
+    setup({ window = { max_width = 5 }, spinner = "line" })
+    local id = echo("message", { status = "running", title = "title", percent = 100 })
+    local function row()
+      local line = api.nvim_buf_get_lines(view.buf(), 1, 2, false)[1]
+      assert.is_true(vim.fn.strdisplaywidth(line) <= 5, line)
+      return line
+    end
+    assert.matches("%-$", row())
+    echo("error", { id = id, status = "failed", title = "title" })
+    assert.matches("✗$", row())
   end)
 
   it("window follows the current tabpage and honours a configured border", function()
@@ -591,7 +807,7 @@ describe("progress module", function()
     with_ui() -- without a UI the echo is kept (next spec)
     setup()
     assert.equal("hit-enter,history:500,progress:", vim.o.messagesopt)
-    -- core.ui.spinner shares the augroup: teardown must keep its cancel listener
+    -- Teardown must keep the spinner's own cancel listener.
     local cancelled = false
     local prog = require("slop.core.ui.spinner").progress({
       title = "x",
@@ -603,9 +819,34 @@ describe("progress module", function()
     assert.equal("hit-enter,history:500,progress:c", vim.o.messagesopt)
     echo("", { id = prog.id, status = "cancel", source = "slop" })
     assert.is_true(cancelled)
+    prog:finish("cancel")
     assert.equal(0, #vim.tbl_filter(function(a)
       return a.desc and a.desc:match("^slop: progress ") and a.desc ~= "slop: progress cancel"
     end, api.nvim_get_autocmds({ group = "slop.progress" })))
+  end)
+
+  it("restores native echo while hidden, filtered, or without lingering finals; respects user edits", function()
+    with_ui()
+    setup()
+    local saved = "hit-enter,history:500,progress:c"
+    local suppressed = "hit-enter,history:500,progress:"
+    assert.equal(suppressed, vim.o.messagesopt)
+    vim.cmd("Slop progress toggle")
+    assert.equal(saved, vim.o.messagesopt)
+    slop.setup({})
+    assert.equal(saved, vim.o.messagesopt)
+    assert.is_true(p.toggle())
+    assert.equal(suppressed, vim.o.messagesopt)
+    for _, opt in ipairs({ { sources = { native = false } }, { ignore = { "build" } }, { linger = 0 } }) do
+      slop.setup({ progress = opt })
+      assert.equal(saved, vim.o.messagesopt)
+      slop.setup({})
+      assert.equal(suppressed, vim.o.messagesopt)
+    end
+    local user = "hit-enter,history:300,progress:c"
+    vim.o.messagesopt = user
+    p.toggle()
+    assert.equal(user, vim.o.messagesopt)
   end)
 
   it("without a UI (--headless, nvim -l) the echo is kept; UIEnter suppresses it, the last UILeave restores", function()

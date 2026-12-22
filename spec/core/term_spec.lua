@@ -9,7 +9,7 @@ local function buf_text(buf)
 end
 
 describe("core.term", function()
-  local term, api, events
+  local term, api, events, filter
 
   before_each(function()
     h.reset()
@@ -19,9 +19,13 @@ describe("core.term", function()
     term = require("slop.core.term")
     events = require("slop.core.events")
     api = vim.api
+    filter = vim.o.termpastefilter
   end)
 
   after_each(function()
+    if vim.o.termpastefilter ~= filter then
+      vim.o.termpastefilter = filter
+    end
     for _, t in ipairs(term.list({ hidden = true })) do
       t:kill()
     end
@@ -77,6 +81,28 @@ describe("core.term", function()
     t:toggle()
     assert.is_false(t:is_visible())
     assert.is_true(api.nvim_buf_is_valid(buf))
+  end)
+
+  it("keeps a reader's row on toggle or session switch and follows the next send", function()
+    local t = assert(term.spawn({ cmd = { "sh" }, start_insert = false }))
+    t:show()
+    t:send("seq 200; echo end-$((5*9))")
+    assert.truthy(wait(function()
+      return buf_text(t.buf):find("end%-45") ~= nil
+    end))
+    api.nvim_win_set_cursor(t.win, { 40, 0 })
+    t:hide()
+    t:toggle()
+    assert.equal(40, api.nvim_win_get_cursor(t.win)[1])
+    local other = assert(term.spawn({ cmd = { "sh" }, start_insert = false }))
+    other:show()
+    t:show()
+    assert.equal(40, api.nvim_win_get_cursor(t.win)[1])
+    t:hide()
+    assert.is_true(t:send("echo next-$((2*8))", { show = true }))
+    assert.truthy(wait(function()
+      return buf_text(t.buf):find("next%-16") and api.nvim_win_get_cursor(t.win)[1] == api.nvim_buf_line_count(t.buf)
+    end))
   end)
 
   it("hide returns to the origin window", function()
@@ -141,6 +167,7 @@ describe("core.term", function()
     assert.equal("a\r  b\r", term.encode({ "  a", "    b" }, { paste = false }))
     assert.equal("  a\r", term.encode({ "  a" }, { dedent = false }))
     assert.equal("\27[200~x\27[201~\r", term.encode("x", { paste = true }))
+    assert.equal("\27[200~x\ty\27[201~", term.encode("x\ty", { submit = false }))
   end)
 
   it("send: delivers text to the job", function()
@@ -543,6 +570,50 @@ describe("core.term", function()
     assert.equal(win, api.nvim_get_current_win())
   end)
 
+  it("clean shell exit and kill preserve terminal-only tabs, including background tabs", function()
+    local shell = vim.o.shell
+    vim.o.shell = "/bin/sh" -- activates Neovim's own successful-shell TermClose deletion
+    local ok, err = pcall(function()
+      for _, action in ipairs({ "exit", "remote exit", "remote kill" }) do
+        local origin = api.nvim_get_current_win()
+        vim.cmd.vsplit() -- the current tab's window count differs from the background tab's
+        vim.cmd.tabnew()
+        local tab = api.nvim_get_current_tabpage()
+        local t = assert(term.spawn({ start_insert = false }))
+        assert(t:show({ layout = "split" }))
+        vim.cmd.only()
+        local win, buf = t.win, t.buf
+        if action ~= "exit" then
+          api.nvim_set_current_win(origin)
+        end
+        local focused = api.nvim_get_current_win()
+        if action == "remote kill" then
+          t:kill()
+          assert.not_equal(buf, api.nvim_win_get_buf(win), "detach before the job stops")
+        else
+          assert.is_true(t:send("exit 0"))
+        end
+        assert.truthy(wait(function()
+          return not api.nvim_buf_is_valid(buf)
+        end))
+        assert.equal(2, #api.nvim_list_tabpages(), action)
+        assert.equal(focused, api.nvim_get_current_win(), action)
+        assert.equal(tab, api.nvim_win_get_tabpage(win))
+        assert.is_false(vim.wo[win].winfixbuf)
+        assert.is_false(vim.wo[win].winfixheight)
+        api.nvim_set_current_win(win)
+        assert.equal("", vim.bo.buftype)
+        assert.is_true(vim.bo.modifiable)
+        vim.cmd.edit(h.tmpdir("editable") .. "/next.txt")
+        vim.cmd.tabclose()
+        vim.cmd.only()
+      end
+    end)
+    vim.o.shell = shell
+    pcall(vim.cmd, "silent! tabonly!")
+    assert(ok, err)
+  end)
+
   it("show() reports a window that cannot be opened (E36) instead of raising", function()
     local notes = {}
     vim.notify = function(msg)
@@ -613,9 +684,10 @@ describe("core.term", function()
       local file = dir .. (enable and "/on" or "/off")
       local script = "stty -echo; " .. (enable and "printf '\\033[?2004h'; " or "") .. "cat > " .. file
       local t = assert(term.spawn({ cmd = { "sh", "-c", script }, close_on_exit = false }))
-      vim.wait(300)
       assert.is_true(t:send({ "echo one", "echo two" }))
-      vim.wait(100)
+      assert.truthy(wait(function()
+        return (h.read(file) or ""):find("two.*\n") ~= nil
+      end))
       vim.fn.chansend(t.job, "\4")
       assert.truthy(wait(function()
         return t.exit_code ~= nil
@@ -626,11 +698,94 @@ describe("core.term", function()
     assert.equal("\27[200~echo one\necho two\27[201~\n", received(true))
   end)
 
+  it("orders a cold paste and a later submit across fragmented paste negotiation", function()
+    local dir = h.tmpdir("cold")
+    local t = assert(term.spawn({
+      cwd = dir,
+      cmd = { "sh", "-c", [[stty -echo; printf '\033[?20'; sleep 0.05; printf '04h'; cat > received]] },
+    }))
+    assert.is_true(t:send({ "one", "two" }, { submit = false }))
+    assert.is_true(t:send(""))
+    assert.truthy(wait(function()
+      return h.read(dir .. "/received") == "\27[200~one\ntwo\27[201~\n"
+    end))
+  end)
+
+  it("refuses unsafe sends without bracketed paste and drops a queued submit too", function()
+    local dir = h.tmpdir("plain")
+    local t = assert(term.spawn({ cmd = { "sh", "-c", "cat > received" }, cwd = dir }))
+    local warning
+    vim.notify = function(msg)
+      warning = msg
+    end
+    assert.is_false(t:send({ "one", "two" }, { submit = false, paste = false }))
+    assert.is_false(t:send({ "one\27[201~", "two" }, { submit = false }))
+    assert.is_true(t:send({ "one", "two" }, { submit = false }))
+    assert.is_true(t:send(""))
+    assert.truthy(wait(function()
+      return warning and warning:find("has not enabled bracketed paste", 1, true)
+    end))
+    assert.is_false(t:send("a\tb", { submit = false }))
+    assert.is_true(t:send("done"))
+    assert.truthy(wait(function()
+      return h.read(dir .. "/received") == "done\n"
+    end))
+  end)
+
+  it("delivers submitted lines to a plain program after the shell disables bracketed paste", function()
+    local dir = h.tmpdir("plain-after-shell")
+    local t = assert(term.spawn({
+      cwd = dir,
+      interactive_shell = true,
+      cmd = { "sh", "-c", [[stty -echo; printf '\033[?2004h\033[?2004lPLAIN'; cat > received]] },
+    }))
+    assert.truthy(wait(function()
+      return buf_text(t.buf):find("PLAIN", 1, true)
+    end))
+    assert.is_true(t:send({ "one", "two" }))
+    assert.truthy(wait(function()
+      return h.read(dir .. "/received") == "one\ntwo\n"
+    end))
+    local warnings = {}
+    vim.notify = function(msg)
+      warnings[#warnings + 1] = msg
+    end
+    for _, request in ipairs({ { { "three", "four" }, { submit = false } }, { "tab\there" } }) do
+      local before = #warnings
+      t:send(request[1], request[2])
+      assert.truthy(wait(function()
+        return #warnings > before
+      end))
+    end
+    assert.equal("one\ntwo\n", h.read(dir .. "/received"))
+  end)
+
+  it("discards a pending paste on exit, including when the same object is restarted", function()
+    local dir = h.tmpdir("restart-paste")
+    local t = assert(term.spawn({
+      cwd = dir,
+      cmd = {
+        "sh",
+        "-c",
+        [[if test ! -f first; then touch first; read -r line; exit; fi; printf '\033[?2004h'; cat > received]],
+      },
+    }))
+    assert.is_true(t:send({ "old", "input" }))
+    api.nvim_chan_send(t.job, "\r") -- release only the first job
+    assert.truthy(wait(function()
+      return t.buf == nil
+    end))
+    assert.is_true(t:send({ "new", "input" }))
+    assert.truthy(wait(function()
+      return h.read(dir .. "/received") == "\27[200~new\ninput\27[201~\n"
+    end))
+  end)
+
   it("multi-line send: the text arrives as it is ('termpastefilter' would drop every TAB)", function()
-    assert.matches("HT", vim.o.termpastefilter) -- Neovim's default
+    vim.o.termpastefilter = "BS,HT,ESC,DEL" -- HT is no longer in the default on Neovim 0.13
     local dir = h.tmpdir("tabs")
     local seen = 0
-    api.nvim_create_autocmd("OptionSet", {
+    local id = api.nvim_create_autocmd("OptionSet", {
       pattern = "termpastefilter",
       callback = function()
         seen = seen + 1
@@ -640,9 +795,10 @@ describe("core.term", function()
       local file = dir .. (enable and "/on" or "/off")
       local script = "stty -echo; " .. (enable and "printf '\\033[?2004h'; " or "") .. "cat > " .. file
       local t = assert(term.spawn({ cmd = { "sh", "-c", script }, close_on_exit = false }))
-      vim.wait(300)
       assert.is_true(t:send(lines))
-      vim.wait(100)
+      assert.truthy(wait(function()
+        return (h.read(file) or ""):find("return.*\n") ~= nil
+      end))
       vim.fn.chansend(t.job, "\4")
       assert.truthy(wait(function()
         return t.exit_code ~= nil
@@ -652,7 +808,8 @@ describe("core.term", function()
     local code = { "def f():", "\treturn 'a\tb'" }
     assert.equal("def f():\n\treturn 'a\tb'\n", received(false, code))
     assert.equal("\27[200~def f():\n\treturn 'a\tb'\27[201~\n", received(true, code))
-    assert.matches("HT", vim.o.termpastefilter, "the user's option is as it was")
+    api.nvim_del_autocmd(id)
+    assert.equal("BS,HT,ESC,DEL", vim.o.termpastefilter, "the user's option is as it was")
     assert.equal(0, seen, "and no OptionSet was fired for it")
   end)
 
@@ -665,9 +822,12 @@ describe("core.term", function()
       float = { width = 50, height = 10 },
     }))
     a:show()
-    assert.equal("Normal:ErrorMsg", vim.wo[a.win].winhighlight)
+    local win = a.win
+    assert.equal("Normal:ErrorMsg", vim.wo[win].winhighlight)
     b:show()
-    assert.equal(a.win, b.win)
+    assert.equal(win, b.win)
+    assert.is_nil(a.win, "the old terminal no longer owns this window")
+    assert.equal(b.buf, require("slop.core.ui.float").get(win).buf)
     assert.equal("Normal:DiffAdd", vim.wo[b.win].winhighlight)
     assert.equal(30, vim.wo[b.win].winblend)
     assert.equal(50, api.nvim_win_get_width(b.win))

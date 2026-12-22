@@ -3,6 +3,7 @@
 ---
 --- Contract tour:
 ---   defaults/schema  -> config.get("hello"), errors as "hello.<field>"
+---   setup/teardown   -> one setup per load; disabling resets the greeting count
 ---   commands         -> :Slop hello greet [target]   (default subcommand, completes targets)
 ---   keymaps          -> <Plug>(slop-hello-greet), default lhs <leader>sH (manifest + defaults.keymaps)
 ---   highlights       -> SlopHelloGreeting
@@ -11,16 +12,25 @@
 ---   events           -> User SlopHelloGreet { text, count }
 local events = require("slop.core.events")
 
-local state = { count = 0, setups = 0 }
+local state = { active = false, count = 0, setups = 0 }
 
 local api = {}
 
 --- Greet `target` (default: cfg.target). Emits User SlopHelloGreet.
 ---@param target? string
----@return string text
+---@return string? text
+---@return string? err
 function api.greet(target)
-  -- read on every call (not cached by setup()): a later require("slop").setup() must take effect
-  local cfg = require("slop.config").get("hello")
+  -- A caller can keep this API after teardown. A later setup() can also replace the options while loaded.
+  local config = require("slop.config")
+  if not state.active or not config.enabled("hello") then
+    return nil, "disabled"
+  end
+  local cfg = config.get("hello")
+  if #config.errors("hello") > 0 then
+    require("slop.core.log").notify("hello: invalid config; see :checkhealth slop", vim.log.levels.WARN)
+    return nil, "invalid config"
+  end
   local text = ("%s, %s!"):format(cfg.greeting, target or cfg.target)
   state.count = state.count + 1
   if not cfg.silent then
@@ -30,13 +40,13 @@ function api.greet(target)
   return text
 end
 
---- Number of greetings so far.
+--- Number of greetings since the last load.
 ---@return integer
 function api.count()
   return state.count
 end
 
---- How many times setup() ran (contract tests assert exactly once).
+--- How many times setup() ran (once per load).
 ---@return integer
 function api.setups()
   return state.setups
@@ -59,7 +69,12 @@ return {
     check("silent", cfg.silent, "boolean")
   end,
   setup = function(_)
+    state.active = true
     state.setups = state.setups + 1
+  end,
+  teardown = function()
+    state.active = false
+    state.count = 0
   end,
   commands = {
     greet = {
