@@ -9,6 +9,7 @@ local api = vim.api
 local state = {
   cfg = nil, ---@type table?
   agent = nil, ---@type string?  runtime override (<leader>ag / :Slop edit agent)
+  profile = nil, ---@type string?  the entry of ai.profiles it was chosen in: another one has its own routes
 }
 
 local function cfg()
@@ -25,6 +26,15 @@ end
 
 local function backend(agent)
   return require("slop.services.ai.backend").resolve("edit", cfg(), agent or state.agent)
+end
+
+--- Agent of a single request. A preset's own agent belongs to the options as written, not to a profile.
+---@param preset slop.edit.Preset?
+---@param opts slop.edit.StartOpts
+---@return string?
+local function agent_for(preset, opts)
+  local own = preset and preset.agent
+  return own and not require("slop.config").profile() and own or opts.agent
 end
 
 local function current_agent()
@@ -184,7 +194,7 @@ function api_tbl.start(opts)
       log().notify(("preset '%s' has no prompt (set edit.presets.%s.prompt)"):format(pname, pname), vim.log.levels.WARN)
       return nil
     end
-    local override = (preset and preset.agent) or opts.agent
+    local override = agent_for(preset, opts)
     local route = backend(override)
     if not route.provider then
       log().notify(require("slop.services.ai.backend").missing, vim.log.levels.WARN)
@@ -205,7 +215,9 @@ function api_tbl.start(opts)
     })
     local ok, err = req:start()
     if not ok then
-      log().notify("edit: " .. tostring(err), vim.log.levels.WARN)
+      if req.state ~= "cancelled" then
+        log().notify("edit: " .. tostring(err), vim.log.levels.WARN)
+      end
       return nil
     end
     return req.id
@@ -215,7 +227,7 @@ function api_tbl.start(opts)
   if opts.instruction or (preset and not preset.input) then
     return go(opts.instruction or "", opts.preset)
   end
-  local route = backend((preset and preset.agent) or opts.agent)
+  local route = backend(agent_for(preset, opts))
   if not route.provider then
     log().notify(require("slop.services.ai.backend").missing, vim.log.levels.WARN)
     return nil
@@ -223,17 +235,29 @@ function api_tbl.start(opts)
   local context = require("slop.modules.edit.context")
   local root = context.root(buf)
   local take = track(buf, range, linewise)
+  local original = cfg()
+  local function unchanged()
+    return original == cfg() and vim.deep_equal(route, backend(agent_for(preset, opts)))
+  end
   require("slop.core.ui.input").open({
     title = ("slop edit · %s"):format(route.label),
     default = opts.preset and ("#" .. opts.preset .. " ") or nil,
     anchor = { buf = buf, row = range[1], end_row = range[3] },
     history = "edit",
+    history_filter = function(text)
+      if unchanged() and api.nvim_buf_is_loaded(buf) then
+        return require("slop.core.secrets").redact_text(text, buf)
+      end
+    end,
     footer = "<C-s> submit · <Esc> cancel · #preset · @file",
     complete = function(lead)
       return context.complete(lead, all, root)
     end,
     on_submit = function(text)
       local r = take()
+      if not unchanged() then
+        return log().notify("Edit configuration changed. Reopen the prompt before sending.", vim.log.levels.WARN)
+      end
       if not r then
         return region_gone()
       end
@@ -275,9 +299,13 @@ function api_tbl.preset(name, opts)
     linewise = opts.range[2] == 0 and opts.range[4] >= #get_line(buf, opts.range[3])
   end
   local take = track(buf, opts.range, linewise)
+  local original, agent = cfg(), state.agent
   local function chosen(item)
     local r = take()
     if item then
+      if original ~= cfg() or agent ~= state.agent then
+        return log().notify("Edit configuration changed. Choose the preset again.", vim.log.levels.WARN)
+      end
       if not r then
         return region_gone()
       end
@@ -313,7 +341,7 @@ function api_tbl.agent(name)
       log().notify(("unknown agent '%s' (configure ai.agents.%s)"):format(name, name), vim.log.levels.WARN)
       return current_agent()
     end
-    state.agent = name
+    state.agent, state.profile = name, require("slop.config").profile()
     log().notify("edit agent: " .. name, vim.log.levels.INFO)
     return name
   end
@@ -392,11 +420,17 @@ function api_tbl.cancel(target)
     return false
   end
   local buf = api.nvim_get_current_buf()
-  local row = api.nvim_win_get_cursor(0)[1] - 1
+  local pos = api.nvim_win_get_cursor(0)
+  local row, col = pos[1] - 1, pos[2]
   local ui = require("slop.modules.edit.ui")
   for _, r in ipairs(running) do
     local rg = r.buf == buf and ui.range(r.track)
-    if rg and row >= rg[1] and row <= rg[3] then
+    if
+      rg
+      and row >= rg[1]
+      and row <= rg[3]
+      and (r.linewise or ((row > rg[1] or col >= rg[2]) and (row < rg[3] or col < rg[4])))
+    then
       return r:cancel()
     end
   end
@@ -519,13 +553,14 @@ return {
     state.cfg = c
     require("slop.core.events").on(nil, "ConfigChanged", function()
       state.cfg = nil
-      if state.agent and not vim.tbl_contains(agent_names(), state.agent) then
-        state.agent = nil
+      local moved = state.profile ~= require("slop.config").profile()
+      if state.agent and (moved or not vim.tbl_contains(agent_names(), state.agent)) then
+        state.agent, state.profile = nil, nil
       end
     end, { group = require("slop.core.util").augroup("edit") })
   end,
   teardown = function()
-    state.agent, state.cfg = nil, nil
+    state.agent, state.profile, state.cfg = nil, nil, nil
     pcall(api.nvim_del_augroup_by_name, "slop.edit")
     local requests = package.loaded["slop.modules.edit.request"]
     if requests then
@@ -554,7 +589,7 @@ return {
           local r, lw = region_from_mode(buf)
           opts = { range = r, linewise = lw }
         end
-        api_tbl.preset(args[1], opts)
+        api_tbl.preset(args[1] and table.concat(args, " ") or nil, opts)
       end,
       complete = function(lead)
         local ok, names = pcall(function()

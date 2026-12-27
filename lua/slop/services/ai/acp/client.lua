@@ -23,6 +23,15 @@ local ASK_IDS = { "default", "ask", "manual" }
 -- Modes known to act without asking the client.
 local AUTO_IDS = { auto = true, acceptEdits = true, bypassPermissions = true, dontAsk = true, yolo = true }
 
+-- Rules files known agents read from the session's directory on their own, by a part of `agentInfo.name`: the first
+-- one that exists. (Claude Code can also read AGENTS.md, depending on its version and settings: only CLAUDE.md is
+-- certain. An agent that is missing here just gets the rules twice.)
+local READS_RULES = {
+  { "opencode", { "AGENTS.md", "CLAUDE.md" } },
+  { "claude", { "CLAUDE.md" } },
+  { "codex", { "AGENTS.md" } },
+}
+
 ---@class slop.acp.ModeState
 ---@field kind "config"|"modes"       session config option (preferred by the spec) or legacy modes
 ---@field config_id? string
@@ -59,6 +68,20 @@ local function mode_state(t)
   end
 end
 
+--- Model of a session: a config option like the mode, or the `models` block of older agents.
+---@param t any  a session/new or session/set_config_option result, or a session/update payload
+---@return string?
+local function current_model(t)
+  t = type(t) == "table" and t or {}
+  for _, opt in ipairs(type(t.configOptions) == "table" and t.configOptions or {}) do
+    if type(opt) == "table" and opt.category == "model" and type(opt.currentValue) == "string" then
+      return opt.currentValue
+    end
+  end
+  local id = type(t.models) == "table" and t.models.currentModelId
+  return type(id) == "string" and id or nil
+end
+
 ---@param available {id: string, name?: string, description?: string}[]
 ---@return string?
 local function pick_ask_mode(available)
@@ -87,7 +110,7 @@ end
 ---@class slop.acp.PromptHandlers
 ---@field on_update? fun(update: table)
 ---@field on_permission? fun(req: table, respond: fun(option_id: string|nil))
----@field on_done fun(stop_reason: string?, err: table?)
+---@field on_done fun(stop_reason: string?, err: table?, usage: slop.ai.Usage?)
 
 ---@class slop.acp.Turn
 ---@field handlers slop.acp.PromptHandlers
@@ -101,6 +124,8 @@ end
 ---@field cwd string
 ---@field read_text_file? fun(params: table): string?, (table|string)?
 ---@field mode? string                       current permission mode id, when the agent reports one
+---@field model? string                      current model, when the agent reports one
+---@field cost? {amount: number, currency?: string}  of the whole session so far, when the agent reports one
 ---@field private _turn slop.acp.Turn?
 ---@field private _perms table<any, fun(option_id: string|nil)>
 ---@field private _tools table<any, table>      toolCallId -> everything the agent announced about the call
@@ -123,7 +148,8 @@ end
 ---@param turn slop.acp.Turn
 ---@param stop_reason string?
 ---@param err table?
-function Session:_end_turn(turn, stop_reason, err)
+---@param usage? slop.ai.Usage
+function Session:_end_turn(turn, stop_reason, err, usage)
   if turn.done then
     return
   end
@@ -139,7 +165,7 @@ function Session:_end_turn(turn, stop_reason, err)
   if turn.cancelled and not err then
     stop_reason = "cancelled"
   end
-  local ok, e = pcall(turn.handlers.on_done, stop_reason, err)
+  local ok, e = pcall(turn.handlers.on_done, stop_reason, err, usage)
   if not ok then
     log().error("on_done: %s", e)
   end
@@ -178,9 +204,12 @@ function Session:prompt(blocks, handlers)
   end
   local turn = { handlers = handlers, done = false, cancelled = false }
   self._turn = turn
+  local before = self.cost and self.cost.amount or 0
   self.client:request("session/prompt", { sessionId = self.id, prompt = blocks }, function(result, err)
     local stop = type(result) == "table" and result.stopReason or nil
-    self:_end_turn(turn, stop, err)
+    local cost = self.cost or {}
+    local spent = cost.amount and cost.amount - before
+    self:_end_turn(turn, stop, err, require("slop.services.ai.usage").acp(result, spent, cost.currency))
   end, { timeout = false })
 end
 
@@ -231,6 +260,7 @@ end
 ---@field config table                    agent config {cmd, env?, auth_method?}
 ---@field signature string
 ---@field private _opts slop.acp.ClientOpts
+---@field private _warned table<string, number>
 ---@field private _rpc slop.acp.Rpc?
 ---@field private _waiters fun(err: string?)[]
 ---@field private _stopping boolean
@@ -355,9 +385,15 @@ function Client:_on_notification(method, params)
     local session = self.sessions[params.sessionId]
     if session and type(params.update) == "table" then
       self:_track_mode(session, params.update)
+      session.model = current_model(params.update) or session.model
       local kind = params.update.sessionUpdate
       if kind == "tool_call" or kind == "tool_call_update" then
         self:_track_tool(session, params.update)
+      elseif kind == "usage_update" then
+        local cost = params.update.cost
+        if type(cost) == "table" and type(cost.amount) == "number" then
+          session.cost = { amount = cost.amount, currency = type(cost.currency) == "string" and cost.currency or nil }
+        end
       end
     end
     local turn = session and session._turn
@@ -369,6 +405,15 @@ function Client:_on_notification(method, params)
     end
   else
     log().debug("%s: ignored notification %s", self.agent, method)
+  end
+end
+
+-- A background completion may try the same unavailable agent on every keystroke.
+function Client:_warn(key, ...)
+  local now = vim.uv.now()
+  if not self._warned[key] or now - self._warned[key] >= 60000 then
+    self._warned[key] = now
+    log().warn(...)
   end
 end
 
@@ -395,7 +440,14 @@ function Client:_on_exit(code, sig, tail)
     self.state = "idle"
   end
   if not was_stopping and code ~= 0 then
-    log().warn("agent %s exited (code %d, signal %d)%s", self.agent, code, sig, tail ~= "" and ("\n" .. tail) or "")
+    self:_warn(
+      "exit",
+      "agent %s exited (code %d, signal %d)%s",
+      self.agent,
+      code,
+      sig,
+      tail ~= "" and ("\n" .. tail) or ""
+    )
   end
   if self._opts.on_exit then
     pcall(self._opts.on_exit, code, tail)
@@ -538,11 +590,14 @@ function Client:_kill()
 end
 
 --- Create a session (starts the agent if needed).
----@param opts? {cwd?: string, read_text_file?: fun(params: table): string?, (table|string)?}
+---@param opts? {cwd?: string, read_text_file?: fun(params: table): string?, (table|string)?, is_active?: fun(): boolean}
 ---@param cb fun(session: slop.acp.Session?, err: string?)
 function Client:new_session(opts, cb)
   opts = opts or {}
   self:start(function(err)
+    if opts.is_active and not opts.is_active() then
+      return
+    end
     if err then
       cb(nil, err)
       return
@@ -571,17 +626,21 @@ function Client:new_session(opts, cb)
           client = self,
           cwd = cwd,
           read_text_file = opts.read_text_file,
+          model = current_model(result),
           _perms = {},
           _tools = {},
           _closed = false,
         }, Session)
         self.sessions[session.id] = session
+        if opts.is_active and not opts.is_active() then
+          return session:close()
+        end
         local mok, merr = pcall(self._apply_mode, self, session, result, function()
           tell(session, nil)
         end)
         if not mok then
           -- the mode catalogue is malformed: the session itself is fine (as when a mode switch fails)
-          log().warn("agent %s: could not read the session modes (%s)", self.agent, tostring(merr))
+          self:_warn("modes", "agent %s: could not read the session modes (%s)", self.agent, tostring(merr))
           tell(session, nil)
         end
       end)
@@ -590,6 +649,34 @@ function Client:new_session(opts, cb)
       end
     end)
   end)
+end
+
+--- Rules files in `root` that are in the agent's context already (agent config `reads_rules`: a list of names, or
+--- false for none; nil = what is known about the agent).
+---@param root string
+---@return table<string, true>
+function Client:reads_rules(root)
+  local names = self.config and self.config.reads_rules
+  local out = {}
+  if type(names) == "table" then
+    for _, name in ipairs(names) do
+      out[name] = true
+    end
+  elseif names == nil then
+    local id = type(self.info) == "table" and type(self.info.name) == "string" and self.info.name:lower() or ""
+    for _, known in ipairs(READS_RULES) do
+      if id:find(known[1], 1, true) then
+        for _, name in ipairs(known[2]) do
+          if vim.uv.fs_stat(vim.fs.joinpath(root, name)) then
+            out[name] = true
+            break
+          end
+        end
+        break
+      end
+    end
+  end
+  return out
 end
 
 --- Switch a new session to an ask-before-acting mode (agent config `mode`: nil = pick one,
@@ -607,11 +694,12 @@ function Client:_apply_mode(session, result, done)
   local target = type(want) == "string" and want or pick_ask_mode(state.available)
   if not target then
     if AUTO_IDS[session.mode] then
-      log().warn(
-        "agent %s runs in mode %q and offers no ask-before-acting mode; its actions may bypass slop (set ai.agents.%s.mode)",
+      self:_warn(
+        "auto",
+        "agent %s runs in mode %q and offers no ask-before-acting mode; its actions may bypass slop (set %s.mode)",
         self.agent,
         session.mode,
-        self.agent
+        self.agent:match("%.acp$") and self.agent or "ai.agents." .. self.agent
       )
     end
     return done()
@@ -626,7 +714,7 @@ function Client:_apply_mode(session, result, done)
     target
   )
   if not offered then
-    log().warn("agent %s does not offer mode %q; staying in %q", self.agent, target, tostring(session.mode))
+    self:_warn("missing", "agent %s does not offer mode %q; staying in %q", self.agent, target, tostring(session.mode))
     return done()
   end
   local method, params
@@ -635,9 +723,11 @@ function Client:_apply_mode(session, result, done)
   else
     method, params = "session/set_mode", { sessionId = session.id, modeId = target }
   end
-  self:request(method, params, function(_, err)
+  self:request(method, params, function(answer, err)
+    session.model = current_model(answer) or session.model -- (a mode may bring its own)
     if err then
-      log().warn(
+      self:_warn(
+        "switch",
         "agent %s: could not switch to mode %q (%s); staying in %q",
         self.agent,
         target,
@@ -682,7 +772,7 @@ function Client:_track_mode(session, u)
   end
   session.mode = new
   if AUTO_IDS[new] then
-    log().warn("agent %s switched to mode %q: it may act without asking slop", self.agent, new)
+    self:_warn("changed", "agent %s switched to mode %q: it may act without asking slop", self.agent, new)
   end
 end
 
@@ -699,7 +789,7 @@ function Client:request(method, params, cb, opts)
     end)
     return -1
   end
-  return self._rpc:request(method, params, cb, opts)
+  return self._rpc:request(method, params, cb, opts or { timeout = self.config.timeout or 30000 })
 end
 
 ---@param method string
@@ -738,6 +828,7 @@ function M.new(agent, config, opts)
     sessions = {},
     _opts = opts or {},
     _waiters = {},
+    _warned = {},
     _stopping = false,
     _last_tail = "",
   }, Client)

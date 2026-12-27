@@ -25,6 +25,8 @@ CONTENTS                                                       *slop-contents*
       commit ................................................. |slop-commit|
       rest ................................................... |slop-rest|
       edit ................................................... |slop-edit|
+      review ............................................... |slop-review|
+      provider ........................................... |slop-provider|
       marks ................................................. |slop-marks|
       todo ................................................... |slop-todo|
       progress ........................................... |slop-progress|
@@ -229,10 +231,11 @@ from the buffer's file, then the current directory. Help buffers start at
 the current directory. If no marker is found, slop uses that directory.
 
 `project.dir` (default `.nvim`) is relative to this root. It holds files
-you maintain (`commit.md`, `rules.md`, `commands.txt`) and generated state
-under `state/`. When writing state, slop creates `.nvim/state/.gitignore`
-with a `*` rule that ignores the generated files and the ignore file
-itself. slop never writes the parent `.nvim/.gitignore`.
+you maintain (`commit.md`, `rules.md`, `commands.txt` and the `skills/`
+folder, see |slop-ai-skills|) and generated state under `state/`. When
+writing state, slop creates `.nvim/state/.gitignore` with a `*` rule that
+ignores the generated files and the ignore file itself. slop never writes
+the parent `.nvim/.gitignore`.
 
 slop refuses symbolic links in any component of `project.dir` and along
 the paths to files beneath it. A linked `state/.gitignore` is replaced
@@ -430,7 +433,8 @@ Preview color literals as you type. `#FFFFFF` has black text on white;
 ASK                                                                 *slop-ask*
 
 Ask a project question and jump to code with <CR>. Review sources with
-|:Slop-ask-preview| before sending. See |slop-ask.txt|.
+|:Slop-ask-preview| before sending. Learn how code changed over time with
+|:Slop-ask-history|. See |slop-ask.txt|.
 
 ------------------------------------------------------------------------------
 COMPLETE                                                       *slop-complete*
@@ -455,6 +459,18 @@ EDIT                                                               *slop-edit*
 
 AI edits of a selection through an API or an ACP agent. Find pending
 reviews with |:Slop-edit-reviews|. See |slop-edit.txt|.
+
+------------------------------------------------------------------------------
+REVIEW                                                           *slop-review*
+
+Comment on code, or let the AI review your changes with |:Slop-review|. Then
+have the comments resolved with |:Slop-review-fix|. See |slop-review.txt|.
+
+------------------------------------------------------------------------------
+PROVIDER                                                       *slop-provider*
+
+Switch all AI modules to another provider with |:Slop-provider|. See tokens
+and costs with |:Slop-provider-usage|. See |slop-provider.txt|.
 
 ------------------------------------------------------------------------------
 MARKS                                                             *slop-marks*

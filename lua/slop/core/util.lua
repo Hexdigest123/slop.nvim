@@ -156,6 +156,54 @@ function M.lines(text)
   return vim.split(text, "\n", { plain = true })
 end
 
+--- `s` as valid UTF-8: every byte that is not part of a well-formed sequence becomes U+FFFD. A diff holds the bytes
+--- of the files (a Latin-1 source file, a name in a legacy encoding), and the request body has to be valid JSON.
+---@param s string
+---@return string
+function M.utf8(s)
+  if not s:find("[\128-\255]") then
+    return s
+  end
+  local out, i, n = {}, 1, #s
+  while i <= n do
+    local j = s:find("[\128-\255]", i)
+    if not j then
+      out[#out + 1] = s:sub(i)
+      break
+    end
+    if j > i then
+      out[#out + 1] = s:sub(i, j - 1)
+    end
+    local c = s:byte(j)
+    local len = 0
+    if c >= 0xC2 and c <= 0xDF then
+      len = 2
+    elseif c >= 0xE0 and c <= 0xEF then
+      len = 3
+    elseif c >= 0xF0 and c <= 0xF4 then
+      len = 4
+    end
+    local ok = len > 0 and j + len - 1 <= n
+    for k = j + 1, ok and j + len - 1 or j do
+      local b = s:byte(k)
+      ok = ok and b >= 0x80 and b <= 0xBF
+    end
+    if ok and len > 2 then
+      -- overlong forms, surrogates and code points above U+10FFFF
+      local b = s:byte(j + 1)
+      ok = not (
+        (c == 0xE0 and b < 0xA0)
+        or (c == 0xED and b > 0x9F)
+        or (c == 0xF0 and b < 0x90)
+        or (c == 0xF4 and b > 0x8F)
+      )
+    end
+    out[#out + 1] = ok and s:sub(j, j + len - 1) or "\239\191\189"
+    i = ok and j + len or j + 1
+  end
+  return table.concat(out)
+end
+
 -- Augroups / namespaces / highlights -----------------------------------------------------------
 
 --- The module's augroup "slop.<name>" (not cleared). Registry replays lazy-load trigger events into it,

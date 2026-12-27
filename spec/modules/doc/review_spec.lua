@@ -83,6 +83,26 @@ describe("doc review safety", function()
     return ok and added
   end
 
+  it("cancels before dispatch from Progress and keeps a cached API offline after disabling Doc", function()
+    open("lua", { "local function f() end" })
+    api.nvim_create_autocmd("Progress", {
+      once = true,
+      pattern = "slop",
+      callback = function()
+        doc.cancel()
+      end,
+    })
+    assert.is_false(doc.generate())
+    assert.is_false(doc.is_running())
+    assert.equal(0, #requests)
+    generate("--- Safe.")
+    require("slop").setup({ ai = h.mock_api(), doc = false })
+    assert.same({}, diff.list(buf))
+    assert.same({ "local function f() end" }, lines())
+    assert.is_false(doc.generate())
+    assert.equal(1, #requests)
+  end)
+
   it("omits unsafe names and paths in the final HTTP payload and progress", function()
     local path, key = "ghp_" .. ("p"):rep(36), "ghp_" .. ("k"):rep(36)
     open("lua", { 'M["' .. key .. '"] = function() end' }, 1, path .. ".lua")

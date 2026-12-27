@@ -55,10 +55,18 @@ function api.dismiss()
   return engine().dismiss()
 end
 
+-- Callers can hold the API table across a module teardown.
+local function enabled()
+  return require("slop.config").enabled("complete")
+end
+
 --- Request a suggestion now (bypasses debounce, auto toggles and `condition`). With frontend "cmp" (no ghost
 --- text) it opens nvim-cmp's menu with the slop source.
 ---@return boolean started
 function api.trigger()
+  if not enabled() then
+    return false
+  end
   local e = engine()
   if not e.configured() then
     log().notify(require("slop.services.ai.backend").missing, vim.log.levels.WARN)
@@ -74,6 +82,9 @@ end
 ---@param value? boolean                   nil = toggle
 ---@return boolean enabled
 local function set_enabled(scope, value)
+  if not enabled() then
+    return false
+  end
   local e = engine()
   if value ~= false and not e.configured() then
     log().notify(require("slop.services.ai.backend").missing, vim.log.levels.WARN)
@@ -129,7 +140,7 @@ end
 ---@return boolean
 function api.is_enabled(buf)
   buf = (buf == nil or buf == 0) and vim.api.nvim_get_current_buf() or buf
-  return engine().configured() and engine().auto and vim.b[buf].slop_complete ~= false
+  return enabled() and engine().configured() and engine().auto and vim.b[buf].slop_complete ~= false
 end
 
 --- Statusline helper: { state = "idle"|"loading"|"shown", index?, total?, provider }.
@@ -155,6 +166,9 @@ end
 --- Use another provider at runtime (until the next config change).
 ---@param name string
 function api.set_provider(name)
+  if not enabled() then
+    return
+  end
   local ai = require("slop.core.registry").service("ai")
   if name ~= "api" and name ~= "acp" and not ai.provider(name) then
     log().notify("unknown provider " .. tostring(name), vim.log.levels.ERROR)

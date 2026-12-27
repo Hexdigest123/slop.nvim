@@ -977,7 +977,7 @@ end
 
 --- Content of a project file for prompts (live buffer first, else disk), redacted; blocked files are refused.
 ---@param path string                      absolute, `~/...`, or relative to root
----@param opts? {root?: string, max_bytes?: integer}
+---@param opts? {root?: string, max_bytes?: integer, skip_reviews?: boolean}
 ---@return slop.ai.FileContent?, string? err
 function M.file(path, opts)
   opts = opts or {}
@@ -1001,6 +1001,9 @@ function M.file(path, opts)
     end
   end
   if b > 0 then
+    if opts.skip_reviews and M.in_review(b) then
+      return nil, "pending inline review"
+    end
     if secrets.is_blocked(b) then
       return nil, "blocked by secrets rules: " .. path
     end
@@ -1053,6 +1056,12 @@ function M.file(path, opts)
     filetype = vim.filetype.match({ filename = abs }),
     truncated = truncated or nil,
   }
+end
+
+-- A live buffer with an inline review contains the proposed text.
+function M.in_review(buf)
+  local diff = package.loaded["slop.core.ui.diff"]
+  return diff ~= nil and #diff.list(buf) > 0
 end
 
 --- Rules files (e.g. ".nvim/rules.md", "AGENTS.md", "CLAUDE.md") that exist, redacted.

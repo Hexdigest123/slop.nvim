@@ -206,7 +206,7 @@ return {
   description = "HTTP client for .http files across the project",
   defaults = {
     enabled = true,
-    ai = { target = "requests.http" },
+    ai = { target = "requests.http", timeout = 60000, max_tokens = 4096 },
     env_file = ".env", -- nearest file of this name feeds {{VAR}} (false disables)
     process_env = true, -- plain {{VAR}} falls back to the process environment
     cookies = true,
@@ -255,6 +255,11 @@ return {
         end, true, "'chat'|'acp'")
         check("ai.agent", cfg.ai.agent, "string", true)
         check("ai.target", cfg.ai.target, "string")
+        for _, name in ipairs({ "timeout", "max_tokens" }) do
+          check("ai." .. name, cfg.ai[name], function(v)
+            return type(v) == "number" and v > 0 and v == math.floor(v)
+          end, false, "positive integer")
+        end
       end
     end
     check("env_file", cfg.env_file, function(v)

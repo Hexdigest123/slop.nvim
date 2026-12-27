@@ -329,6 +329,8 @@ describe("rest ai gen/fix", function()
     local buf = vim.api.nvim_get_current_buf()
     require("slop").rest.gen({ mode = "desc", text = "list users" })
     wait_diff()
+    assert.equal(60000, chat_reqs[1].timeout)
+    assert.equal(4096, chat_reqs[1].max_tokens)
     local msg = chat_reqs[1].messages[1].content
     assert.equal("user", chat_reqs[1].messages[1].role)
     assert.matches("list users", msg)
@@ -941,6 +943,32 @@ describe("rest ai gen/fix", function()
     assert.equal(0, #diff_calls)
   end)
 
+  it("honours generation budgets and allows the initial Progress event to cancel before dispatch", function()
+    local slop = require("slop")
+    slop.setup({ rest = { ai = { timeout = 120000, max_tokens = 8192 } } })
+    local path = root .. "/budget.http"
+    h.write(path, "GET http://localhost/\n")
+    vim.cmd.edit(path)
+    local spinner = require("slop.core.ui.spinner")
+    local id, cancelled
+    vim.api.nvim_create_autocmd("Progress", {
+      once = true,
+      pattern = "slop",
+      callback = function(ev)
+        id = ev.data.id
+        cancelled = spinner.cancel(id)
+      end,
+    })
+    slop.rest.gen({ mode = "desc", text = "cancel me" })
+    assert.is_true(cancelled)
+    assert.is_false(spinner.is_active(id))
+    assert.same({}, chat_reqs)
+    slop.rest.gen({ mode = "desc", text = "list" })
+    wait_diff()
+    assert.equal(120000, chat_reqs[1].timeout)
+    assert.equal(8192, chat_reqs[1].max_tokens)
+  end)
+
   it("reports Gen and Fix cancellations as INFO and cancel progress, preserving both drafts", function()
     local path = root .. "/draft.http"
     fail_create(path)
@@ -1060,6 +1088,7 @@ describe("rest ai gen/fix", function()
     slop.setup({
       rest = {
         api = { service = "anthropic", url = "http://127.0.0.1:1", model = "capped", api_key = false, max_tokens = 20 },
+        ai = { max_tokens = 10 }, -- the provider's 20-token floor still applies
       },
     })
     local real = require("slop.services.ai")
@@ -1224,7 +1253,7 @@ describe("rest ai gen/fix", function()
 end)
 
 describe("rest ai with the real core.ui.diff", function()
-  it("previews the generated request in the buffer", function()
+  it("previews the generated request in the buffer and withdraws it when AI is disabled", function()
     h.reset()
     vim.notify = function() end
     local root = h.tmpdir("realdiff")
@@ -1253,7 +1282,9 @@ describe("rest ai with the real core.ui.diff", function()
     end))
     local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
     assert.are.same({ "GET http://z/", "", "### List users", "# @name listUsers", "GET {{baseUrl}}/users" }, lines)
-    require("slop.core.ui.diff").list(0)[1]:reject_all()
+    require("slop").setup({ ai = false })
+    assert.same({}, require("slop.core.ui.diff").list(0))
+    assert.is_false(vim.bo.modified)
     assert.are.same({ "GET http://z/" }, vim.api.nvim_buf_get_lines(0, 0, -1, false))
   end)
 end)

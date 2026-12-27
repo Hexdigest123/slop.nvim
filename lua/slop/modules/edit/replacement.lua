@@ -49,22 +49,35 @@ end
 --- Content of the last complete replacement block.
 ---@param text string
 ---@param keep_fence? boolean              keep a code fence that wraps the whole block (the region is one)
----@return string? content, string? err  err = "unterminated" when an opening tag has no closing tag
+---@return string? content, string? err  "nested" or "unterminated" for malformed blocks
 function M.from_tag(text, keep_fence)
-  local _, open_end = text:find(M.OPEN, 1, true)
+  local open_start, open_end = text:find(M.OPEN, 1, true)
   if not open_end then
     return nil
   end
-  local last
+  local last, unclosed
   while open_end do
-    -- A new opener supersedes an unclosed one (often a mention in prose).
+    -- Prose can mention the opener before a real block. A second closing
+    -- tag after that block makes it nested, never a safe replacement.
     local next_start, next_end = text:find(M.OPEN, open_end + 1, true)
     local block = text:sub(open_end + 1, next_start and next_start - 1 or -1)
     local close = closing_tag(block)
     if close then
+      if unclosed and closing_tag(block:sub(close + 1)) then
+        return nil, "nested"
+      end
       last = block:sub(1, close - 1)
+      unclosed = false
+    else
+      if next_start then
+        local before = text:sub(1, open_start - 1)
+        if before:match("^%s*$") or before:match("\n[ \t]*$") then
+          return nil, "nested"
+        end
+      end
+      unclosed = true
     end
-    open_end = next_end
+    open_start, open_end = next_start, next_end
   end
   if not last then
     return nil, "unterminated"
@@ -101,19 +114,16 @@ local function cut_file(text, before, after)
   end
 end
 
---- Occurrences of `sub` in `s` (plain text, not overlapping).
+--- Count up to two matches, including overlapping ones.
 ---@param s string
 ---@param sub string
 ---@return integer
 local function count(s, sub)
-  local n, init = 0, 1
-  while true do
-    local a, b = s:find(sub, init, true)
-    if not a then
-      return n
-    end
-    n, init = n + 1, b + 1
+  local first = s:find(sub, 1, true)
+  if not first then
+    return 0
   end
+  return s:find(sub, first + 1, true) and 2 or 1
 end
 
 --- The new text of the region, when a diff replaces the whole file. A fragment that is not found in the region
@@ -189,7 +199,9 @@ function M.extract(message, ctx, diffs)
     return tag, "tag"
   end
   -- A fence inside a cut-off Markdown replacement is only a piece of the requested text.
-  if terr == "unterminated" then
+  if terr == "nested" then
+    return nil, "the answer contains nested <slop:replacement> blocks"
+  elseif terr == "unterminated" then
     return nil, "the answer ended inside a <slop:replacement> block (truncated?)"
   end
   local d = M.from_diffs(diffs or {}, ctx)

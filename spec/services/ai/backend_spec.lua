@@ -23,11 +23,191 @@ describe("shared AI settings", function()
   end)
 
   after_each(function()
+    vim.g.slop = nil
     slop.setup({ ai = false })
     if srv then
       srv.stop()
       srv = nil
     end
+  end)
+
+  it("replaces whole destinations across vim.g.slop and setup including registry entries", function()
+    local old =
+      { kind = "chat", model = "old", url = "http://127.0.0.1:9", api_key = "OLD_VAR", headers = { X = "old" } }
+    local new = { kind = "chat", model = "new", url = "http://127.0.0.1:8" }
+    local cmd = { cmd = { "new" } }
+    vim.g.slop = {
+      ai = {
+        api = old,
+        providers = { shared = old, other = old },
+        agents = { work = { cmd = { "old" }, env = { X = "old" } } },
+      },
+      ask = { api = old },
+      rest = { ai = { api = old } },
+    }
+    slop.setup({
+      ai = { api = new, providers = { shared = new }, agents = { work = cmd } },
+      ask = { api = new },
+      rest = { ai = { api = new } },
+    })
+    for _, task in ipairs({ "ai", "ask", "rest" }) do
+      assert.same(new, backend.snapshot(task, settings(task)).api)
+    end
+    assert.same(new, settings("ai").providers.shared)
+    assert.same(old, settings("ai").providers.other)
+    assert.same(cmd, settings("ai").agents.work)
+  end)
+
+  it("rejects nested typos, malformed switches and chat tasks using named FIM", function()
+    local notes = {}
+    vim.notify = function(msg)
+      notes[#notes + 1] = msg
+    end
+    slop.setup({ ai = true })
+    assert.matches("ai: expected", notes[#notes])
+    slop.setup({ ai = { enabled = "yes" } })
+    assert.matches("ai%.enabled", notes[#notes])
+    slop.setup({
+      ai = {
+        api = { service = "openai", model = "m", apikey = "DO_NOT_ECHO" },
+        acp = { cmd = { "unused-agent" }, initTimeout = 5 },
+      },
+    })
+    local errors = table.concat(slop.config.errors("ai"))
+    assert.matches("ai%.api%.apikey", errors)
+    assert.matches("ai%.acp%.initTimeout", errors)
+    assert.falsy(errors:find("DO_NOT_ECHO", 1, true))
+    local opts =
+      { ai = { providers = { code = { kind = "fim", model = "m", api_key = false, url = "http://127.0.0.1:9" } } } }
+    for _, task in ipairs(tasks) do
+      opts[task] = { provider = "code" }
+    end
+    slop.setup(opts)
+    for _, task in ipairs(tasks) do
+      assert.equal(task == "complete", #slop.config.errors(task) == 0, task)
+    end
+    opts.ai = false
+    slop.setup(opts)
+    for _, task in ipairs(tasks) do
+      assert.same({}, slop.config.errors(task))
+    end
+  end)
+
+  it("honours legacy REST backend selection even with a named chat alternative", function()
+    local agent = mock.agent()
+    slop.setup({
+      ai = {
+        agents = { work = agent },
+        providers = { chat = { kind = "chat", model = "m", url = "http://127.0.0.1:9" } },
+      },
+      rest = { ai = { backend = "acp", agent = "work", provider = "chat" } },
+    })
+    assert.same({}, slop.config.errors("rest"))
+    assert.same(agent, backend.snapshot("rest", settings("rest")).acp)
+    assert.equal(60000, settings("rest").ai.timeout)
+    assert.equal(4096, settings("rest").ai.max_tokens)
+  end)
+
+  it("cancels a request from its start event before handing it to the transport", function()
+    slop.setup({ ask = h.mock_api() })
+    local ai, events = require("slop.services.ai"), require("slop.core.events")
+    local sent, finished, result, cancelled, repeated
+    require("slop.core.http").request = function()
+      sent = true
+    end
+    events.on("ai", "RequestStarted", function(data)
+      cancelled, repeated = ai.cancel(data.id), ai.cancel(data.id)
+    end)
+    events.on("ai", "RequestFinished", function(data)
+      finished = data
+    end)
+    backend.request("ask", settings("ask"), {
+      messages = {},
+      on_done = function(_, err)
+        result = err
+      end,
+    })
+    assert(mock.wait(function()
+      return result
+    end))
+    assert.is_true(cancelled)
+    assert.is_false(repeated)
+    assert.falsy(sent)
+    assert.equal("cancelled", finished.error)
+    assert.equal("cancelled", result.kind)
+  end)
+
+  it("opens only the surviving queued ACP session and keeps partial completions on timeout", function()
+    local agent, log = mock.agent({ default_turn = { { chunk = "a + b" }, { wait_cancel = true } } })
+    slop.setup({ ai = { acp = agent } })
+    local cancelled, partial, problem = 0, nil, nil
+    for i = 1, 5 do
+      local handle = backend.request("complete", settings("complete"), {
+        cwd = root,
+        prompt = "local answer = ",
+        suffix = "",
+        stream = true,
+        timeout = 500,
+        on_done = function(items, err)
+          if err and err.kind == "cancelled" then
+            cancelled = cancelled + 1
+          else
+            partial, problem = items, err
+          end
+        end,
+      })
+      if i < 5 then
+        handle:cancel()
+      end
+    end
+    assert(mock.wait(function()
+      return problem and cancelled == 4
+    end))
+    assert.equal("timeout", problem.kind)
+    assert.same({ "a + b" }, partial)
+    assert.equal(1, #log.received("session/new"))
+    assert.equal(1, #log.received("session/prompt"))
+  end)
+
+  it("keeps a shared ACP client alive across a stale completion and separates tool-delimited text", function()
+    local first, old_log = mock.agent()
+    slop.setup({ ai = { acp = first } })
+    local cfg = settings("complete")
+    local stale = backend.snapshot("complete", cfg)
+    local next_agent, log = mock.agent({
+      default_turn = {
+        { chunk = "Looking" },
+        { tool = { toolCallId = "1", kind = "search", title = "Search" } },
+        { sleep = 200 },
+        { chunk = "Found" },
+      },
+    })
+    slop.setup({ ai = { acp = next_agent }, complete = { debounce = "invalid" } })
+    local answer, problem
+    backend.request("ask", settings("ask"), {
+      messages = {},
+      cwd = root,
+      on_done = function(text)
+        answer = text
+      end,
+    })
+    assert(mock.wait(function()
+      return #log.received("session/prompt") == 1
+    end))
+    backend.request("complete", cfg, {
+      prompt = "local answer = ",
+      suffix = "",
+      cwd = root,
+      on_done = function(_, err)
+        problem = err
+      end,
+    }, stale)
+    assert(mock.wait(function()
+      return answer and problem
+    end))
+    assert.equal("config", problem.kind)
+    assert.equal("Looking\n\nFound", answer)
+    assert.same({}, old_log.entries())
   end)
 
   it("never chooses a provider or agent from an empty config, environment or named registry", function()

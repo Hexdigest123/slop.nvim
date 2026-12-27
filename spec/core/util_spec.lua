@@ -135,6 +135,16 @@ describe("util", function()
     vim.o.selection = saved
   end)
 
+  it("utf8() replaces every byte that is not part of a character", function()
+    assert.equal("abc", util.utf8("abc"))
+    -- truncated sequence (one mark per stray byte), overlong form, surrogate, lone continuation byte
+    assert.equal("a\239\191\189\239\191\189", util.utf8("a\226\156"))
+    assert.equal("\239\191\189\239\191\189", util.utf8("\192\175"))
+    assert.equal("\239\191\189\239\191\189\239\191\189", util.utf8("\237\160\128"))
+    assert.equal("\239\191\189x", util.utf8("\128x"))
+    assert.equal("\240\159\152\128", util.utf8("\240\159\152\128"))
+  end)
+
   it("augroup() is named slop.<module> and not cleared by default", function()
     local g = util.augroup("x")
     vim.api.nvim_create_autocmd("User", { group = g, pattern = "Nope", callback = function() end })

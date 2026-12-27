@@ -155,12 +155,31 @@ function M.file(path, root)
   }
 end
 
+--- Leave out what the model has already: rules the agent read itself, and copies of a text under a second name
+--- (CLAUDE.md is often a link to AGENTS.md).
+local function unique(rules, loaded)
+  local seen = { [""] = true }
+  for _, fc in ipairs(rules) do
+    if loaded[fc.rel] then
+      seen[vim.trim(fc.text)] = true
+    end
+  end
+  return vim.tbl_filter(function(fc)
+    local text = vim.trim(fc.text)
+    local new = not seen[text]
+    seen[text] = true
+    return new
+  end, rules)
+end
+
 --- Rules files that exist under root, in order.
 ---@param root string
 ---@param names string[]
 ---@param message? string  Git message source
+---@param loaded? table<string, true>  names the agent has read on its own (slop.acp.Client:reads_rules())
 ---@return slop.edit.FileText[]
-function M.rules(root, names, message)
+function M.rules(root, names, message, loaded)
+  loaded = loaded or {}
   local ctx = ai_context()
   if type(ctx.rules) == "function" then
     local ok, list = pcall(ctx.rules, root, names)
@@ -176,7 +195,7 @@ function M.rules(root, names, message)
           out[#out + 1] = clip_message(fc, root, message)
         end
       end
-      return out
+      return unique(out, loaded)
     end
   end
   local out = {}
@@ -189,7 +208,7 @@ function M.rules(root, names, message)
       end
     end
   end
-  return out
+  return unique(out, loaded)
 end
 
 local file_cache = {} ---@type table<string, {time: integer, files: string[]}>
@@ -261,7 +280,7 @@ function M.attachments(text, root, message)
     local fc, err = M.file(name, root)
     if fc then
       files[#files + 1] = clip_message(fc, root, message)
-    else
+    elseif not require("slop.services.ai.context.skills").exists(name, root) then
       require("slop.core.log").scope("edit").warn("@%s not attached: %s", name, err or "?")
     end
   end

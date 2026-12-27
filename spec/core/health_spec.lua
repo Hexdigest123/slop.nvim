@@ -12,7 +12,7 @@ describe(":checkhealth slop", function()
       assert.truthy(out:find("|" .. tag .. "|", 1, true), tag)
     end
     local _, missing = out:gsub("AI provider: undefined%. Configure ", "")
-    assert.equal(6, missing)
+    assert.equal(7, missing)
     assert.falsy(out:find("MISTRAL_API_KEY", 1, true))
     assert.falsy(out:find("vibe-acp", 1, true))
     assert.falsy(out:find("ERROR", 1, true), out)

@@ -59,6 +59,19 @@ describe("edit replacement protocol", function()
       assert.is_nil(R.from_tag("no tags"))
     end)
 
+    it("refuses nested tags even when the outer close is missing or a fallback is available", function()
+      local inner = "<slop:replacement>inner</slop:replacement>"
+      for _, msg in ipairs({
+        "<slop:replacement>outer" .. inner,
+        "Suggested:\n  <slop:replacement>\n" .. inner .. "\n</replacement>",
+        "Here: <slop:replacement>outer" .. inner .. "end</slop:replacement>",
+      }) do
+        local text, err = R.extract(msg, { old_text = "x" }, { { oldText = "x", newText = "fallback" } })
+        assert.is_nil(text)
+        assert.matches("nested", err)
+      end
+    end)
+
     it("takes the innermost opening tag when the answer mentions the tag in prose", function()
       local msg =
         "I put the new code in the <slop:replacement> block below.\n<slop:replacement>\nx = 2\n</slop:replacement>"
@@ -85,6 +98,10 @@ describe("edit replacement protocol", function()
     it("applies a fragment diff that occurs once in the region", function()
       local d = { { path = "/p/a.lua", oldText = "b = 2", newText = "b = 3" } }
       assert.equal("local a = 1\nlocal b = 3", R.from_diffs(d, ctx))
+    end)
+
+    it("counts overlapping occurrences when checking an ACP fragment", function()
+      assert.is_nil(R.from_diffs({ { oldText = "aa", newText = "X" } }, { old_text = "aaa" }))
     end)
 
     it("cuts a whole-file diff down to the region", function()

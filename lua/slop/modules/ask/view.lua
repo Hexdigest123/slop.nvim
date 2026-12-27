@@ -1,4 +1,5 @@
---- An answer is plain Markdown. Only literal, existing project files can become jump targets.
+--- An answer is plain Markdown. Only literal, existing project files and commits that git listed can become
+--- jump targets.
 local M = {}
 local api = vim.api
 local scratch = require("slop.core.ui.scratch")
@@ -19,7 +20,7 @@ local function references(origin, lines, row_offset)
   for row, line in ipairs(lines) do
     local offset = 1
     while #refs < 100 do
-      local a, b, lnum = line:find(":(%d+)", offset)
+      local a, b, lnum = line:find("[:#]L?%s*(%d+)", offset)
       if not a then
         break
       end
@@ -28,15 +29,53 @@ local function references(origin, lines, row_offset)
         b = b + #col + 1
       end
       local prefix = line:sub(offset, a - 1)
-      -- Backticks delimit filenames containing spaces. Also accept an unquoted path in prose.
-      local rel = line:sub(b + 1, b + 1) == "`" and prefix:match("`([^`]+)$") or prefix:match("([^%s`'\"%(%)*<>|]+)$")
+      -- Accept `path:line`, `path`:line, path#Lline and the first location
+      -- of a range. Every spelling still goes through the literal path checks.
+      local rel = prefix:match("`([^`]+)`$")
+      local first = rel and a - #rel - 2
+      if not rel and line:find("^%-?L?%d*`", b + 1) then
+        rel = prefix:match("`([^`]+)$")
+      end
+      if not rel then
+        rel = prefix:match("([^%s`'\"%(%)*<>|,]+)$")
+        if rel and rel:sub(1, 1) == "[" and line:sub(b + 1, b + 1) == "]" then
+          rel = rel:sub(2)
+        end
+      end
       lnum, col = tonumber(lnum), tonumber(col) or 1
-      if rel and lnum > 0 and lnum < 2 ^ 31 and col > 0 and col < 2 ^ 31 and reference_path(origin, rel) then
-        refs[#refs + 1] = { rel = rel, lnum = lnum, col = col, row = row_offset + row, first = a - #rel - 1, last = b }
+      if
+        rel
+        and (line:sub(a, a) == ":" or line:sub(a, a + 1) == "#L")
+        and lnum > 0
+        and lnum < 2 ^ 31
+        and col > 0
+        and col < 2 ^ 31
+        and reference_path(origin, rel)
+      then
+        refs[#refs + 1] =
+          { rel = rel, lnum = lnum, col = col, row = row_offset + row, first = first or a - #rel - 1, last = b }
+      end
+      offset = b + 1
+    end
+    offset = 1
+    while origin.commits and #refs < 100 do
+      local a, b = line:find("%f[%w]%x%x%x%x+%f[^%w]", offset)
+      if not a then
+        break
+      end
+      local commit = origin.commits[line:sub(a, b)]
+      if commit then
+        refs[#refs + 1] = { commit = commit, row = row_offset + row, first = a - 1, last = b }
       end
       offset = b + 1
     end
   end
+  table.sort(refs, function(a, b)
+    if a.row ~= b.row then
+      return a.row < b.row
+    end
+    return a.first < b.first
+  end)
   return refs
 end
 
@@ -107,7 +146,8 @@ function M.open(origin, question)
       end
     end
     scratch.set_winbar(buf, table.concat(hints, "  ·  "))
-    M.show("Searching the project…")
+    local first = #origin.history == 0
+    M.show(first and origin.changes and "Reading the history of these lines…" or "Searching the project…")
     -- Leave room below the cursor for the answer, even after a long exchange.
     vim.fn.winrestview({ topline = question_row, lnum = #answer.prefix + 1, col = 0 })
   elseif restore then
@@ -120,8 +160,13 @@ end
 
 function M.origin(anywhere)
   if answer and (anywhere or api.nvim_get_current_buf() == answer.buf) and scratch.find("ask") == answer.buf then
-    return (anywhere and last or answer).origin
+    -- Only :Slop ask open explicitly restores the previous completed thread.
+    return answer.origin
   end
+end
+
+function M.completed()
+  return answer and answer == last
 end
 
 function M.failed(question, message, partial)
@@ -193,6 +238,9 @@ function M.jump()
       end
     end
   end
+  if ref and ref.commit then
+    return require("slop.modules.ask.changes").show(ref.commit)
+  end
   local origin = answer.origin
   local path = ref and reference_path(origin, ref.rel)
   if not path then
@@ -203,15 +251,28 @@ function M.jump()
       api.nvim_win_is_valid(origin.win)
       and api.nvim_win_get_tabpage(origin.win) == api.nvim_get_current_tabpage()
       and api.nvim_win_get_buf(origin.win) ~= answer.buf
+      and vim.bo[api.nvim_win_get_buf(origin.win)].buftype == ""
+      and not vim.wo[origin.win].winfixbuf
+      and api.nvim_win_get_config(origin.win).relative == ""
     then
       api.nvim_set_current_win(origin.win)
     else
-      vim.cmd("aboveleft split")
+      local focused, why = require("slop.core.util").focus_file_window()
+      if not focused then
+        return log.notify("No file window available: " .. why, vim.log.levels.WARN)
+      end
       origin.win = api.nvim_get_current_win()
     end
     vim.cmd("normal! m'")
     if api.nvim_buf_get_name(0) ~= path then
       vim.cmd.edit({ args = { path }, mods = { hide = true }, magic = { file = false, bar = false } })
+    end
+    local line = api.nvim_buf_get_lines(0, ref.lnum - 1, ref.lnum, false)[1]
+    if not line or ref.col > math.max(1, #line) then
+      return log.notify(
+        ("Citation %s:%d:%d is outside the file."):format(ref.rel, ref.lnum, ref.col),
+        vim.log.levels.WARN
+      )
     end
     api.nvim_win_set_cursor(0, { ref.lnum, ref.col - 1 })
     vim.cmd("normal! zv")
@@ -224,8 +285,8 @@ end
 function M.quickfix()
   local items, seen = {}, {}
   for _, r in ipairs(answer and answer.refs or {}) do
-    local path = reference_path(answer.origin, r.rel)
-    local key = ("%s:%d:%d"):format(r.rel, r.lnum, r.col)
+    local path = r.rel and reference_path(answer.origin, r.rel)
+    local key = path and ("%s:%d:%d"):format(r.rel, r.lnum, r.col)
     if path and not seen[key] then
       seen[key] = true
       items[#items + 1] = { filename = path, lnum = r.lnum, col = r.col, text = key }
@@ -235,7 +296,17 @@ function M.quickfix()
     return log.notify("No valid project references", vim.log.levels.INFO)
   end
   vim.fn.setqflist({}, " ", { title = "Slop Ask", items = items })
+  answer.quickfix_id = vim.fn.getqflist({ id = 0 }).id
   vim.cmd.copen()
+end
+
+function M.owns_quickfix(origin)
+  return answer
+    and answer.origin == origin
+    and answer.quickfix_id
+    and vim.bo.buftype == "quickfix"
+    and vim.fn.getwininfo(api.nvim_get_current_win())[1].loclist == 0
+    and vim.fn.getqflist({ id = 0 }).id == answer.quickfix_id
 end
 
 function M.close()

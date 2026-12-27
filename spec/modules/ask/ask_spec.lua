@@ -32,6 +32,15 @@ describe("Slop Ask", function()
     return messages[#messages].content
   end
 
+  local function wait_notice(pattern)
+    assert(
+      http.wait(function()
+        return (notes[#notes] or ""):find(pattern)
+      end),
+      vim.inspect(notes)
+    )
+  end
+
   local function preview()
     assert(
       http.wait(function()
@@ -70,7 +79,7 @@ describe("Slop Ask", function()
     end)
     h.source_plugin()
     require("slop").setup({
-      ai = { provider = "api", api = { service = "openrouter", model = "test", url = srv.url, api_key = false } },
+      ai = { provider = "api", api = { service = "openai", model = "test", url = srv.url, api_key = false } },
       complete = false,
     })
     vim.cmd.edit(root .. "/main.lua")
@@ -307,7 +316,7 @@ describe("Slop Ask", function()
     h.feed("a")
     api.nvim_buf_set_text(src, 0, 6, 0, 12, {})
     h.feed("iWhy?<CR>")
-    assert.matches("selection was deleted", notes[#notes])
+    wait_notice("selection was deleted")
     assert.equal(2, #srv.requests)
     assert.truthy(displayed():find("Changed", 1, true))
   end)
@@ -414,7 +423,9 @@ describe("Slop Ask", function()
     h.write(root .. "/.github/ci.yml", "name: ci\non: push\n")
     vim.cmd.edit(root .. "/.github/ci.yml")
     h.feed("ggVj<leader>aqExplain this<CR>")
-    assert.matches("cannot include selections", notes[#notes])
+    wait_notice("cannot include selections")
+    vim.cmd("SlopAsk Explain this")
+    assert.matches("cannot include this source", notes[#notes])
     assert.equal(0, #srv.requests)
     assert.equal(root .. "/.github/ci.yml", api.nvim_buf_get_name(0))
   end)
@@ -549,6 +560,88 @@ describe("Slop Ask", function()
     assert.equal(0, #srv.requests)
   end)
 
+  it("uses only the existing loose file even when cwd is in a different project", function()
+    local other = h.tmpdir("loose")
+    h.write(other .. "/script.lua", "return clock()\n")
+    h.write(other .. "/other.lua", "local clock = 3\n")
+    vim.cmd.edit(other .. "/script.lua")
+    vim.cmd("SlopAsk " .. question)
+    wait_for(answer)
+    assert.matches("script%.lua:1: return clock", latest_question())
+    assert.falsy(latest_question():find("Project search"))
+    assert.falsy(latest_question():find("other.lua", 1, true))
+  end)
+
+  for _, start in ipairs({ "dashboard", "empty", "winfixbuf" }) do
+    it("keeps the original project after jumping from " .. start, function()
+      answers = { answer, "Continued" }
+      if start == "winfixbuf" then
+        vim.wo.winfixbuf = true
+      else
+        vim.cmd.enew()
+        if start == "dashboard" then
+          vim.bo.buftype, vim.bo.bufhidden, vim.bo.modifiable = "nofile", "wipe", false
+        end
+      end
+      local win = api.nvim_get_current_win()
+      vim.cmd("SlopAsk " .. question)
+      wait_for(answer)
+      h.feed("<CR>")
+      assert.equal(root .. "/lib/my clock.lua", api.nvim_buf_get_name(0))
+      if start ~= "empty" then
+        assert.not_equal(win, api.nvim_get_current_win())
+      end
+      if start == "winfixbuf" then
+        vim.wo[win].winfixbuf = false
+      end
+      vim.cmd("Slop ask followup Who calls it?")
+      wait_for("Continued")
+      assert.equal(answer, vim.json.decode(srv.requests[2].body).messages[3].content)
+      assert.falsy(latest_question():find("Cursor: lib/my clock", 1, true))
+    end)
+  end
+
+  it("follows up from Ask's quickfix list after :cd and includes a selected answer excerpt", function()
+    answers = { "One\nSee `lib/my clock.lua`:2:10 and main.lua#L1", "Two `main.lua:2`", "Three" }
+    vim.cmd("SlopAsk " .. question)
+    wait_for("main.lua#L1")
+    vim.cmd("2SlopAsk Explain")
+    wait_for("Two `main.lua:2`")
+    assert.matches("Selected answer text:\nSee `lib/my clock.lua`", latest_question())
+    vim.cmd.cd(h.tmpdir("elsewhere"))
+    h.feed("gq")
+    assert.equal(3, #vim.fn.getqflist())
+    vim.cmd("Slop ask followup What else?")
+    wait_for("Three")
+    assert.matches("Cursor: main%.lua", latest_question())
+    assert.falsy(srv.requests[3].body:find("Selected answer text", 1, true))
+    vim.cmd.cclose()
+  end)
+
+  it("reports an out-of-range citation without a Neovim error", function()
+    answers = { "See `lib/my clock.lua:99-101`." }
+    vim.cmd("SlopAsk " .. question)
+    wait_for("99-101")
+    h.feed("<CR>")
+    assert.matches("outside the file", notes[#notes])
+  end)
+
+  it("keeps pending inline proposals out of the editor and search context", function()
+    local diff = require("slop.core.ui.diff")
+    local review = diff.show(src, { 1, 2 }, { "  return clock_tentative()" }, {})
+    vim.cmd("SlopAsk " .. question)
+    assert.matches("pending inline review", notes[#notes])
+    vim.cmd.edit(root .. "/lib/my clock.lua")
+    vim.cmd("SlopAsk " .. question)
+    wait_for(answer)
+    assert.equal(1, #srv.requests)
+    assert.falsy(latest_question():find("clock_tentative", 1, true))
+    local text, err = require("slop.services.ai.acp").read_text_file({ path = root .. "/main.lua" }, { root = root })
+    assert.is_nil(text)
+    assert.matches("pending inline review", err.message)
+    review:reject_all()
+  end)
+
   it("uses the marked working directory for ACP from an unnamed buffer and refuses cross-project follow-ups", function()
     local agent, log = mock.agent({ turns = { { { chunk = answer } } } })
     require("slop").setup({ ask = { provider = "acp", acp = agent } })
@@ -577,7 +670,7 @@ describe("Slop Ask", function()
     h.feed("V<leader>aq")
     api.nvim_buf_set_lines(src, 1, 2, false, {})
     h.feed("iExplain this<CR>")
-    assert.matches("selection was deleted", notes[#notes])
+    wait_notice("selection was deleted")
     vim.b[src].slop_secret_path = root .. "/.env"
     vim.cmd("1,2SlopAsk What?")
     assert.matches("blocked", notes[#notes])
@@ -670,6 +763,88 @@ describe("Slop Ask", function()
     assert.equal(2, #vim.fn.getqflist()) -- only answers contribute references
   end)
 
+  it("gives the model the project skills that a conversation names", function()
+    local held
+    answers = {
+      function(res)
+        held = res
+      end,
+      "Second answer",
+      "Third answer",
+      "Fresh answer",
+    }
+    local dir = root .. "/.nvim/skills/"
+    h.write(dir .. "cloudflare/SKILL.md", "Deploy with wrangler. " .. token .. "\n")
+    h.write(dir .. "cloudflare/d1.md", "The binding is DB.\n")
+    h.write(dir .. "testing.md", "Use fakes.\n")
+    local function system(i)
+      local messages = vim.json.decode(srv.requests[i].body).messages
+      assert.falsy(messages[#messages].content:find("wrangler", 1, true), "a skill is no project data")
+      return messages[1].content
+    end
+    vim.cmd("SlopAsk how can we integrate Cloudflare with this")
+    wait_for("Asking about the project with skill cloudflare (2 files)…")
+    assert(http.wait(function()
+      return held
+    end))
+    held.json(200, { choices = { { message = { content = answer } } } })
+    wait_for(answer)
+    local first = system(1)
+    assert.truthy(first:find("Deploy with wrangler. <redacted>\n</file>", 1, true), first)
+    assert.truthy(first:find("The binding is DB.", 1, true))
+    assert.falsy(first:find("Use fakes.", 1, true))
+
+    -- a follow-up need not repeat the name, and starts with the same text (which providers can reuse)
+    vim.cmd("SlopAsk And the database?")
+    wait_for("Second answer")
+    assert.equal(first, system(2))
+    vim.cmd("SlopAsk How does testing work there?")
+    wait_for("Third answer")
+    assert.equal(first:gsub("</skill>$", ""), system(3):sub(1, #first - #"</skill>"))
+    assert.truthy(system(3):find("Use fakes.", 1, true))
+    h.feed("q")
+    vim.cmd("SlopAsk Where is the clock?")
+    wait_for("Fresh answer")
+    assert.falsy(system(4):find("<skill", 1, true))
+  end)
+
+  it("shows named skills in a preview, sends exactly those and says what it cannot read", function()
+    local path = root .. "/.nvim/skills/cloudflare/SKILL.md"
+    h.write(path, "Deploy with wrangler.\n")
+    vim.fn.mkdir(root .. "/.nvim/skills/empty", "p")
+    vim.cmd("Slop ask preview cloudflare or empty?")
+    assert.matches("Deploy with wrangler%.", preview())
+    local function count()
+      return #vim.tbl_filter(function(note)
+        return note:find("skill empty: no text files", 1, true) ~= nil
+      end, notes)
+    end
+    assert.equal(1, count())
+    h.write(path, "Deploy by hand.\n")
+    h.feed("<CR>")
+    wait_notice("Project context changed")
+    assert.equal(0, #srv.requests)
+    vim.cmd("Slop ask preview cloudflare or empty?")
+    local text = preview()
+    h.feed("<CR>")
+    wait_for(answer)
+    for _, message in ipairs(vim.json.decode(srv.requests[1].body).messages) do
+      assert.truthy(text:find(message.content, 1, true))
+    end
+    assert.equal(2, count())
+  end)
+
+  it("reads no skills for a loose file", function()
+    local other = h.tmpdir("loose")
+    h.write(other .. "/script.lua", "return clock()\n")
+    h.write(other .. "/.nvim/skills/clock.md", "Use UTC.")
+    vim.cmd.cd(other)
+    vim.cmd.edit(other .. "/script.lua")
+    vim.cmd("SlopAsk What does the clock do?")
+    wait_for(answer)
+    assert.falsy(srv.requests[1].body:find("Use UTC.", 1, true))
+  end)
+
   it("allows explicit follow-ups after a jump or close and starts fresh from source", function()
     answers = { answer, "Second answer", "Third answer", "Fresh answer" }
     vim.cmd("Slop ask followup why?")
@@ -759,6 +934,9 @@ describe("Slop Ask", function()
     wait_for("HTTP 500")
     assert.matches("> New question <redacted>", displayed())
     assert.falsy(displayed():find(token, 1, true))
+    h.feed("a")
+    assert.matches("No completed answer", notes[#notes])
+    assert.equal("slop://ask", api.nvim_buf_get_name(0))
     vim.cmd("Slop ask open")
     assert.equal(answer, displayed())
     h.feed("<CR>")
@@ -770,6 +948,54 @@ describe("Slop Ask", function()
     assert.equal(answer, messages[3].content)
     assert.matches("Selection: main%.lua:2:1\n  return 42", messages[4].content)
     assert.falsy(srv.requests[3].body:find("New question", 1, true))
+  end)
+
+  it("does not continue a hidden answer while a fresh question streams; Progress cancels cleanly", function()
+    answers = {
+      answer,
+      function(res)
+        res.stream(200, { delta("Unfinished") }, { hang = true })
+      end,
+    }
+    local progress = require("slop").progress
+    vim.cmd("SlopAsk " .. question)
+    wait_for(answer)
+    h.feed("q")
+    vim.cmd("SlopAsk New question")
+    wait_for("Unfinished")
+    h.feed("a")
+    assert.matches("No completed answer", notes[#notes])
+    for _, task in ipairs(progress.items()) do
+      if task.title == "ask" and task.cancel_id then
+        vim.cmd("Slop progress cancel " .. task.cancel_id)
+      end
+    end
+    wait_for("Question cancelled.")
+    assert.falsy(displayed():find("Unfinished"))
+    assert.falsy(displayed():find("Ask failed"))
+    assert.equal(2, #srv.requests)
+  end)
+
+  it("keeps an active stream alive and excludes early EOF from history", function()
+    require("slop").setup({
+      ask = { api = { service = "openai", model = "test", url = srv.url, api_key = false }, timeout = 400 },
+    })
+    answers = {
+      function(res)
+        res.stream(200, { delta("A"), delta("B"), delta("C"), delta("D"), http.sse("[DONE]") }, { delay = 150 })
+      end,
+      function(res)
+        res.stream(200, { delta("Incomplete answer") })
+      end,
+    }
+    vim.cmd("SlopAsk Why?")
+    wait_for("ABCD")
+    local view = require("slop.modules.ask.view")
+    assert(http.wait(view.completed))
+    vim.cmd("SlopAsk Why else?")
+    wait_for("without a completion signal")
+    assert.matches("Incomplete answer", displayed())
+    assert.equal(1, #view.origin().history)
   end)
 
   it("labels a timed-out API answer, redacts the partial text and keeps it out of history and references", function()
@@ -793,6 +1019,22 @@ describe("Slop Ask", function()
     vim.cmd("SlopAsk Retry")
     wait_for("Retried")
     assert.equal(2, #vim.json.decode(srv.requests[2].body).messages)
+  end)
+
+  it("counts idle time between ACP updates, including tool calls", function()
+    local agent = mock.agent({
+      default_turn = {
+        { chunk = "Checking" },
+        { sleep = 300 },
+        { tool = { toolCallId = "1", kind = "search", title = "Search" } },
+        { sleep = 300 },
+        { chunk = "Found the clock" },
+      },
+    })
+    require("slop").setup({ ask = { acp = agent, timeout = 500 } })
+    vim.cmd("SlopAsk clock")
+    wait_for("Checking\n\nFound the clock")
+    assert(http.wait(require("slop.modules.ask.view").completed))
   end)
 
   it("preserves the agent's last streamed text on ACP timeout", function()
@@ -944,6 +1186,39 @@ describe("Slop Ask", function()
     assert.equal(vim.uri_from_bufnr(src), params.textDocument.uri)
     assert.matches("lib/my clock.lua:2: definition", srv.requests[1].body)
     assert.falsy(srv.requests[1].body:find("outside.lua", 1, true))
+  end)
+
+  it("prioritises identifiers and definitions before either search cutoff, including partial rg output", function()
+    local tools = require("slop.modules.ask.tools")
+    assert.same({ "http_client", "retry" }, tools.terms("How should I change the retry logic in http_client?"))
+    local paths = {}
+    for i = 1, 7 do
+      local rel = "file" .. i .. ".lua"
+      paths[i] = rel
+      h.write(
+        root .. "/" .. rel,
+        ("clock()\n"):rep(5) .. (i == 7 and "function M.clock() end\n" or "function clockwork() end\n")
+      )
+    end
+    local system = vim.system
+    vim.fn.executable = function(name)
+      return name == "rg" and 1 or executable(name)
+    end
+    vim.system = function(_, _, cb)
+      cb({ code = 2, stdout = table.concat(paths, "\0") .. "\0" })
+      return {}
+    end
+    local text
+    tools.search({ root = root }, { "clock" }, function(result)
+      text = result
+    end)
+    vim.system = system
+    assert(http.wait(function()
+      return text
+    end))
+    assert.matches("^file7%.lua:6: function M%.clock", text)
+    assert.falsy(text:find("clockwork"))
+    assert.equal(24, #vim.split(text, "\n"))
   end)
 
   it("searches live text without rg and respects a non-streaming API configuration", function()
@@ -1107,6 +1382,9 @@ describe("Slop Ask", function()
     api.nvim_buf_set_lines(src, 1, 2, false, { "  return 43" })
     h.feed("<CR>")
     assert.matches("source changed", notes[#notes])
+    vim.cmd("Slop ask preview")
+    assert.equal("clock", api.nvim_get_current_line())
+    h.feed("<C-c>")
     vim.cmd("Slop ask preview clock")
     preview()
     h.write(root .. "/lib/my clock.lua", "function clock() return 123 end\n")
@@ -1126,6 +1404,18 @@ describe("Slop Ask", function()
     h.feed("<CR>")
     assert.matches("Configuration changed", notes[#notes])
     assert.equal(0, #srv.requests)
+  end)
+
+  it("allows saving an unchanged preview source and rechecks the redacted content", function()
+    api.nvim_buf_set_lines(src, 1, 2, false, { "  return 43" })
+    vim.cmd("Slop ask preview clock")
+    preview()
+    api.nvim_buf_call(src, function()
+      vim.cmd("silent write")
+    end)
+    h.feed("<CR>")
+    wait_for(answer)
+    assert.matches("return 43", latest_question())
   end)
 
   it("accepts reordered LSP symbols across preview limits but rejects a changed location", function()

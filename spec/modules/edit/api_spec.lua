@@ -63,6 +63,106 @@ describe("edit over API", function()
     require("slop.core.ui.diff").close_all()
   end)
 
+  it("preserves the suffix on a partially accepted characterwise refine and its rejection", function()
+    opts.edit.apply = "diff"
+    slop.setup(opts)
+    local b = open("snippet.txt", "before foo\nmiddle\nbar TAIL\n")
+    local id = edit.start({ range = { 0, 7, 2, 3 }, instruction = "revise" })
+    replace(1, "FOO\nmiddle\nX")
+    api.nvim_win_set_cursor(0, { 3, 0 })
+    h.feed("ga")
+    assert.is_true(requests.active[id]:refine("try again"))
+    replace(2, "Another\nmiddle\nEND")
+    assert.same({ "before Another", "middle", "END TAIL" }, lines(b))
+    h.feed("gR")
+    assert.same({ "before foo", "middle", "X TAIL" }, lines(b))
+  end)
+
+  it("attaches named skills and every distinct rules file, which no agent has read", function()
+    opts.ai.skills = { max_chars = 60 }
+    opts.edit.apply = "diff"
+    slop.setup(opts)
+    h.write(dir .. "/AGENTS.md", "Use tabs.")
+    h.write(dir .. "/CLAUDE.md", "Use tabs.\n")
+    h.write(dir .. "/.nvim/skills/cloudflare/SKILL.md", "Deploy with wrangler.\n")
+    h.write(dir .. "/.nvim/skills/cloudflare/d1.md", ("The binding is DB.\n"):rep(9))
+    h.write(dir .. "/.nvim/skills/testing.md", "Use fakes.\n")
+    open("worker.txt", "original\n")
+    local id = edit.start({ lines = { 0, 0 }, instruction = "integrate cloudflare" })
+    local text = calls[1].body.messages[1].content
+    assert.truthy(text:find('<project_rules path="AGENTS.md">\nUse tabs.', 1, true))
+    assert.falsy(text:find("CLAUDE.md", 1, true))
+    assert.truthy(text:find("Deploy with wrangler.\n</file>\n</skill>", 1, true))
+    assert.falsy(text:find("d1.md", 1, true), "an API model cannot open the file")
+    replace(1, "changed")
+    assert.is_true(requests.active[id]:refine("cloudflare, but testing first"))
+    local messages = calls[2].body.messages
+    assert.equal(text, messages[1].content)
+    assert.truthy(messages[3].content:find("Use fakes.", 1, true))
+    assert.falsy(messages[3].content:find("wrangler", 1, true))
+  end)
+
+  it("rejects nested replacement tags before auto-accept", function()
+    local b = open("example.txt", "original\n")
+    edit.start({ lines = { 0, 0 }, instruction = "change" })
+    replace(1, "ONE<slop:replacement>TWO</slop:replacement>THREE")
+    assert.equal("failed", done[1].result)
+    assert.same({ "original" }, lines(b))
+  end)
+
+  it("cancels the request under the cursor when two share a line", function()
+    open("example.txt", "foo bar baz\n")
+    local left = edit.start({ range = { 0, 0, 0, 3 }, instruction = "left" })
+    local right = edit.start({ range = { 0, 8, 0, 11 }, instruction = "right" })
+    api.nvim_win_set_cursor(0, { 1, 9 })
+    assert.is_true(edit.cancel())
+    assert.equal(right, done[1].id)
+    assert.equal(left, edit.requests()[1].id)
+  end)
+
+  it("refuses a stale prompt and redacts persisted Edit and refine history", function()
+    local token = "AKIA" .. ("X"):rep(16)
+    local b = open("example.txt", "original\n")
+    edit.start({ lines = { 0, 0 } })
+    api.nvim_buf_set_lines(0, 0, -1, false, { "stale " .. token })
+    opts.ai.api.model, opts.edit.apply = "changed", "diff"
+    slop.setup(opts)
+    h.feed("<C-s>")
+    assert.equal(0, #calls)
+    edit.start({ lines = { 0, 0 } })
+    api.nvim_buf_set_lines(0, 0, -1, false, { "remove " .. token })
+    h.feed("<C-s>")
+    replace(1, "proposal")
+    requests.list()[1]:refine_prompt()
+    api.nvim_buf_set_lines(0, 0, -1, false, { "replace " .. token })
+    h.feed("<C-s>")
+    assert.same({ "replace <redacted>", "remove <redacted>" }, require("slop.core.ui.input").history("edit", b))
+    assert.falsy(h.read(dir .. "/.nvim/state/ui/input_history.json"):find(token, 1, true))
+  end)
+
+  it("pairs Edit events and releases progress on synchronous startup cancellation", function()
+    local b = open("example.txt", "original\n")
+    local order, progress = {}, nil
+    for _, name in ipairs({ "Start", "Done" }) do
+      require("slop.core.events").on("edit", name, function()
+        order[#order + 1] = name
+      end)
+    end
+    api.nvim_create_autocmd("Progress", {
+      once = true,
+      pattern = "slop",
+      callback = function(ev)
+        progress = ev.data.id
+        edit.cancel("all")
+      end,
+    })
+    edit.start({ lines = { 0, 0 }, instruction = "change" })
+    assert.same({ "Start", "Done" }, order)
+    assert.equal(0, #calls)
+    assert.equal(0, vim.bo[b].busy)
+    assert.falsy(require("slop.core.ui.spinner").can_cancel(progress))
+  end)
+
   it("clips Git message context and implicit scope, and refuses ranges crossing the diff", function()
     local b = open(".git/COMMIT_EDITMSG", "subject\nbody\ndiff --git a/.env b/.env\n+TOKEN=PRIVATE\n")
     vim.bo[b].filetype = ""

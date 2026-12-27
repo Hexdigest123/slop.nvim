@@ -20,7 +20,7 @@
 --   {"sleep": ms} {"wait_cancel": true} {"stderr": "text"} {"stdout_garbage": "text"} {"exit": code}
 --   {"orphan": secs}        -> starts `sleep secs` that inherits our stderr and outlives us (its pid is logged)
 --   {"final_no_newline": true} -> answers the prompt without the final newline, then exits
---   {"stop": "end_turn"|...} {"error": {"code": n, "message": "..."}}   (default: stop end_turn)
+--   {"stop": "end_turn"|..., "usage": {...}} {"error": {"code": n, "message": "..."}}   (default: stop end_turn)
 -- Every received message and every answer to our own requests is appended to $SLOP_MOCK_LOG (NDJSON).
 local uv = vim.uv
 
@@ -179,7 +179,7 @@ local function run_turn(id, sid, actions)
       return
     elseif a.stop then
       prompts[sid] = nil
-      send({ id = id, result = { stopReason = a.stop } })
+      send({ id = id, result = { stopReason = a.stop, usage = a.usage } })
       return
     end
   end

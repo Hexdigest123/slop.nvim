@@ -455,6 +455,9 @@ Both actions inherit |slop-ai|. To override them together, set
 `rest = { provider = "acp", acp = { "vibe-acp" } }` or use an `api` block
 (|slop-ai-overrides|). `ai = false` at the top level disables both actions
 and keeps the rest of the HTTP client available.
+`rest.ai.timeout` sets the generation and Fix timeout in milliseconds.
+`rest.ai.max_tokens` sets their API answer budget. A higher minimum in the
+API configuration still applies. `rest.timeout` controls HTTP runs.
 
 Privacy: every text goes through |slop-secrets| (blocked files such as `.env*`
 are refused), and the values of sensitive names are replaced by `<redacted>`
@@ -500,7 +503,7 @@ Defaults: >lua
   rest = {
     enabled = true,
     -- provider, api and acp inherit the shared AI settings
-    ai = { target = "requests.http" },
+    ai = { target = "requests.http", timeout = 60000, max_tokens = 4096 },
     env_file = ".env",          -- nearest file feeds {{VAR}}; false disables
     process_env = true,         -- plain {{VAR}} falls back to the environment
     cookies = true,             -- per-project, per-environment curl jars

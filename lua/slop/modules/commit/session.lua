@@ -496,12 +496,10 @@ local function gather(st, parsed, opts, cb)
       return
     end
     local secrets = require("slop.core.secrets")
-    local prompt = require("slop.modules.commit.prompt")
-    local diff, unreadable = prompt.sanitize_diff(raw.diff)
+    local patch = require("slop.core.patch")
     -- the diff's paths are relative to the repository: with its root, absolute / ~/ block globs apply too
-    diff = secrets.redact_diff(diff, { root = root, markers = raw.markers })
-    diff = prompt.redact_hunks(diff, root)
-    local budgeted, files, cut = prompt.budget_diff(diff, { max_chars = c.max_diff_chars, summarize = c.summarize })
+    local diff, unreadable = patch.redact(raw.diff, { root = root, markers = raw.markers })
+    local budgeted, files, cut = patch.budget(diff, { max_chars = c.max_diff_chars, summarize = c.summarize })
     if #files == 0 then
       -- every section had a header that cannot be read and was dropped: asked about an empty diff, the model
       -- would make a message up
@@ -670,6 +668,9 @@ local function request(st)
     return require("slop.services.ai.backend").request("commit", c, {
       cwd = ctx.root or ctx.git_dir,
       buf = st.buf,
+      is_cancelled = function()
+        return seq ~= st.seq
+      end,
       messages = prompt.build(ctx),
       max_tokens = c.max_tokens,
       temperature = math.min(c.temperature * (1 + attempt), c.max_temperature),

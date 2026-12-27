@@ -17,6 +17,7 @@ local M = {}
 ---@field after string[]
 ---@field instruction string
 ---@field rules? {rel: string, text: string}[]
+---@field skills? string                   section with the project skills the instruction names
 ---@field files? {path: string, rel: string, text: string, filetype?: string}[]
 ---@field diagnostics? string[]
 ---@field embedded? boolean                agent accepts embedded `resource` blocks
@@ -114,6 +115,17 @@ end
 function M.build(p)
   local out = {}
   push(out, PROTOCOL[p.sink] or PROTOCOL.diff)
+  -- What stays the same from edit to edit comes first: providers charge less for a beginning they have seen before.
+  for _, r in ipairs(p.rules or {}) do
+    out[#out + 1] = ""
+    out[#out + 1] = ('<project_rules path="%s">'):format(r.rel)
+    push(out, vim.split(r.text, "\n", { plain = true }))
+    out[#out + 1] = "</project_rules>"
+  end
+  if p.skills then
+    out[#out + 1] = ""
+    out[#out + 1] = p.skills
+  end
   out[#out + 1] = ""
   local where = p.rel ~= "" and p.rel or "[unnamed buffer]"
   out[#out + 1] = ("File: %s (filetype: %s%s)"):format(
@@ -132,12 +144,6 @@ function M.build(p)
       )
   end
   out[#out + 1] = region
-  for _, r in ipairs(p.rules or {}) do
-    out[#out + 1] = ""
-    out[#out + 1] = ('<project_rules path="%s">'):format(r.rel)
-    push(out, vim.split(r.text, "\n", { plain = true }))
-    out[#out + 1] = "</project_rules>"
-  end
   if p.diagnostics and #p.diagnostics > 0 then
     out[#out + 1] = ""
     out[#out + 1] = "Diagnostics in the region:"
@@ -172,8 +178,9 @@ end
 ---@param buf? integer
 ---@param files? slop.edit.FileText[]
 ---@param embedded? boolean
+---@param skills? string                   section with skills this conversation does not have yet
 ---@return table[] blocks, string text
-function M.refine(instruction, sink, buf, files, embedded)
+function M.refine(instruction, sink, buf, files, embedded, skills)
   instruction = require("slop.core.secrets").redact_text(instruction, buf)
   local text
   if sink == "float" then
@@ -187,7 +194,7 @@ function M.refine(instruction, sink, buf, files, embedded)
       "Keep the slop: prefix on both tags.",
     }, "\n")
   end
-  return finish({}, text, files, embedded)
+  return finish(skills and { skills, "" } or {}, text, files, embedded)
 end
 
 return M

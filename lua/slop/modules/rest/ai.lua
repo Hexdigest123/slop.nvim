@@ -8,6 +8,7 @@ local M = {}
 
 local api = vim.api
 local jobs, inputs = {}, {}
+local reviews = setmetatable({}, { __mode = "k" })
 local lifetime = 0
 
 local function log()
@@ -19,7 +20,7 @@ end
 
 local function enabled()
   local reason
-  if not require("slop.config").ai_enabled() then
+  if not require("slop.config").ai_enabled() or not require("slop.config").enabled("rest") then
     reason = "AI is disabled in your slop configuration"
   else
     local backend = require("slop.services.ai.backend")
@@ -801,6 +802,11 @@ function M.teardown()
   for handle in pairs(prompts) do
     pcall(handle.close, handle)
   end
+  for handle in pairs(reviews) do
+    if handle:is_active() then
+      handle:close()
+    end
+  end
   local scratch = package.loaded["slop.core.ui.scratch"]
   local buf = scratch and scratch.find("rest/ai-output")
   if buf and vim.bo[buf].buftype == "nofile" and not vim.bo[buf].modifiable then
@@ -829,8 +835,12 @@ function M.ask(system, user, root, cb, job)
       message = "asking AI…",
       on_cancel = function()
         local handle = job.handle
-        if not jobs[job] or not handle or job.cancelling or (handle.is_active and not handle:is_active()) then
+        if not jobs[job] or job.done or job.cancelling or (handle and handle.is_active and not handle:is_active()) then
           return false
+        end
+        if not handle then
+          job.cancelling = true
+          return true
         end
         -- Dispatch only. The transport's callback owns the outcome, including a race with success.
         job.cancelling = handle:cancel() ~= false
@@ -860,12 +870,20 @@ function M.ask(system, user, root, cb, job)
     end
     return
   end
+  if job.cancelling then
+    return done(nil, "cancelled", "cancelled")
+  end
   local ok, handle = pcall(function()
     return require("slop.services.ai.backend").request("rest", c, {
       cwd = root,
       progress_id = progress and progress.id,
+      is_cancelled = function()
+        return not jobs[job] or job.cancelling
+      end,
       system = system,
       messages = { { role = "user", content = user } },
+      max_tokens = c.ai.max_tokens,
+      timeout = c.ai.timeout,
       temperature = 0.2,
       stream = false,
       on_done = function(text, e)
@@ -1004,6 +1022,9 @@ end
 local function preview(buf, range, lines, title, from)
   local win, focused = show_buf(buf, from)
   local ok, handle = pcall(require("slop.core.ui.diff").show, buf, range, lines, { title = title })
+  if ok and handle and handle.is_active and handle:is_active() then
+    reviews[handle] = true
+  end
   if not ok then
     log().notify("diff preview failed: " .. tostring(handle), vim.log.levels.ERROR)
     return

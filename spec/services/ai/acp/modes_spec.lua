@@ -173,6 +173,10 @@ describe("services.ai.acp permission modes", function()
     res = open_session(acp)
     assert.is_not_nil(res.session)
     assert.is_true(warned("offers no ask%-before%-acting mode"))
+    assert.is_true(warned("ai%.agents%.mock%.mode"))
+    notes = {}
+    assert.is_not_nil(open_session(acp).session)
+    assert.is_false(warned("offers no ask%-before%-acting mode"))
   end)
 
   it("tracks mode changes the agent reports and warns on auto modes", function()

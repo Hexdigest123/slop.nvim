@@ -34,6 +34,7 @@ local DEFAULT_TIMEOUT = 30000
 ---@field query? table<string, string|number|boolean>  appended url-encoded (sorted keys)
 ---@field body? string|table                     table => JSON-encoded (+ Content-Type: application/json)
 ---@field timeout? integer                       ms, whole request (--max-time); default 30000, 0 = no limit
+---@field idle_timeout? boolean                 use timeout as maximum gap between stream events
 ---@field connect_timeout? integer               ms
 ---@field stream? slop.http.StreamMode           decode stdout incrementally and call on_chunk
 ---@field on_chunk? fun(chunk: slop.http.SseEvent|table|string, handle: slop.http.Handle)  sse | ndjson | raw
@@ -716,7 +717,8 @@ end
 ---@return slop.http.Handle
 function M.request(opts)
   assert(type(opts) == "table" and type(opts.on_done) == "function", "slop: http.request needs opts.on_done")
-  local args, stdin = M.build_args(opts)
+  local idle = opts.stream and opts.idle_timeout and (opts.timeout or DEFAULT_TIMEOUT) > 0
+  local args, stdin = M.build_args(idle and vim.tbl_extend("force", opts, { timeout = 0 }) or opts)
   -- for log lines only: never with what a URL may carry (`user:password@`, `?key=`)
   local label = opts.name or (args[#args]:gsub("//[^/@]*@", "//"):gsub("[?#].*$", ""))
   local hdr_file = vim.fn.tempname()
@@ -734,12 +736,32 @@ function M.request(opts)
   local t0 = uv.hrtime()
   local done = false
   local handle ---@type slop.http.Handle
+  local timer = idle and assert(uv.new_timer()) or nil
+  local deadline, timed_out
+  local function renew()
+    if timer and not done then
+      deadline = uv.now() + timeout
+      timer:start(
+        timeout,
+        0,
+        vim.schedule_wrap(function()
+          if not done and uv.now() >= deadline and handle:is_active() then
+            timed_out = true
+            handle:cancel()
+          end
+        end)
+      )
+    end
+  end
 
   local function finish(res, e)
     if done then
       return
     end
     done = true
+    if timer then
+      timer:close()
+    end
     os.remove(hdr_file)
     if jar_copy then
       os.remove(jar_copy)
@@ -760,6 +782,7 @@ function M.request(opts)
   if opts.stream then
     local function emit(chunk)
       chunks = chunks + 1
+      renew()
       if done or cancelled or not opts.on_chunk then
         return
       end
@@ -785,7 +808,7 @@ function M.request(opts)
     stdin = stdin,
     env = opts.env,
     -- backstop in case curl itself hangs past --max-time (none without a limit)
-    timeout = timeout > 0 and timeout + 2000 or nil,
+    timeout = not idle and timeout > 0 and timeout + 2000 or nil,
     on_stdout = decode and function(data)
       if raw_size < 1024 * 1024 then
         raw_body[#raw_body + 1] = data
@@ -794,6 +817,9 @@ function M.request(opts)
       decode(data)
     end or nil,
     on_cancel = function()
+      if timed_out then
+        return finish(nil, { kind = "timeout", message = ("timed out after %s ms without data"):format(timeout) })
+      end
       finish(nil, { kind = "cancelled", message = "request cancelled" })
     end,
     on_exit = function(code, stdout, stderr, signal)
@@ -853,6 +879,7 @@ function M.request(opts)
     end,
   })
   local curl_cancel = handle.cancel
+  renew()
   function handle:cancel()
     cancelled = true
     return curl_cancel(self)

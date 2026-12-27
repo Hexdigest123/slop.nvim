@@ -1524,6 +1524,22 @@ describe("complete module", function()
     assert.equal(1, #srv.requests, "a disabled module sends nothing")
   end)
 
+  it("cannot restart context tracking via a retained API after disabling AI", function()
+    setup()
+    local slop = require("slop")
+    local retained = slop.complete
+    local edits = require("slop.services.ai.context.edits")
+    local ai = vim.deepcopy(slop.config.get("ai"))
+    ai.enabled = false
+    slop.setup({ ai = ai })
+    assert.is_false(edits.is_attached())
+    assert.is_false(retained.is_enabled())
+    assert.is_false(retained.enable())
+    assert.is_false(retained.trigger())
+    retained.set_provider("mock")
+    assert.is_false(edits.is_attached())
+  end)
+
   it("an invalid reload cannot reroute the previous named local provider to a shared API or a new URL", function()
     responses = { { "one" }, { "two" }, { "three" } }
     setup()

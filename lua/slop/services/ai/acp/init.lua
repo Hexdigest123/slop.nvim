@@ -323,6 +323,9 @@ function M.read_text_file(params, opts)
   local lines
   local buf = buffer_for(path) or (real ~= path and buffer_for(real))
   if buf then
+    if require("slop.services.ai.context").in_review(buf) then
+      return nil, { code = -32603, message = "slop: pending inline review" }
+    end
     lines = api.nvim_buf_get_lines(buf, 0, -1, false)
   else
     local stat = vim.uv.fs_stat(path)

@@ -90,7 +90,10 @@ M.log_levels = {
 local setup_opts = {} ---@type table
 local setup_modules = {} ---@type table<string, slop.ModuleSpec>
 local overrides = {} ---@type table<string, boolean>
+local chosen = nil ---@type string?  profile picked at runtime ("default": the options as written)
+local active = nil ---@type string?  the entry of ai.profiles in effect, set by raw()
 local raw_cache = nil ---@type table?
+local written = nil ---@type table?  what raw() starts from: no profile, no runtime overrides
 local g_modules = nil ---@type table<string, slop.ModuleSpec>?
 local cache = {} ---@type table<string, table>
 local errors = {} ---@type table<string, string[]>
@@ -195,7 +198,7 @@ end
 
 --- Drop every cached/merged value (next get() recomputes).
 function M.invalidate()
-  raw_cache = nil
+  raw_cache, written = nil, nil
   g_modules = nil
   cache = {}
   errors = {}
@@ -219,7 +222,8 @@ local function module_errors()
   local user_mods = M.user_modules()
   for k, v in pairs(M.raw()) do
     if type(k) == "string" and not (M.core_namespaces[k] or M.reserved[k]) then
-      local is_module = manifest[k] or user_mods[k] or require("slop.core.registry").kind(k) == "module"
+      -- ai is a service, but its switch gates module loading in exactly the same way.
+      local is_module = k == "ai" or manifest[k] or user_mods[k] or require("slop.core.registry").kind(k) == "module"
       if is_module and type(v) ~= "table" and v ~= false then
         out[k] = { ("%s: expected table|false, got %s"):format(k, type(v)) }
       elseif is_module and type(v) == "table" then
@@ -299,14 +303,105 @@ function M.setup(opts)
   fire_changed()
 end
 
---- Merged raw user options (vim.g.slop < setup opts < runtime overrides), without defaults.
+--- Modules that send requests, and the options that say where to.
+M.ai_modules = { "ask", "commit", "complete", "doc", "edit", "rest", "review" }
+local ROUTE = { "provider", "api", "acp", "backend", "agent" }
+
+--- Options of a module (or `ai`) without its own destination.
+local function without_route(opts)
+  local out = vim.tbl_extend("force", {}, opts)
+  for _, key in ipairs(ROUTE) do
+    out[key] = nil
+  end
+  return out
+end
+
+--- `opts` with an entry of `ai.profiles` in effect. The profile alone decides where every module sends its requests:
+--- a route left over from the module's own options would still reach the old provider after a switch.
+---@param opts table  not modified
+---@param profile table
+---@return table
+local function with_profile(opts, profile)
+  local out = vim.tbl_extend("force", {}, opts)
+  out.ai = without_route(opts.ai)
+  for _, key in ipairs({ "provider", "api", "acp" }) do
+    out.ai[key] = profile[key]
+  end
+  for _, name in ipairs(M.ai_modules) do
+    local mod, own = opts[name], profile[name]
+    if type(mod) == "table" then
+      mod = without_route(mod)
+    end
+    if mod and type(mod) ~= "table" then
+      own = nil -- an invalid option: left for its error
+    elseif name == "rest" then
+      -- does more than AI: a profile never turns it on or off
+      if mod and type(mod.ai) == "table" then
+        mod.ai = without_route(mod.ai)
+      end
+      if type(own) == "table" and mod ~= false then
+        mod = vim.tbl_extend("force", mod or {}, own)
+      end
+    elseif own == false then
+      mod = vim.tbl_extend("force", mod or {}, { enabled = false })
+    elseif type(own) == "table" then
+      mod = vim.tbl_extend("force", mod or {}, { enabled = true }, own)
+    end
+    out[name] = mod
+  end
+  return out
+end
+
+---@param name any
+---@return table?
+local function profile_of(name)
+  local ai = written and written.ai
+  local profile = type(ai) == "table" and type(ai.profiles) == "table" and name ~= nil and ai.profiles[name]
+  return type(profile) == "table" and name ~= "default" and profile or nil
+end
+
+--- Merged raw user options (vim.g.slop < setup opts < profile < runtime overrides), without defaults.
 --- `modules` is excluded (see user_modules()).
 ---@return table
 function M.raw()
   if raw_cache then
     return raw_cache
   end
-  local raw = vim.tbl_deep_extend("force", from_vim_g(), setup_opts)
+  local base = from_vim_g()
+  -- Provider settings are one unit. Inheriting even a single field (headers,
+  -- api_key, transform, agent env…) can send it to a different destination.
+  local function replace_routes(lower, upper)
+    if type(lower) == "table" and type(upper) == "table" then
+      for _, key in ipairs({ "api", "acp" }) do
+        if upper[key] ~= nil then
+          lower[key] = nil
+        end
+      end
+    end
+  end
+  for _, name in ipairs(vim.list_extend({ "ai" }, M.ai_modules)) do
+    replace_routes(base[name], setup_opts[name])
+  end
+  if type(base.rest) == "table" and type(setup_opts.rest) == "table" then
+    replace_routes(base.rest.ai, setup_opts.rest.ai)
+  end
+  if type(base.ai) == "table" and type(setup_opts.ai) == "table" then
+    for _, key in ipairs({ "providers", "agents", "profiles" }) do
+      if type(base.ai[key]) == "table" and type(setup_opts.ai[key]) == "table" then
+        for name in pairs(setup_opts.ai[key]) do
+          base.ai[key][name] = nil
+        end
+      end
+    end
+  end
+  written = vim.tbl_deep_extend("force", base, setup_opts)
+  active = chosen
+  if active ~= "default" and not profile_of(active) then
+    -- (also when a later setup() dropped the one that was picked)
+    active = type(written.ai) == "table" and written.ai.profile or nil
+  end
+  active = profile_of(active) and active or nil
+  local raw = M.with_profile(active)
   for name, enabled in pairs(overrides) do
     -- a copy: tbl_deep_extend() shares the sub-tables that only setup() has, and the override must not end
     -- up in the stored setup() options (it would survive set_enabled(name, nil))
@@ -314,6 +409,37 @@ function M.raw()
   end
   raw_cache = raw
   return raw
+end
+
+--- The user options with an entry of `ai.profiles` applied (nil: as written), whichever is in effect.
+---@param name string?
+---@return table
+function M.with_profile(name)
+  if not written then
+    M.raw()
+  end
+  local profile = profile_of(name)
+  return profile and with_profile(written, profile) or vim.tbl_extend("force", {}, written)
+end
+
+--- The entry of `ai.profiles` in effect, nil while the options apply as written.
+---@return string?
+function M.profile()
+  M.raw()
+  return active
+end
+
+--- Switch to an entry of `ai.profiles` until Neovim exits. "default" is the options as written, nil goes back to
+--- the configured `ai.profile`. Fires `User SlopConfigChanged`.
+---@param name string?
+function M.set_profile(name)
+  chosen = name
+  M.invalidate()
+  local registry = package.loaded["slop.core.registry"]
+  if registry then
+    registry.on_config_changed() -- (a profile can turn modules off)
+  end
+  fire_changed()
 end
 
 --- User-registered module specs (`opts.modules` of vim.g.slop and setup()), name -> spec.

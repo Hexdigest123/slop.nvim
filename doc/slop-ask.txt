@@ -13,7 +13,11 @@ Examples: >
     :SlopAsk Where is the implementation of the clock?
     :10,20SlopAsk What does this do?
     :10,20Slop ask preview Who calls the clock?
+    :SlopAsk How can we integrate cloudflare with this?
 <
+The last one also sends `.nvim/skills/cloudflare/` if your project has it
+(|slop-ai-skills|).
+
 The answer streams into the `slop://ask` Markdown split. For example: >
     The clock starts in `src/clock.lua:42:5`.
 <
@@ -21,7 +25,12 @@ Once the answer finishes, press <CR> on that line to go to line 42, byte
 column 5 in the source window. Cited paths are relative to the original
 project root, even after `:cd`. A reference has the form `path:line` or
 `path:line:column` (both 1-based). File names with spaces go in backticks.
-The model can make mistakes; check the cited code.
+Ask also recognises `path#L42` and jumps to the start of a line range.
+If the source window is a dashboard or has 'winfixbuf' set, Ask uses
+another file window. Check the cited code; the model can make mistakes.
+
+To find out how some code changed over time, select it and press `<leader>ah`
+(|slop-ask-history|).
 
 Press `a` in the answer split and ask "Who calls it?" to continue. After
 jumping to code or closing the split, you can still follow up: >
@@ -37,16 +46,22 @@ COMMANDS AND KEYS                                         *slop-ask-commands*
         Ask now, or open the input field without arguments. Like `<leader>aq`,
         continue the conversation in the answer split and start fresh in
         other buffers. A range in a source buffer includes those whole lines
-        as context. Submitting a question cancels any pending request.
+        as context. In a completed answer, select text to quote up to 8,000
+        bytes in this follow-up. The original source selection stays active.
+        Submitting a question cancels any pending request.
 :[range]Slop ask preview [question]                     *:Slop-ask-preview*
         Review the redacted context in `slop://ask/preview` before sending.
         Omit the question to type it in the prompt. In the answer split
         this previews a follow-up, including the history to be sent.
         See |slop-ask-preview|.
+:[range]Slop[!] ask history [question]                     *:Slop-ask-history*
+        Explain how the current line or the range changed over time, or
+        answer a question about that. Add `!` to preview the request.
 :Slop ask followup [question]                            *:Slop-ask-followup*
         Continue the last conversation from anywhere in the same project.
         Omit the question to open the input field. Follow-ups keep the
-        original selection. Use `:SlopAsk` to ask about a new range.
+        original selection. You can also follow up from the quickfix list
+        created by `gq`. Use `:SlopAsk` to ask about a new range.
 :Slop ask cancel
         Stop the search, language server lookup, preview or model request.
 :Slop ask open
@@ -61,6 +76,34 @@ In the answer split:
   ]r  [r  Next / previous reference.
   gq      Send references to quickfix. Use |:cnext| and |:cprevious|.
   q       Close the split and cancel any pending question.
+
+==============================================================================
+HOW CODE CHANGED                                            *slop-ask-history*
+
+Select code in Visual mode and press `<leader>ah`. Ask explains how it differs
+from its first version, which commits changed it and why. In Normal mode the
+key is about the current line. You can also ask something specific: >
+    :10,20Slop ask history
+    :10,20Slop ask history When did we add the retry, and why?
+<
+Press <CR> on a commit hash in the answer to see the commit message and what
+the commit did to your lines. Follow-ups work as usual. They read the history
+again and search the project, too.
+
+Ask sends the selected code, its uncommitted changes and the commits that
+`git log -L` finds for these lines, also under an earlier file name. Of each
+commit it sends the hash, the date, the message and the changes to your lines.
+It leaves out the author, email addresses and trailers such as
+`Reviewed-by:`. Everything passes through |slop-secrets|.
+
+Ask reads up to 200 commits and sends about 24,000 bytes of changes: those of
+the newest commits and of the one that added the code. Other commits appear
+with their title only, and the model is told if some are missing. Git can take
+a while in a large repository. After 20 seconds Ask uses what Git has found.
+
+The code must be part of the last commit. For new lines, new files and files
+outside of a Git repository, Ask tells you so and sends nothing. A commit may
+only have moved the code into the file, and Git then ends the history there.
 
 ==============================================================================
 PREVIEW BEFORE SENDING                                      *slop-ask-preview*
@@ -78,9 +121,11 @@ only. Use `:Slop health` to configure a provider, then preview again.
 
 If a language server lookup times out, Ask omits it from both the preview
 and the confirmed request. A new preview tries the lookup again. Ask still
-checks the other sources and stops if the source, preview text, collected
-messages or configuration change. With ACP, the agent may inspect additional
-files after confirmation (|slop-ai-acp|).
+checks the other sources and stops if the preview text, collected messages
+or configuration change. Saving the source with the same context is fine.
+If the context changed, run `:Slop ask preview` without arguments from the
+same source to edit the redacted question and rebuild the preview. With ACP,
+the agent may inspect additional files after confirmation (|slop-ai-acp|).
 
 ==============================================================================
 WHAT IS SENT                                               *slop-ask-context*
@@ -103,13 +148,16 @@ Tree-sitter scope and nearby diagnostics. It looks up workspace symbols
 with attached language servers and searches for words from the question
 under |slop-project|. A missing parser or server is fine. For text search
 it uses ripgrep (`rg`) when available, otherwise a bounded Lua scan of
-project files. Results are excerpts and may be incomplete on large trees.
+project files. Ask prioritises identifiers in the question and ranks likely
+definitions above other matches. Results may be incomplete on large trees.
 For follow-ups such as "Which files use it?", Ask can reuse a previous
 subject alongside new search terms.
 
 For a named file, Ask looks for a project marker above that file. From
 an unnamed buffer, help or quickfix it uses the working directory's
-project instead. Help and quickfix text stay out of the request.
+project instead. Help and quickfix text stay out of the request. When you
+start from an empty launch buffer or dashboard, jumping to a citation
+keeps that project as the context for follow-ups.
 
 Without a marker (see `project.root_markers` in |slop-config|), API
 questions use only eligible text from that buffer and its conversation.
@@ -133,9 +181,15 @@ appears when the request finishes. Ask treats the reply as text and never
 executes instructions from it. ACP agents can use their own tools during
 the request; review the permission caveats in |slop-ai-acp|.
 
+If a question names a project skill (|slop-ai-skills|), Ask adds it to the
+system instructions, where the preview shows it. Follow-ups keep it while
+the question that named it is part of the history. Questions about a file
+outside a marked project use no skills.
+
 Ask excludes hidden paths, `node_modules`, blocked files and links outside
-the project from its search. Questions, answers and snippets pass through
-|slop-secrets|.
+the project from its search. Resolve pending inline reviews before asking
+about the source buffer. Ask skips buffers under review in text search.
+Questions, answers and snippets pass through |slop-secrets|.
 
 ==============================================================================
 OPTIONS AND LUA API                                         *slop-ask-config*
@@ -143,14 +197,17 @@ OPTIONS AND LUA API                                         *slop-ask-config*
 Ask inherits |slop-ai|. Other defaults: >lua
     ask = {
       enabled = true,
-      timeout = 60000,        -- ms per request
+      timeout = 60000,        -- ms of inactivity for streaming replies
       max_tokens = 2048,      -- API answer budget
       keymaps = {
-        ask = "<leader>aq", followup = "a", jump = "<CR>",
-        next = "]r", prev = "[r", quickfix = "gq", close = "q",
+        ask = "<leader>aq", history = "<leader>ah", followup = "a",
+        jump = "<CR>", next = "]r", prev = "[r", quickfix = "gq",
+        close = "q",
       },
     }
 <
+Each stream event or ACP update restarts the timeout. For a non-streaming
+API the timeout covers the full request. ACP startup has separate limits.
 Set a key to `false` to disable it (|slop-keymaps|). `SlopAskReference`
 highlights valid project paths. Lua: >lua
     local ask = require("slop").ask
@@ -158,6 +215,8 @@ highlights valid project paths. Lua: >lua
     ask.ask("Where is the clock?")  -- direct
     ask.preview()                   -- prompt, then review
     ask.preview("Explain this", { 10, 20 })  -- lines 10 through 20
+    ask.history()                   -- the current line or selection
+    ask.history("Why?", { 10, 20 }, { preview = true })
     ask.followup("Who calls it?")   -- omit the question to prompt
     -- ask.cancel(), ask.open(), ask.quickfix()
 <

@@ -170,6 +170,9 @@ end
 ---@param opts? slop.doc.GenerateOpts
 ---@return boolean started
 function M.generate(kind, opts)
+  if not require("slop.config").enabled("doc") then
+    return false
+  end
   opts = opts or {}
   local buf = bufnr(opts.buf)
   local util = require("slop.core.util")
@@ -258,11 +261,20 @@ function M.generate(kind, opts)
       end
     end,
   })
+  -- Progress is synchronous: a listener may have cancelled this job
+  -- before spinner.progress returned the handle to finish.
+  if jobs[buf] ~= job then
+    finish(job, "cancel", "cancelled")
+    return false
+  end
 
   local ok, err = pcall(function()
     job.handle = require("slop.services.ai.backend").request("doc", c, {
       buf = buf,
       progress_id = job.progress and job.progress.id,
+      is_cancelled = function()
+        return jobs[buf] ~= job
+      end,
       system = system,
       messages = { { role = "user", content = user } },
       max_tokens = c.max_tokens,
@@ -274,10 +286,10 @@ function M.generate(kind, opts)
           return -- cancelled or superseded
         end
         if aerr then
-          finish(job, "failed", "failed")
           if type(aerr) == "table" and aerr.kind == "cancelled" then
-            return
+            return finish(job, "cancel", "cancelled")
           end
+          finish(job, "failed", "failed")
           -- Even a syntactically valid comment may be a partial answer (timeout or token limit).
           local msg = type(aerr) == "table" and (aerr.message or aerr.kind or "unknown error") or aerr
           log().notify("AI request failed: " .. secrets.redact_text(tostring(msg), buf), vim.log.levels.ERROR)
@@ -356,6 +368,7 @@ function M.reset()
   for _, buf in ipairs(vim.tbl_keys(jobs)) do
     M.cancel(buf)
   end
+  review.close_all()
 end
 
 return M

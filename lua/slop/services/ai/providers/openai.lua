@@ -5,11 +5,22 @@ local P = require("slop.services.ai.providers")
 ---@type slop.ai.Adapter
 local M = {}
 
+-- Services that count the tokens of a stream only on request, and document that request. Others report them anyway
+-- (mistral, deepseek, openrouter, ...) or could refuse a field they do not know: params = { stream_options = ... }.
+local COUNT_ON_REQUEST = { openai = true, groq = true, ollama = true, lmstudio = true, llamacpp = true }
+
+local function count_tokens(p, body)
+  if body.stream and COUNT_ON_REQUEST[p.service] then
+    body.stream_options = { include_usage = true }
+  end
+end
+
 function M.fim(p, req, key)
   local body = P.fim_body(p, req)
   if req.n and req.n > 1 then
     body.n = req.n
   end
+  count_tokens(p, body)
   return { url = p.url, method = "POST", headers = P.bearer(key), body = body }
 end
 
@@ -34,6 +45,7 @@ function M.chat(p, req, key)
     body.temperature = req.temperature
     body.stop = req.stop and #req.stop > 0 and req.stop or nil
   end
+  count_tokens(p, body)
   return { url = p.url, method = "POST", headers = P.bearer(key), body = body }
 end
 

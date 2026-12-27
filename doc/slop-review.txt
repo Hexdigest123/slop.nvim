@@ -1,0 +1,136 @@
+*slop-review.txt*  Comment on code and let the AI resolve the comments
+
+Write comments on your code as in a code review, or let the AI review your
+changes. Then have the comments resolved, one at a time or all at once. You
+accept or reject every change.
+
+1. Put the cursor on a line or select some code. Press `<leader>ar` and write
+   what should change. <CR> saves the comment, <C-c> cancels.
+2. Press `<leader>af` on the comment. |slop-edit| makes the change and shows
+   it as an inline diff.
+3. Accept the change with `gA` and the comment is gone. Reject it with `gR`
+   and the comment stays.
+
+To have your own changes reviewed: >
+    :Slop review
+    :Slop review main
+<
+The first command looks at everything since the last commit, the second at
+everything since your branch left `main`. What the AI finds becomes a comment
+on its line and an entry in the quickfix list. `:Slop review fix all` then
+resolves all of them. The model can be wrong, so delete what you disagree with
+first (`:Slop review delete`).
+
+==============================================================================
+COMMANDS AND KEYS                                       *slop-review-commands*
+
+:Slop review [base]                                             *:Slop-review*
+        Let the AI review your changes since the last commit, or since the
+        branch left {base}, which can be a branch, tag or commit. Uncommitted
+        changes and new files that Git does not ignore are part of both.
+        Slop reads the files on disk, so save them first. The findings
+        replace those of the last review. Your own comments stay.
+        If a branch has the name of a subcommand, use
+        `:Slop review run {base}`.
+:[range]Slop review comment [text]                      *:Slop-review-comment*
+        Comment on the current line or the range. Without text a prompt
+        opens. If the current line has a comment, it opens that one, so you
+        can change it.
+:[range]Slop review fix [all]                               *:Slop-review-fix*
+        Resolve the comments on the current line or in the range, or all
+        comments in all files. Slop asks before it sends more than one
+        request.
+:[range]Slop review delete [all]
+        Delete the comments on the current line or in the range, or all.
+:Slop review list
+        Show all comments in the quickfix list.
+:Slop review next
+:Slop review prev
+        Go to the next or previous comment in this file.
+:Slop review cancel
+        Stop the running review. Use `:Slop edit cancel` for a fix.
+
+Keys:
+  <leader>ar   Comment on the current line or the selection.
+  <leader>af   Resolve the comments there.
+  ]r  [r       Next / previous comment. While 'spell' is on, they still go
+               to rare words in a file without comments (|]r|).
+
+==============================================================================
+COMMENTS                                                *slop-review-comments*
+
+A comment appears at the end of its first line, and a sign marks all of its
+lines. It stays with them while you edit, and slop finds them again after you
+reload, rename or close the file. A comment disappears with its lines and
+comes back when you undo that.
+
+Comments are kept in memory until you quit Neovim. Slop does not write them
+to your project.
+
+You can only comment on files. In a side-by-side diff, use the side with the
+file itself. The old version on the other side takes no comments.
+
+==============================================================================
+WHAT IS SENT                                             *slop-review-context*
+
+A review sends the diff with line numbers and up to eight unchanged lines
+around each change.
+- Secrets are redacted, and blocked files are named without their contents
+  (|slop-secrets|).
+- Lock files and generated files are sent as a number of changed lines only.
+  `commit.summarize` lists them (|slop-commit-config|).
+- If the diff is larger than `max_diff_chars`, slop shortens the largest files
+  and tells you how many are incomplete.
+- More than 100 new files are left out with a warning. They usually mean that
+  `.gitignore` misses a folder.
+- Your rules files (`edit.rules_files`, |slop-edit-context|) and your
+  `instructions` are part of the request.
+
+An agent can also read other files of the project to check a finding. See the
+notes about permissions in |slop-ai-acp|.
+
+Resolving a comment sends the comment and the function around it to Edit,
+with the usual context (|slop-edit-context|). In longer functions and outside
+of functions it is 20 lines above and below the comment. Comments on the same
+piece of code share one request. Edit uses its own provider, not the one of
+Review. In a comment you write yourself, `@path/to/file` attaches a file and
+the name of a skill adds the skill, as in every instruction to Edit.
+
+==============================================================================
+OPTIONS AND LUA API                                       *slop-review-config*
+
+Review uses the shared provider (|slop-ai|). A capable model finds more, so
+you may want to give Review its own: >lua
+    review = {
+      api = { service = "anthropic", model = "claude-sonnet-4-6" },
+      instructions = "Look for missing error handling first.",
+    }
+<
+Other defaults: >lua
+    review = {
+      enabled = true,
+      instructions = "",        -- added to the request
+      max_diff_chars = 60000,
+      max_tokens = 8192,        -- API answer budget
+      timeout = 120000,         -- ms without a sign of life
+      keymaps = {
+        comment = "<leader>ar", fix = "<leader>af", next = "]r", prev = "[r",
+      },
+    }
+<
+Lua: >lua
+    local review = require("slop").review
+    review.comment("Handle nil", { lines = { 10, 12 } })  -- also `buf`
+    review.comment()       -- prompt for the current line
+    review.fix()           -- the comments on the current line
+    review.fix(true)       -- all comments
+    review.delete(true)    -- omit `true` for the current line
+    review.run("main")     -- omit the branch for uncommitted changes
+    review.list()          -- all comments: path, first, last, text, ...
+    review.cancel()
+<
+`User SlopReviewDone` fires after a review. `findings` in its data is their
+number. The highlights are `SlopReviewError`, `SlopReviewWarn` and
+`SlopReviewInfo`. Your own comments use the last one.
+
+ vim:tw=78:ts=8:noet:ft=help:norl:

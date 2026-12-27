@@ -12,6 +12,9 @@ help link to jump to the relevant example:
   |slop-ai-api|        Use an HTTP endpoint and a model
   |slop-ai-acp|        Run an Agent Client Protocol command
   |slop-ai-overrides|  Choose a provider for one module or use named entries
+  |slop-ai-profiles|   Switch all modules to another provider at once
+  |slop-ai-skills|     Give a prompt project guidance by naming it
+  |slop-ai-tokens|     Spend fewer tokens
   |slop-ai-off|        Remove AI commands and shortcuts
 
 ==============================================================================
@@ -38,7 +41,7 @@ Run `:Lazy sync`, restart Neovim and check the Ask section in `:Slop health`.
 Try `:Slop ask preview Where is the entry point?` in a project file.
 
 To share the same settings, rename `ask` to `ai` in the example. This
-configures Ask, Edit, Complete, Commit, Doc and REST's `gen` and `fix`
+configures Ask, Edit, Review, Complete, Commit, Doc and REST's `gen` and `fix`
 actions. With a shared provider, Complete can send requests as you type.
 Use `complete = false` in `opts` to disable completion. For an agent,
 replace the API settings with a command from |slop-ai-acp|.
@@ -52,9 +55,12 @@ Save this in your Neovim config (lazy.nvim: `opts = { ai = false }`): >lua
 Or keep the rest of your AI config and set `ai.enabled = false`. This takes
 precedence over every module's `enabled` and `:Slop modules enable`. It also
 removes the default AI shortcuts and stops active AI requests and agents
-when you call `setup()` again. It leaves ordinary HTTP requests, cloaking,
-LSP progress and the other non-AI features available. No key or ACP command
-is needed. To re-enable AI, change the setting in your config.
+when you call `setup()` again. Slop withdraws pending Edit, Doc and REST
+hunks from editable buffers. Accepted changes stay in place. If you already
+wrote a preview to disk, write again to save the restored buffer.
+Ordinary HTTP requests, cloaking, LSP progress and the other non-AI features
+remain available. No key or ACP command is needed. To re-enable AI, change
+the setting in your config.
 
 ==============================================================================
 API EXAMPLES                                                      *slop-ai-api*
@@ -161,8 +167,14 @@ The same syntax works for any task, e.g. >lua
 <
 A module's `provider` overrides `ai.provider`. Omit the local `api` or
 `acp` block to use the corresponding shared one. A local block replaces the
-whole shared block, including credentials. `kind` defaults to "chat". Only
-`complete.api` can set `kind = "fim"`.
+whole shared block, including credentials. When both `vim.g.slop` and
+`setup()` define the same `api` or `acp` block, supply the whole block in
+`setup()`. The same rule applies to each named provider or agent. Other
+names remain available. Unknown options inside a provider or agent block
+are configuration errors. `headers`, `params` and `env` take custom keys.
+
+`kind` defaults to "chat" for inline API blocks. Only Complete accepts
+`kind = "fim"`, whether the provider is inline or named.
 
 Supplying just one inline `api` or `acp` block selects that transport.
 If you supply both, set `provider` explicitly. With only a module-level
@@ -215,15 +227,130 @@ window, reduce the input or requested change. Slop also refuses partial
 chat replies marked as filtered, refused or otherwise incomplete. A
 custom adapter should return the text and a normal stop reason (`stop`,
 `end_turn`, `stop_sequence`, `eos` or `eos_token`), or omit the reason
-when the server does not supply one.
+for a non-streaming response that supplies none. A chat stream must signal
+completion, e.g. with `[DONE]`, a stop reason or the adapter's `done` flag.
+If the connection closes first, Ask labels the partial reply and leaves it
+out of the conversation history.
 
 An existing `ai.providers.fim` entry with its own URL and no `kind` keeps
 the native FIM request format. Set `kind = "chat"` for a chat endpoint.
 Select that entry with `complete = { provider = "fim" }`.
 `edit.agent`, preset agents and `:Slop edit agent` select named ACP agents.
 `rest.ai.backend` and its `provider` / `agent` options are still accepted.
+With `rest.ai.backend = "acp"`, `rest.ai.agent` selects the agent even
+when `rest.ai.provider` names an HTTP alternative.
 
 Run `:checkhealth slop` to check your selections and `:Slop modules` for
 module status. Try `:SlopAsk Where is the clock implemented?` (|slop-ask|).
+
+==============================================================================
+PROFILES                                                    *slop-ai-profiles*
+
+A profile sends the requests of all AI modules somewhere else, for example to
+a local model while you work on private code: >lua
+    require("slop").setup({
+      ai = {
+        provider = "acp",
+        acp = { "opencode2", "acp" },
+        profiles = {
+          claude = {
+            api = { service = "anthropic", model = "claude-sonnet-4-6" },
+            complete = false,
+          },
+          offline = {
+            api = {
+              service = "ollama", model = "qwen2.5-coder:7b",
+              url = "http://localhost:11434/v1/chat/completions",
+              api_key = false,
+            },
+            complete = {
+              api = {
+                kind = "fim", service = "ollama", model = "qwen2.5-coder:7b",
+                url = "http://localhost:11434/v1/completions",
+                api_key = false,
+              },
+            },
+          },
+        },
+      },
+    })
+<
+Press `<leader>am` to choose a profile, or run `:Slop provider offline`.
+`:Slop provider default` returns to the options outside of `profiles`. A
+switch lasts until you quit Neovim. `ai.profile = "offline"` makes a profile
+the one to start with. See |slop-provider|.
+
+A profile takes `provider`, `api` and `acp`, as `ai` does. While you use it:
+
+- Only the profile decides where requests go. Slop ignores the `provider`,
+  `api`, `acp` and `agent` options of the modules, so none of them stays with
+  the old provider. All their other options still apply.
+- A module's name with a table gives this module its own destination, like
+  Complete in `offline`. The table takes `provider`, `api` and `acp`, for Edit
+  also `agent`. It turns on a module that you had turned off.
+- A module's name with `false` turns the module off, like Complete in
+  `claude`. This does not work for `rest`, which can do more than AI.
+- Complete uses the profile's `api` or `acp` unless you give it a table or
+  `false`. A chat model or an agent then gets requests while you type.
+
+Names start with a letter or digit and can also have `.`, `_` and `-`. The
+names `default`, `switch` and `usage` are taken. A mistake in any profile
+stops all AI requests until you correct it. `:Slop health` names the mistake
+and also checks the keys and programs of the profiles you are not using.
+
+==============================================================================
+PROJECT SKILLS                                               *slop-ai-skills*
+
+A skill is guidance that Edit and Ask send only when you name it. Keep it in
+the project folder (|slop-project|), as a folder or as one Markdown file: >
+    .nvim/skills/cloudflare/SKILL.md
+    .nvim/skills/cloudflare/references/d1.md
+    .nvim/skills/testing.md
+<
+Write its name anywhere in your prompt, for example "how can we integrate
+cloudflare with this". Slop adds every text file of the `cloudflare` folder,
+`SKILL.md` first, and tells you which skills it used.
+
+- The name must stand as a word of its own. Letter case does not matter, and
+  "cloudflare workers" also finds `cloudflare-workers`. If you have both
+  skills, that does not add `cloudflare`. `@cloudflare` names the skill too;
+  `@docs/cloudflare.md` names only that file.
+- Edit sends a skill once per conversation. You can name another one when you
+  refine. Ask keeps using a skill for the follow-ups to that question.
+- Everything passes through |slop-secrets|. Slop leaves out hidden and binary
+  files and `node_modules`. It warns you about blocked files, symbolic links
+  (which it does not follow) and skills without any text.
+- If a skill is larger than `max_chars`, slop sends only its first file. An
+  ACP agent also gets the names of the others and can open them.
+
+The default, per skill (`skills = false` turns them off): >lua
+    ai = { skills = { max_chars = 32000 } }
+<
+`:Slop health` lists the skills of the current project. The model follows
+what a skill says, so read the skills of a repository you did not write.
+
+==============================================================================
+TOKEN USE                                                    *slop-ai-tokens*
+
+`:Slop provider usage` shows what each module used (|slop-provider-usage|).
+
+Agents ~
+
+An ACP agent adds its own instructions, tools, skills and MCP servers to
+every call of the model. This is often far more text than slop's prompt. Most
+providers cache repeated text and charge less for it. To send less, turn off
+what you do not need in the agent's own settings.
+
+Rules files ~
+
+Keep `AGENTS.md` short: an agent sends it with every call. Edit does not
+repeat a file the agent reads itself (`reads_rules`, |slop-edit-agents|) and
+sends files with the same text once. Put what only some tasks need into a
+skill (|slop-ai-skills|).
+
+Completion ~
+
+Complete sends a request at most pauses in your typing. See
+|slop-complete-cost|.
 
  vim:tw=78:ts=8:noet:ft=help:norl:

@@ -120,4 +120,12 @@ function M.show(t, range, lines, opts)
   return handle
 end
 
+function M.close_all()
+  for handle in pairs(proposals) do
+    if handle:is_active() then
+      handle:close()
+    end
+  end
+end
+
 return M

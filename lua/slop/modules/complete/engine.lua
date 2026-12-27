@@ -165,7 +165,7 @@ function M.configure(c)
   M.cfg = c
   route = require("slop.services.ai.backend").snapshot("complete", c)
   -- Do not keep copies of edits and yanks until completion has a destination.
-  if route.provider then
+  if route.provider and require("slop.config").enabled("complete") then
     require("slop.services.ai.context").track("complete")
   elseif package.loaded["slop.services.ai.context"] then
     require("slop.services.ai.context").untrack("complete")
@@ -448,6 +448,9 @@ function M.request(buf, req, first, on_more)
   local stopped = false -- belongs to this stream, not the alternatives fetched for the same anchor
   handle = require("slop.services.ai.backend").request("complete", c, {
     buf = buf,
+    is_cancelled = function()
+      return not current(buf, req)
+    end,
     prompt = req.ctx.prompt,
     suffix = req.ctx.suffix,
     max_tokens = c.max_tokens,

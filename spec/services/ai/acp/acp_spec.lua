@@ -957,8 +957,10 @@ describe("services.ai.acp", function()
         timeout = 1000,
         init_timeout = 5000,
         read_outside_root = false,
+        reads_rules = { "AGENTS.md" },
       }
       assert.equal("", errs(good))
+      assert.equal("", errs(vim.tbl_extend("force", good, { reads_rules = false })))
       local bad = {
         cmd = {},
         env = "A=1",
@@ -966,6 +968,7 @@ describe("services.ai.acp", function()
         timeout = "30s",
         init_timeout = 0,
         read_outside_root = "yes",
+        reads_rules = "AGENTS.md",
       }
       for field, value in pairs(bad) do
         local agent = vim.deepcopy(good)
@@ -974,6 +977,7 @@ describe("services.ai.acp", function()
       end
       assert.matches("ai%.agents%.x%.env", errs(vim.tbl_extend("force", good, { env = { A = { "nested" } } })))
       assert.matches("ai%.agents%.x%.cmd", errs(vim.tbl_extend("force", good, { cmd = { "x", 1 } })))
+      assert.matches("ai%.agents%.x%.reads_rules", errs(vim.tbl_extend("force", good, { reads_rules = { 1 } })))
     end)
   end)
 

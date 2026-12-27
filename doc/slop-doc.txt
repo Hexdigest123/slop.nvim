@@ -21,6 +21,8 @@ The `doc` module writes doc comments using the configured API or ACP agent
 writes the text as well. Put the cursor anywhere in a function, class or
 type and press `<leader>nd`. The comment is shown as an inline diff with the
 cursor on it, and you keep it with `ga`/`gA` or drop it with `gr`/`gR`.
+Disabling Doc or AI cancels generation and withdraws pending Doc hunks
+from editable buffers. Accepted changes stay in place.
 
 If the item already has an attached doc comment, the model updates it.
 After a signature change, use |:Slop-doc-check| to compare parameter names

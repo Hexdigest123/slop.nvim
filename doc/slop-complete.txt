@@ -181,6 +181,16 @@ Defaults (`opts.complete`): >lua
 `budget` is the prompt size in characters. "auto" means 16000, roughly 4k
 tokens. Use a smaller value, such as 4000, for local models.
 
+                                                         *slop-complete-cost*
+With a paid provider these two options decide what Complete costs. Each pause
+of `debounce` ms sends up to `budget` characters, and a request you type past
+has been sent all the same. Fewer and smaller requests, for suggestions that
+come a little later and know less of your project: >lua
+  complete = { debounce = 400, context = { budget = 8000 } }
+<
+In a simulation of steady typing this halved the input tokens. To ask for
+suggestions only with <M-\>, see |slop-ai-overrides|.
+
 Per buffer: `vim.b.slop_complete = false` turns automatic suggestions off for
 that buffer and excludes it from other buffers' context. A manual request
 (<M-\>) bypasses the auto switches and `condition` for the current buffer.
@@ -203,8 +213,11 @@ on request.
 
 Use `provider = "api"` with `complete.api` or `provider = "acp"` with
 `complete.acp` to override |slop-ai|. For ACP, slop requests the missing text
-in a fresh agent session each time. Consider increasing `timeout` or using
-manual triggering (|slop-ai-overrides|).
+in a fresh agent session each time. The completion timeout starts when the
+session is ready. Agent startup uses `init_timeout` and session setup uses
+the agent's RPC `timeout` (|slop-edit-agents|). If you keep typing during
+startup, Slop drops superseded requests before opening their sessions.
+For slow agents, consider manual triggering (|slop-ai-overrides|).
 
 HTTP settings go in `ai.api` or `complete.api`. Named entries under
 `ai.providers` are also supported. `kind` is "fim" for native endpoints
@@ -485,6 +498,7 @@ core.http ~                                                    *slop-http*
     follow_redirects?, cookie_jar?, http_version?, proxy?, extra_args? })
     -> handle { cancel(), is_active() }
   `timeout` is in ms for the whole request (default 30000); 0 means no limit.
+  For streams, `idle_timeout = true` restarts it after each decoded event.
   curl runs through |vim.system()|. The body goes over stdin, never argv.
   Metadata comes from `-w %{json}`. on_done(res, err) is called exactly once,
   on the main loop. err.kind is one of: timeout, cancelled, curl, http

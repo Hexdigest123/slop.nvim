@@ -62,9 +62,13 @@ local next_id = 0
 ---@field private _source table            source identity when the request started
 ---@field private _root string             context directory, including the original cwd fallback
 ---@field private _proposal? string[]      exact preview rows, independent of the original conflict baseline
+---@field private _prefix? string          outside a characterwise replacement
+---@field private _suffix? string
 ---@field private _route table             resolved destination, including named configurations
 ---@field private _generation integer      secrets policy used for the conversation
 ---@field private _embedded boolean
+---@field private _skills table<string, true>  project skills this conversation has
+---@field private _new_skills? slop.ai.Skill[]  those in the prompt that was built last
 ---@field private _limit? integer          first row of a verbose Git diff
 ---@field private _preview_eof boolean     the review previews deleting the region at the end of the buffer
 local Request = {}
@@ -210,6 +214,7 @@ function M.new(o)
     cancel_key = type(cancel) == "string" and cancel or false,
     diffs = {},
     tools = {},
+    _skills = {},
     _finished = false,
     _refining = false,
   }, Request)
@@ -240,6 +245,10 @@ function Request:_progress_start()
       self:cancel()
     end,
   })
+  if self._finished then
+    self:_progress_stop("cancel", "cancelled")
+    return
+  end
   if not self._busy then
     self._busy = true
     pcall(function()
@@ -333,6 +342,19 @@ function Request:_set_status(status)
   end
 end
 
+--- The project skills `text` names, unless an earlier turn sent them (the conversation is continued or replayed).
+---@param text string
+---@return string? section
+function Request:_skill_section(text)
+  local skills = require("slop.services.ai.context.skills")
+  local found, problems = skills.find(text, self._root, self._skills)
+  if #problems > 0 then
+    log().notify(table.concat(problems, "\n"), vim.log.levels.WARN)
+  end
+  self._new_skills = found
+  return #found > 0 and skills.render(found, self.session ~= nil) or nil
+end
+
 --- Build the first prompt (redacted).
 ---@param embedded boolean
 ---@return table[] blocks
@@ -366,7 +388,8 @@ function Request:_build_prompt(embedded)
   local region = vim.split((secrets.redact_text(table.concat(self.old_lines, "\n"), buf)), "\n", { plain = true })
 
   local files = context.attachments(self.instruction, root, self._source.message)
-  local rules = context.rules(root, self.cfg.rules_files or {}, self._source.message)
+  local loaded = self.session and self.session.client:reads_rules(root) or nil
+  local rules = context.rules(root, self.cfg.rules_files or {}, self._source.message, loaded)
   local diags = (self.preset and self.preset.diagnostics) and context.diagnostics(buf, r[1], r[3]) or nil
   local blocks = prompt.build({
     sink = self.sink,
@@ -382,6 +405,7 @@ function Request:_build_prompt(embedded)
     after = after,
     instruction = prompt.instruction(self.preset, self.instruction),
     rules = rules,
+    skills = self:_skill_section(self.instruction),
     files = files,
     diagnostics = diags,
     embedded = embedded,
@@ -425,8 +449,10 @@ function Request:start()
   local tick = api.nvim_buf_get_changedtick(buf)
   self.state = "starting"
   M.active[self.id] = self
-  self:_progress_start()
   require("slop.core.events").emit("edit", "Start", { id = self.id, buf = buf, agent = self.agent })
+  if self.state == "starting" then
+    self:_progress_start()
+  end
   if self.state ~= "starting" then
     return false, "edit cancelled before sending"
   end
@@ -452,7 +478,15 @@ function Request:start()
   local acp = require("slop.services.ai.acp")
   local client = acp.client({ agent = self.backend.agent, config = self.backend.acp })
   self:_set_status(client.state == "ready" and "opening session" or "starting agent")
-  local opts = { cwd = self._root }
+  if self.state ~= "starting" then
+    return false, "edit cancelled before opening the session"
+  end
+  local opts = {
+    cwd = self._root,
+    is_active = function()
+      return self.state == "starting"
+    end,
+  }
   if self._source.message then
     -- A read starting in the middle of the staged diff has no scissors or file header to detect.
     opts.read_text_file = function(params, policy)
@@ -493,6 +527,9 @@ end
 
 ---@param blocks table[]
 function Request:_send(blocks)
+  if self._finished then
+    return
+  end
   local unsafe = self:_policy_error()
   if unsafe then
     self:_fail(unsafe)
@@ -502,7 +539,19 @@ function Request:_send(blocks)
   self.message = ""
   self.diffs = {}
   self:_set_status("waiting for " .. self.agent)
+  local added = self._new_skills or {}
+  self._new_skills = nil
+  for _, skill in ipairs(added) do
+    self._skills[skill.key] = true
+  end
+  if #added > 0 then
+    log().notify("using skill " .. require("slop.services.ai.context.skills").label(added), vim.log.levels.INFO)
+  end
+  local function cancelled()
+    return self.state ~= "running"
+  end
   local function done(stop, err)
+    self.handle = nil
     -- an error while applying the answer must still finish the request (else it stays listed forever)
     local ok, e = pcall(self._on_done, self, stop, err)
     if not ok then
@@ -514,6 +563,7 @@ function Request:_send(blocks)
     table.insert(self.messages, { role = "user", content = blocks[1].text })
     local ok, handle = pcall(require("slop.core.registry").service("ai").chat, {
       source = "edit",
+      is_cancelled = cancelled,
       progress_id = self._progress and self._progress.id,
       provider = self.backend.api,
       messages = vim.list_slice(self.messages),
@@ -539,15 +589,53 @@ function Request:_send(blocks)
     end
     return
   end
-  self.session:prompt(blocks, {
-    on_update = function(u)
-      self:_on_update(u)
+  local handle = require("slop.services.ai").dispatch(
+    "chat",
+    {
+      source = "edit",
+      progress_id = self._progress and self._progress.id,
+      is_cancelled = cancelled,
+    },
+    self.agent,
+    nil,
+    function(stop, _, err)
+      done(stop, err)
     end,
-    on_permission = function(req, respond)
-      self:_on_permission(req, respond)
-    end,
-    on_done = done,
-  })
+    function(finish, report)
+      report.model = self.session.model
+      -- Keep the session open across refinements; each turn owns its event pair.
+      self.session:prompt(blocks, {
+        on_update = function(u)
+          self:_on_update(u)
+        end,
+        on_permission = function(req, respond)
+          self:_on_permission(req, respond)
+        end,
+        on_done = function(stop, err, usage)
+          report.model, report.usage = self.session.model, usage
+          if stop == "cancelled" then
+            err = { kind = "cancelled", message = "cancelled" }
+          elseif not err and stop == "refusal" then
+            err = { kind = "acp", message = "the agent refused the request" }
+          elseif not err and (stop == "max_tokens" or stop == "max_turn_requests" or stop == "length") then
+            err = { kind = "truncated", message = ("the answer was truncated (%s)"):format(stop) }
+          elseif not err and stop and stop ~= "end_turn" then
+            err = { kind = "acp", message = "agent stopped: " .. tostring(stop) }
+          end
+          finish(stop, nil, err)
+        end,
+      })
+      return {
+        cancel = function()
+          self.session:cancel()
+          finish("cancelled", nil, { kind = "cancelled", message = "cancelled" })
+        end,
+      }
+    end
+  )
+  if self.state == "running" then
+    self.handle = handle
+  end
 end
 
 ---@param u table
@@ -630,6 +718,11 @@ function Request:_on_done(stop, err)
   if self.state ~= "running" then
     return
   end
+  if stop == "cancelled" or (type(err) == "table" and err.kind == "cancelled") then
+    self.state = "cancelled"
+    self:_finish("cancelled")
+    return
+  end
   if err then
     -- The API service withholds incomplete replacements from the success path. Keep the
     -- fragment out of error inspection, logs and conversation history.
@@ -646,19 +739,6 @@ function Request:_on_done(stop, err)
       msg = msg .. "\n" .. err.stderr
     end
     self:_fail(msg, true)
-    return
-  end
-  if stop == "cancelled" then
-    self.state = "cancelled"
-    self:_finish("cancelled")
-    return
-  end
-  if stop == "refusal" then
-    self:_fail("the agent refused the request", true)
-    return
-  end
-  if stop == "max_tokens" or stop == "max_turn_requests" or stop == "length" then
-    self:_fail(("the answer was truncated (%s)"):format(stop), true)
     return
   end
   self:_complete()
@@ -754,6 +834,7 @@ function Request:_complete()
   else
     local prefix = get_line(buf, r[1]):sub(1, r[2])
     local suffix = get_line(buf, r[3]):sub(r[4] + 1)
+    self._prefix, self._suffix = prefix, suffix
     new_full = vim.split(prefix .. table.concat(lines, "\n") .. suffix, "\n", { plain = true })
   end
   self:_progress_stop("success", "review")
@@ -830,6 +911,15 @@ function Request:_can_refine()
     local last = rows[2] - 1
     local range = { rows[1], 0, last, #get_line(self.buf, last) }
     unsafe = region_error(self.buf, range, context.git_limit(self.buf), self._proposal)
+    if
+      not self.linewise
+      and (
+        not vim.startswith(get_line(self.buf, rows[1]), self._prefix)
+        or not vim.endswith(get_line(self.buf, last), self._suffix)
+      )
+    then
+      unsafe = "text outside the selection changed; start a new edit"
+    end
   end
   if unsafe then
     log().notify("refine: " .. unsafe, vim.log.levels.WARN)
@@ -848,6 +938,11 @@ function Request:refine_prompt()
     title = ("Refine · %s"):format(self.agent),
     anchor = r and { buf = self.buf, row = r[1], end_row = math.max(r[1], r[2] - 1) } or nil,
     history = "edit",
+    history_filter = function(text)
+      if not self:_policy_error() then
+        return require("slop.core.secrets").redact_text(text, self.buf)
+      end
+    end,
     triggers = { "@" },
     footer = "<C-s> submit · <Esc> cancel · @file",
     complete = function(lead)
@@ -880,7 +975,8 @@ function Request:refine(text)
   local buf = self.buf
   local built, blocks = pcall(function()
     local files = context.attachments(text, self._root, self._source.message)
-    return require("slop.modules.edit.prompt").refine(text, self.sink, buf, files, self._embedded)
+    local skills = self:_skill_section(text)
+    return require("slop.modules.edit.prompt").refine(text, self.sink, buf, files, self._embedded, skills)
   end)
   if not built then
     log().notify("refine: building the prompt failed: " .. tostring(blocks), vim.log.levels.ERROR)
@@ -913,12 +1009,19 @@ function Request:refine(text)
   if self.linewise then
     range = { srow, 0, erow, #get_line(buf, erow) }
   else
-    -- the columns of the region when the diff was shown: the reject restored those lines
-    local scol = math.min(self.range[2], #get_line(buf, srow))
-    range = { srow, scol, erow, math.min(self.range[4], #get_line(buf, erow)) }
-    if erow == srow then
-      range[4] = math.max(range[4], scol)
+    -- An accepted final hunk can have a completely different byte length.
+    -- Locate the untouched suffix from the right, even after a partial reject.
+    local last = get_line(buf, erow)
+    local scol, ecol = #self._prefix, #last - #self._suffix
+    if
+      not vim.startswith(get_line(buf, srow), self._prefix)
+      or not vim.endswith(last, self._suffix)
+      or (erow == srow and ecol < scol)
+    then
+      self:_fail("the selection boundaries changed; start a new edit")
+      return false
     end
+    range = { srow, scol, erow, ecol }
   end
   -- The follow-up asks about the original text. Keep that conflict baseline even when
   -- rejecting the preview restored changes the user made during the previous turn.
@@ -926,7 +1029,11 @@ function Request:refine(text)
   self.instruction = self.instruction .. " (refined: " .. text .. ")"
   self.started = vim.uv.now()
   M.active[self.id] = self
+  self.state = "running"
   self:_progress_start()
+  if self._finished then
+    return false
+  end
   self:_send(blocks)
   return true
 end
@@ -940,8 +1047,7 @@ function Request:cancel()
   self.state = "cancelled"
   if self.handle then
     self.handle:cancel()
-  end
-  if self.session then
+  elseif self.session then
     self.session:cancel()
   end
   self:_finish("cancelled")

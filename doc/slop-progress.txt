@@ -78,6 +78,8 @@ AI requests ~
         slop AI service for API and ACP chat/completion requests. Group:
         "slop", title: the module that asked (`commit`, `rest`, ...),
         message: provider and model when available.
+        Each Edit refinement emits its own pair of events, including when
+        it reuses an ACP session.
         `chat` requests are shown, `fim` requests are not (they fire on almost
         every keystroke while |slop-complete| is on); see `sources.ai`.
 
@@ -99,9 +101,12 @@ Duplicates ~                                           *slop-progress-dedupe*
 Events data (for your own consumers): >
   SlopAiRequestStarted  { id, kind, provider, model?, source?, progress_id? }
   SlopAiRequestFinished { id, kind, provider, model?, source?, progress_id?,
-                          ms, error? }
+                          service?, usage?, ms, error? }
 <       `kind` is "chat" or "fim". `error` is the error message, or
-        "cancelled". Pass `source = "..."` in an `ai.chat()` or
+        "cancelled". `service` is that of an HTTP provider. `usage` has the
+        counts that the provider or agent reported: `{ input?, output?,
+        cached?, cost?, currency? }`, see |slop-provider-usage|.
+        Pass `source = "..."` in an `ai.chat()` or
         `ai.complete_fim()` request to name it yourself. A chat request with
         its own slop spinner can pass `progress_id = spinner.id`.
 

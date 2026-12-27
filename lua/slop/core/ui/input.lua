@@ -31,6 +31,7 @@ util.hl({ SlopInputToken = { link = "SlopMatch" } })
 ---@field height? slop.float.Size          initial; grows with content (max 10)
 ---@field filetype? string                 default "slopprompt"
 ---@field history? string                  history key (persisted per project via core.project.state)
+---@field history_filter? fun(text: string): string?  transform or omit the persisted entry
 ---@field complete? fun(lead: string, line: string): (string|table)[]   e.g. #preset / @file items
 ---@field triggers? string[]               default { "#", "@" }
 ---@field footer? string                   key hints
@@ -353,7 +354,15 @@ function M.open(opts)
       if text then
         local created_root
         if opts.history then
-          local saved, root = pcall(add_history, opts.history, text, hist_buf)
+          local saved, root = pcall(function()
+            local entry = text
+            if opts.history_filter then
+              entry = opts.history_filter(text)
+            end
+            if entry then
+              return add_history(opts.history, entry, hist_buf)
+            end
+          end)
           if saved then
             created_root = root
           end

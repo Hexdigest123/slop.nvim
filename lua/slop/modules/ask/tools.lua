@@ -45,13 +45,30 @@ function M.source(buf)
   then
     root = nil
   end
+  local fallback = not root and project.root(buf)
+  -- An existing loose file can be outside cwd. Use its parent solely for
+  -- validating this file; this grants no project search or agent access.
+  if not root and file and not relative(fallback, path) and vim.fn.filereadable(path) == 1 then
+    fallback = vim.fs.dirname(path)
+  end
+  -- A launch buffer may be wiped or reused by :edit. It contributed no
+  -- source; never read its replacement as part of the original conversation.
+  local project_only = root
+    and not file
+    and effective == path
+    and (
+      vim.bo[buf].buftype ~= ""
+      or vim.fn.isdirectory(path) == 1
+      or (api.nvim_buf_line_count(buf) == 1 and api.nvim_buf_get_lines(buf, 0, 1, false)[1] == "")
+    )
   return {
     buf = buf,
     path = path,
     effective = effective,
     anchor = anchor,
     from_cwd = not file,
-    root = root or project.root(buf),
+    project_only = project_only,
+    root = root or fallback,
     source_only = not root,
   }
 end
@@ -137,7 +154,7 @@ local function lines(job, rel)
   if not stat or stat.size > MAX_FILE then
     return
   end
-  local ok, content = pcall(context.file, path, { root = job.root, max_bytes = MAX_FILE })
+  local ok, content = pcall(context.file, path, { root = job.root, max_bytes = MAX_FILE, skip_reviews = true })
   if ok and content then
     return vim.split(content.text, "\n", { plain = true })
   end
@@ -313,7 +330,9 @@ end
 function M.editor(job, range)
   local buf, pos = job.buf, job.cursor
   if
-    not api.nvim_buf_is_loaded(buf)
+    job.project_only
+    or not api.nvim_buf_is_loaded(buf)
+    or context.in_review(buf)
     or vim.bo[buf].buftype ~= ""
     or context.git_message(buf)
     or secrets.is_blocked(buf)
@@ -392,7 +411,7 @@ for word in
     "and are can class code could defined definition does explain file find for from function how "
     .. "implementation implemented implement into method please project show that the this what when where which why "
     .. "with would you who calls callers called call use uses used its them they there else files other anywhere "
-    .. "these those their about also any did has have"
+    .. "these those their about also any did has have should change changing logic need want here make tell"
   ):gmatch("%w+")
 do
   skip[word] = true
@@ -403,13 +422,25 @@ local pronouns = { it = true, its = true, that = true, this = true, they = true,
 function M.terms(question, history)
   local terms = {}
   local function add(text, limit)
-    for word in text:gmatch("[%w_]+") do
+    local function take(word)
       if #terms >= limit then
         return
       end
       if #word >= 3 and #word <= 80 and not skip[word:lower()] and not vim.tbl_contains(terms, word) then
         terms[#terms + 1] = word
       end
+    end
+    -- Reserve the first (LSP) slot for code identifiers in natural-language questions.
+    for word in text:gmatch("[%w_]+") do
+      if word:find("_") or word:find("%l%u") then
+        take(word)
+      end
+    end
+    for word in text:gmatch("[%w_]+") do
+      if #terms >= limit then
+        break
+      end
+      take(word)
     end
   end
   -- Keep the previous subject first for LSP, even if "it" is accompanied by a new term.
@@ -446,13 +477,33 @@ function M.terms(question, history)
   return terms
 end
 
-local function matches(text, terms)
-  text = text:lower()
+local function score(text, terms)
+  local lower, points = text:lower(), 0
   for _, q in ipairs(terms) do
-    if text:find(q:lower(), 1, true) then
-      return true
+    local needle = q:lower()
+    if lower:find(needle, 1, true) then
+      points = points + 1
+      -- A definition of clockwork should not outrank a call to clock.
+      local at = lower:find("%f[%w_]" .. vim.pesc(needle) .. "%f[^%w_]")
+      if at then
+        if text:sub(at, at + #q - 1) == q then
+          points = points + 2
+        end
+        local before = text:sub(1, at - 1)
+        if
+          before:find("%f[%w_]function%s+[%w_%.:]*$")
+          or before:find("%f[%w_]def%s+$")
+          or before:find("%f[%w_]class%s+$")
+          or before:find("%f[%w_]local%s+$")
+          or before:find("%f[%w_]func%s+$")
+          or before:find("%f[%w_]fn%s+$")
+        then
+          points = points + 5
+        end
+      end
     end
   end
+  return points
 end
 
 --- Scan redacted, live text, including unsaved edits. Slice the fallback walk across event-loop turns.
@@ -461,7 +512,7 @@ local function scan(job, paths, terms, fallback, cb)
   local function add(rel)
     if visible(rel) and not seen[rel] then
       seen[rel] = true
-      local list = matches(rel, terms) and paths_by_name or other
+      local list = score(rel, terms) > 0 and paths_by_name or other
       list[#list + 1] = rel
     end
   end
@@ -480,30 +531,46 @@ local function scan(job, paths, terms, fallback, cb)
     add((path:gsub("^%./", "")))
   end
   local candidates = vim.list_extend(paths_by_name, other)
-  local results, i = {}, 0
+  local hits, i, matched = {}, 0, 0
   local limit = math.min(#candidates, fallback and 1000 or 60)
+  local function better(a, b)
+    if a.score ~= b.score then
+      return a.score > b.score
+    elseif a.file ~= b.file then
+      return a.file < b.file
+    end
+    return a.row < b.row
+  end
   local function step()
     if job.cancelled then
       return
     end
     local deadline = vim.uv.hrtime() + 6e6
-    while i < limit and #results < 24 do
+    while i < limit and matched < 60 do
       i = i + 1
       local rel = candidates[i]
       local source = lines(job, rel)
-      local count = 0
+      local best = {}
       for n, line in ipairs(source or {}) do
-        if matches(line, terms) then
-          results[#results + 1] = ("%s:%d: %s"):format(rel, n, clip(line, 320))
-          count = count + 1
-          if count == 4 or #results == 24 then
-            break
-          end
+        local points = score(line, terms)
+        if points > 0 and (#best < 4 or points > best[4].score) then
+          best[math.min(#best + 1, 4)] = { score = points, file = i, row = n, line = clip(line, 320) }
+          table.sort(best, better)
         end
+      end
+      if #best > 0 then
+        matched = matched + 1
+        vim.list_extend(hits, best)
       end
       if vim.uv.hrtime() > deadline then
         return vim.defer_fn(step, 1)
       end
+    end
+    table.sort(hits, better)
+    local results = {}
+    for n = 1, math.min(24, #hits) do
+      local hit = hits[n]
+      results[n] = ("%s:%d: %s"):format(candidates[hit.file], hit.row, hit.line)
     end
     cb(#results > 0 and clip(table.concat(results, "\n"), 8000) or "No text matches found.")
   end
@@ -525,10 +592,8 @@ function M.search(job, terms, cb)
   end
   -- Ask rg for filenames only. A matching line alone may belong to a multiline secret.
   local cmd = { "rg", "--no-config", "-0", "-l", "-i", "-F", "--max-filesize", "512K", "-g", "!node_modules" }
-  if job.preview then
-    -- The second collection must see candidates in the same order as the preview.
-    vim.list_extend(cmd, { "--sort", "path" })
-  end
+  -- Tie breaks and cutoffs must not depend on rg worker scheduling.
+  vim.list_extend(cmd, { "--sort", "path" })
   for _, q in ipairs(terms) do
     vim.list_extend(cmd, { "-e", q })
   end
@@ -542,7 +607,8 @@ function M.search(job, terms, cb)
         return
       end
       job.stop = nil
-      if result.code > 1 then
+      -- rg can report a read error for one directory and still return useful paths.
+      if result.code > 1 and not (result.code == 2 and (result.stdout or ""):find("%z")) then
         return fallback()
       end
       local paths = {}
@@ -614,7 +680,7 @@ end
 function M.lsp(job, query, cb)
   -- A timed-out lookup contributed nothing to this preview. Don't introduce
   -- previously unseen symbols when the user confirms it.
-  if job.lsp_timeout then
+  if job.lsp_timeout or job.project_only then
     return cb("")
   end
   local method = query and "workspace/symbol" or "textDocument/definition"

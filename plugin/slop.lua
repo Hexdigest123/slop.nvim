@@ -77,10 +77,11 @@ end
 -- Raw user options (vim.g.slop < setup()) without loading slop.config unless setup() already did.
 local function user_opts()
   local config = package.loaded["slop.config"]
-  if config then
-    return config.raw()
+  local g = not config and vim_g() or {}
+  if type(g.ai) == "table" and g.ai.profile then
+    config = require("slop.config") -- (a profile changes the options of the modules)
   end
-  return vim_g()
+  return config and config.raw() or g
 end
 
 -- User module specs (`modules` of vim.g.slop and setup()), the same way.

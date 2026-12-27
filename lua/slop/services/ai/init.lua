@@ -16,7 +16,7 @@
 local M = {
   name = "ai",
   description = "AI providers (FIM/chat over HTTP), context gathering and ACP agents",
-  open_keys = { "provider", "api", "acp", "providers", "agents" },
+  open_keys = { "provider", "api", "acp", "providers", "agents", "profile", "profiles" },
 }
 
 ---@class slop.ai.ProviderConfig
@@ -41,16 +41,48 @@ local M = {
 ---@class slop.ai.AgentConfig
 ---@field cmd string[]
 ---@field env? table<string, string>
+---@field reads_rules? string[]|false     rules files the agent reads on its own (default: known for some agents)
 
 M.defaults = {
   enabled = true,
   providers = {},
   agents = {},
+  profiles = {}, -- name = { provider?, api?, acp?, <module> = {...}|false }; see :help slop-ai-profiles
+  skills = { max_chars = 32000 }, -- false = off; per skill named in an Edit or Ask prompt
 }
+
+-- These blocks are open in the generic option checker (they have no defaults).
+-- Fail closed on misspellings here, keeping headers, params and env free-form.
+local function check_fields(pre, opts, check, fields)
+  for key in pairs(opts) do
+    if not vim.tbl_contains(fields, key) then
+      check(pre .. "." .. tostring(key), opts[key], function()
+        return false
+      end, false, "a supported option (see :help slop-ai)")
+    end
+  end
+end
 
 function M.check_api(pre, p, check, chat_only)
   check(pre, p, "table")
   if type(p) == "table" then
+    check_fields(pre, p, check, {
+      "kind",
+      "url",
+      "model",
+      "service",
+      "api_key",
+      "format",
+      "params",
+      "headers",
+      "transform",
+      "chat_fim",
+      "stream",
+      "timeout",
+      "max_tokens",
+      "name",
+      "fim_template",
+    })
     check(pre .. ".kind", p.kind, function(v)
       return (not chat_only and v == "fim") or v == "chat"
     end, false, chat_only and "'chat' (use complete.api for a FIM endpoint)" or "'fim'|'chat'")
@@ -85,7 +117,20 @@ function M.check_acp(pre, a, check)
   local function positive(v)
     return type(v) == "number" and v > 0
   end
+  local function is_string(v)
+    return type(v) == "string"
+  end
   a = type(a) == "table" and a or {}
+  check_fields(pre, a, check, {
+    "cmd",
+    "mode",
+    "env",
+    "auth_method",
+    "timeout",
+    "init_timeout",
+    "read_outside_root",
+    "reads_rules",
+  })
   check(pre .. ".cmd", a.cmd, function(v)
     if type(v) ~= "table" or not vim.islist(v) or #v == 0 then
       return false
@@ -116,6 +161,9 @@ function M.check_acp(pre, a, check)
   check(pre .. ".timeout", a.timeout, positive, true, "positive number (ms)")
   check(pre .. ".init_timeout", a.init_timeout, positive, true, "positive number (ms)")
   check(pre .. ".read_outside_root", a.read_outside_root, "boolean", true)
+  check(pre .. ".reads_rules", a.reads_rules, function(v)
+    return v == false or (vim.islist(v) and #vim.tbl_filter(is_string, v) == #v)
+  end, true, "false|list of file names")
 end
 
 function M.schema(cfg, check)
@@ -126,12 +174,28 @@ function M.schema(cfg, check)
   require("slop.services.ai.backend").schema("ai", cfg, check)
   check("providers", cfg.providers, "table")
   check("agents", cfg.agents, "table")
+  check("skills", cfg.skills, function(v)
+    return v == false or type(v) == "table"
+  end, true, "false|{ max_chars = number }")
+  if type(cfg.skills) == "table" then
+    check("skills.max_chars", cfg.skills.max_chars, function(v)
+      return type(v) == "number" and v >= 1 and v == math.floor(v)
+    end, false, "integer >= 1")
+  end
   for name, p in pairs(type(cfg.providers) == "table" and cfg.providers or {}) do
     M.check_api("providers." .. name, p, check)
   end
   for name, a in pairs(type(cfg.agents) == "table" and cfg.agents or {}) do
     M.check_acp("agents." .. name, a, check)
   end
+  check("profiles", cfg.profiles, "table", true)
+  local profiles = type(cfg.profiles) == "table" and cfg.profiles or {}
+  for name, p in pairs(profiles) do
+    require("slop.services.ai.backend").profile_schema(name, p, check)
+  end
+  check("profile", cfg.profile, function(v)
+    return v == "default" or profiles[v] ~= nil
+  end, true, "'default' or a name in ai.profiles")
 end
 
 local function cfg()
@@ -302,6 +366,7 @@ end
 ---@field indent? string                  hint for chat-FIM prompts ("Indentation: 2 spaces")
 ---@field on_chunk? fun(delta: string, text: string)  streamed text (first candidate), main loop
 ---@field on_done fun(items: string[]?, err: slop.ai.Error?)  exactly once; on timeout the partial text is passed too
+---@field is_cancelled? fun(): boolean    check after RequestStarted, before dispatch
 ---@field source? string                 label for User SlopAiRequest* events (default: the calling slop module)
 
 ---@class slop.ai.ChatMessage
@@ -320,6 +385,7 @@ end
 ---@field stream? boolean                 default: true when on_chunk is given
 ---@field on_chunk? fun(delta: string, text: string)
 ---@field on_done fun(text: string?, err: slop.ai.Error?)  exactly once; on timeout the partial text is passed too
+---@field is_cancelled? fun(): boolean    check after RequestStarted, before dispatch
 ---@field source? string                 label for User SlopAiRequest* events (default: the calling slop module)
 
 ---@class slop.ai.Error : slop.http.Error
@@ -385,7 +451,13 @@ local function caller_module()
   end
 end
 
+---@class slop.ai.Report    what the transport learns while a request runs; part of SlopAiRequestFinished
+---@field usage? slop.ai.Usage
+---@field model? string     ACP: the model of the session
+---@field service? string   HTTP: `service` of the provider
+
 --- Pair the progress events and keep a cancellation handle for both transports.
+---@param start fun(done: fun(text: string?, items: string[]?, err: slop.ai.Error?), report: slop.ai.Report): slop.http.Handle
 function M.dispatch(kind, req, label, model, finish, start)
   local events = require("slop.core.events")
   request_id = request_id + 1
@@ -399,28 +471,38 @@ function M.dispatch(kind, req, label, model, finish, start)
     source = type(req.source) == "string" and req.source or caller_module(),
   }
   local finished = false
+  local report = {} ---@type slop.ai.Report
   local function done(text, items, err)
     if finished then
       return
     end
     finished = true
     active[id] = nil
-    local data = vim.tbl_extend("force", info, { ms = math.floor((vim.uv.hrtime() - t0) / 1e6) })
+    local data = vim.tbl_extend("force", info, report, { ms = math.floor((vim.uv.hrtime() - t0) / 1e6) })
     if err then
       data.error = err.kind == "cancelled" and "cancelled" or tostring(err.message or err.kind)
     end
     events.emit("ai", "RequestFinished", data)
     return finish(text, items, err)
   end
+  local cancelled = false
+  active[id] = {
+    cancel = function()
+      cancelled = true
+      active[id] = nil
+    end,
+  }
   events.emit("ai", "RequestStarted", info)
   -- A user handler (or a provider transform) may have turned AI off.
-  if not require("slop.config").ai_enabled() then
+  if cancelled or (req.is_cancelled and req.is_cancelled()) or not require("slop.config").ai_enabled() then
+    active[id] = nil
     return fail(function(_, err)
       done(nil, nil, err)
-    end, "cancelled", "AI is disabled")
+    end, "cancelled", "request cancelled")
   end
-  local ok, handle = pcall(start, done)
+  local ok, handle = pcall(start, done, report)
   if not ok then
+    active[id] = nil
     local msg = ("provider %s: invalid request: %s"):format(label, (tostring(handle):gsub("^[^\n]-:%d+: ", "")))
     vim.schedule(function()
       done(nil, nil, { kind = "config", message = msg })
@@ -429,6 +511,9 @@ function M.dispatch(kind, req, label, model, finish, start)
   end
   if not finished then
     active[id] = handle
+    if cancelled then
+      handle:cancel()
+    end
   end
   return handle
 end
@@ -479,6 +564,9 @@ local function run(kind, req, finish, on_text)
   end
   if type(p) ~= "table" then
     return fail(cb, "config", ("unknown AI provider %s"):format(vim.inspect(req.provider)))
+  end
+  if kind == "chat" and p.kind == "fim" then
+    return fail(cb, "config", "a FIM provider cannot answer chat requests")
   end
   local label = pname or p.name or p.model or "provider"
   local format = providers.format(p)
@@ -558,16 +646,21 @@ local function run(kind, req, finish, on_text)
   local acc = {}
   local text = ""
   local stream_err
+  local terminated = false
   local incomplete
   local bad_chunk -- first chunk the adapter could not read (an error only when no text came at all)
   local chunks = 0 -- events of the stream, whatever they held
   local shown = ""
+  local usage = require("slop.services.ai.usage")
+  local report ---@type slop.ai.Report
   local t0 = vim.uv.hrtime()
   if stream then
     hreq.stream = adapter.stream_mode or "sse"
+    hreq.idle_timeout = req.source == "ask" or req.source == "review"
     hreq.on_chunk = function(chunk)
       chunks = chunks + 1
-      local ok, delta, _, emsg, reason = pcall(adapter.delta, chunk, akind)
+      report.usage = usage.merge(report.usage, usage.event(chunk))
+      local ok, delta, done, emsg, reason = pcall(adapter.delta, chunk, akind)
       if not ok then
         bad_chunk = bad_chunk or (tostring(delta):gsub("^[^\n]-:%d+: ", ""))
         return
@@ -578,6 +671,7 @@ local function run(kind, req, finish, on_text)
       if kind == "chat" then
         -- Later metadata / [DONE] must not clear an earlier refusal.
         incomplete = incomplete or stop_error(reason)
+        terminated = terminated or done == true or (type(reason) == "string" and reason ~= "")
       end
       if not delta then
         return
@@ -652,6 +746,7 @@ local function run(kind, req, finish, on_text)
       elseif body == nil then
         return finish(nil, nil, { kind = "decode", message = "invalid JSON response: " .. tostring(derr or "null") })
       end
+      report.usage = usage.read(body)
       -- an error reported with status 200 ({"error": ...}) is an error, not an empty answer
       local emsg = providers.body_error(body)
       if emsg then
@@ -678,6 +773,8 @@ local function run(kind, req, finish, on_text)
       if eventless and text == "" and not incomplete then
         return no_stream()
       end
+    elseif kind == "chat" and not terminated then
+      incomplete = incomplete or { kind = "incomplete", message = "AI stream ended without a completion signal" }
     end
     -- FIM is deliberately bounded mid-block. A chat answer, on the other
     -- hand, may be about to replace an entire file, docstring or draft.
@@ -699,8 +796,9 @@ local function run(kind, req, finish, on_text)
     finish(text, items, nil)
   end
 
-  return M.dispatch(kind, req, label, p.model, finish, function(done)
-    finish = done
+  return M.dispatch(kind, req, label, p.model, finish, function(done, seen)
+    finish, report = done, seen
+    report.service = p.service
     return require("slop.core.http").request(hreq)
   end)
 end
@@ -832,6 +930,10 @@ function M.health()
   local c = cfg()
   local route = require("slop.services.ai.backend").resolve("ai", c)
   h.info("Shared AI provider: " .. (route.provider and route.provider:upper() or "undefined (see |slop-ai|)"))
+  local skills = require("slop.services.ai.context.skills").names(require("slop.core.project").root())
+  if #skills > 0 then
+    h.info("Project skills: " .. table.concat(skills, ", "))
+  end
   -- entries that are no table were reported with the config errors above
   for _, name in ipairs(M.providers()) do
     provider_health(name, c.providers[name])
@@ -848,6 +950,7 @@ function M.health()
       h.info(("agent `%s`: `%s` not found in $PATH"):format(name, tostring(exe)))
     end
   end
+  require("slop.services.ai.backend").profiles_health()
 end
 
 return M

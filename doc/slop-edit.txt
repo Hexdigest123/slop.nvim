@@ -42,7 +42,10 @@ diff you accept or reject hunk by hunk.
 2. A prompt float opens next to the region. Type the instruction:
      `<C-s>` (insert/normal) or `<CR>` (normal) submits,
      `<Esc>` / `q` (normal) or `<C-c>` cancels, `<Up>`/`<Down>` (normal) walk
-     the prompt history. `#preset` and `@file` complete as you type
+     the prompt history. Edit redacts detected secrets before saving new
+     instructions and refinements in the project history. If the provider
+     or configuration changes, reopen the prompt before submitting.
+     `#preset` and `@file` complete as you type
      (also `<C-x><C-u>`). The region is tracked while the prompt (or the
      preset picker) is open: changes elsewhere in the buffer, such as another
      request's preview, move it along (lines it adds right above or below
@@ -95,7 +98,9 @@ diff you accept or reject hunk by hunk.
    If the model proposes a credential, you can ask it to remove it while
    the proposal is unchanged. The follow-up omits the live preview and
    redacts credentials in the conversation sent to the API.
-   The shown diff is withdrawn and the new answer is shown.
+   Refine withdraws pending hunks and shows the new answer. It preserves
+   text outside a characterwise selection. Rejecting the new answer keeps
+   previously accepted hunks.
    Refine needs an active review and a buffer it can change:
    when the agent process is gone (it crashed, or its command changed in
    `ai.agents`), the buffer is not 'modifiable', or another change rewrote
@@ -175,7 +180,8 @@ none of them (reviews are then driven through the Lua API of the diff,
 
 :Slop edit agent [name]
     Switch new edits to a named ACP agent for this session (picker without
-    a name). This overrides the configured provider for new edits.
+    a name). This overrides the configured provider for new edits, until you
+    switch to another profile (|slop-ai-profiles|).
     An edit already opening a session keeps its original agent.
 
 :Slop edit cancel [all|{id}]
@@ -229,7 +235,8 @@ Fields: `desc` (string), `prompt` (the instruction; required for a new
 preset, an override of a built-in keeps the built-in prompt), `sink`
 (`"diff"` default, `"float"`, `"scratch"`), `diagnostics` (boolean: send the
 region's diagnostics), `input` (boolean: open the prompt prefilled with
-`#name` for extra text), `agent` (a key of `ai.agents`).
+`#name` for extra text), `agent` (a key of `ai.agents`, not used with a
+profile, |slop-ai-profiles|).
 
 ==============================================================================
 6. CONTEXT: RULES AND @FILE                                 *slop-edit-context*
@@ -250,7 +257,13 @@ During such an edit, slop also declines ACP reads and tool permissions
 that name the Git message file itself.
 
 Rules files: every existing file of `edit.rules_files` under the project root
-(default `.nvim/rules.md`, `AGENTS.md`, `CLAUDE.md`) is included.
+(default `.nvim/rules.md`, `AGENTS.md`, `CLAUDE.md`) is included. Files with
+the same text are sent once, and those the agent reads itself are left out
+(`reads_rules`, |slop-edit-agents|).
+
+Skills: name a project skill in the instruction or when you refine, and slop
+adds it, e.g. "how can we integrate cloudflare with this" for
+`.nvim/skills/cloudflare/`. See |slop-ai-skills|.
 
 @file: `@path/to/file` in the initial or refine prompt attaches that file
 (relative to the project root, absolute, or `~/...`; `$NAME` and a
@@ -280,7 +293,13 @@ starts empty. To populate it, define named entries and select one with
 Optional per-agent fields: `env` (added to the inherited environment),
 `auth_method` (an ACP auth method id sent with `authenticate`), `timeout`
 (ms, default request timeout, 30000), `init_timeout` (ms, 60000), `mode`
-(see |slop-edit-modes|), `read_outside_root` (see below).
+(see |slop-edit-modes|), `read_outside_root` (see below), `reads_rules`.
+
+`reads_rules` lists the rules files the agent puts in its own context, so
+that Edit does not send them again. By default slop knows OpenCode
+(`AGENTS.md`, or `CLAUDE.md` if there is none), Codex (`AGENTS.md`) and Claude
+(`CLAUDE.md`). Use `false` if you turned this off in the agent, or a list for
+another agent: `reads_rules = { "AGENTS.md" }`.
 
 One agent process per agent name is started on first use and kept running;
 each request gets its own session (`session/new`), so requests are independent
@@ -330,9 +349,10 @@ Replacement-text protocol:
   kind and paths of its earlier `tool_call` updates, not just the permission
   request); a blocked path anywhere rejects it, whatever the tool kind.
 - An API token limit or ACP token/turn limit fails the request, even if a
-  complete block was received. An unterminated replacement with no complete
-  block also fails, even if it contains a code fence. Slop leaves the buffer
-  unchanged and shows any available partial answer in a scratch buffer.
+  complete block was received. Nested replacement blocks and an unterminated
+  replacement with no complete block also fail, even if the answer contains
+  a code fence. Slop leaves the buffer unchanged and shows any available
+  partial answer in a scratch buffer.
 - Fallbacks when the agent ignores the protocol: the diff of a rejected edit
   of this file, then the last fenced code block, else an error and the redacted
   answer in a scratch buffer. A diff is used when it is a fragment that
@@ -494,6 +514,7 @@ These are shared with other modules (rest uses the diff for AI gen/fix).
       (`{buf, row, end_row?, col?}`), `width`, `height`, `filetype`
       ("slopprompt"), `history` (key), `complete(lead, line)`, `triggers`
       (`{"#", "@"}`), `footer`. Exactly one of on_submit/on_cancel runs.
+      `history_filter(text)` returns the text to save, or nil to skip it.
       `created_root` is nil unless writing this prompt's history created a
       project marker (e.g. `.nvim`); then it is the project root.
   history({key}) -> entries, newest first

@@ -65,6 +65,13 @@ describe("edit module (mock ACP agent)", function()
 
   it("round-trips a linewise region: progress, replacement, inline diff, accept = one undo", function()
     setup({ turns = { { { thought = "hmm" }, { sleep = 150 }, { replace_region = "upper" } } } })
+    local events, started, finished = require("slop.core.events")
+    events.on("ai", "RequestStarted", function(data)
+      started = data
+    end)
+    events.on("ai", "RequestFinished", function(data)
+      finished = data
+    end)
     local buf = open("a.lua", "local a = 1\nlocal b = 2\nlocal c = 3\n")
     local id = edit.start({ lines = { 1, 2 }, instruction = "shout" })
     assert.truthy(id)
@@ -76,6 +83,10 @@ describe("edit module (mock ACP agent)", function()
     assert.truthy(req.status_id, "status virt_lines drawn while running")
     assert.truthy(wait_review(buf))
     assert.equal("review", req.state)
+    assert.equal("edit", started.source)
+    assert.truthy(started.progress_id)
+    assert.equal(started.id, finished.id)
+    assert.equal(started.progress_id, finished.progress_id)
     assert.same({ "local a = 1", "LOCAL B = 2", "LOCAL C = 3" }, lines(buf))
     local text = prompt_text()
     assert.truthy(text:find("<region>\nlocal b = 2\nlocal c = 3\n</region>", 1, true))
@@ -504,6 +515,105 @@ describe("edit module (mock ACP agent)", function()
     assert.equal("lua", vim.bo[sbuf].filetype)
     assert.same({ "test('adds')" }, lines(sbuf))
     assert.same({ "return 1 + 1" }, lines(buf))
+  end)
+
+  it("attaches the project skills an instruction names, each once per conversation", function()
+    setup({
+      turns = { { { replace_region = "upper" } }, { { replace_region = "lower" } }, { { replace_region = "upper" } } },
+    })
+    h.write(dir .. "/AGENTS.md", "Always use tabs.")
+    h.write(dir .. "/.nvim/skills/cloudflare/SKILL.md", "Deploy with wrangler.\n")
+    h.write(dir .. "/.nvim/skills/cloudflare/references/d1.md", "The binding is DB.\n")
+    h.write(dir .. "/.nvim/skills/testing.md", "Use fakes.\n")
+    local buf = open("worker.lua", "MiXeD\n")
+    local id = edit.start({ lines = { 0, 0 }, instruction = "how can we integrate cloudflare with this" })
+    assert.truthy(wait_review(buf))
+    assert.truthy(told("using skill cloudflare (2 files)"))
+    local text = prompt_text()
+    local last = 0
+    -- what is the same for the next edit comes first, so that the provider can reuse it
+    for _, part in ipairs({
+      "</slop:replacement>",
+      '<project_rules path="AGENTS.md">\nAlways use tabs.',
+      '<skill name="cloudflare">\n<file path=".nvim/skills/cloudflare/SKILL.md">\nDeploy with wrangler.\n</file>',
+      '<file path=".nvim/skills/cloudflare/references/d1.md">\nThe binding is DB.\n</file>\n</skill>',
+      "File: worker.lua",
+      "<region>",
+      "Instruction: how can we integrate cloudflare with this",
+    }) do
+      local at = text:find(part, last + 1, true)
+      assert.truthy(at, part .. " is missing or out of order in " .. text)
+      last = at
+    end
+    assert.falsy(text:find("Use fakes.", 1, true))
+
+    local req = reqmod.active[id]
+    assert.is_true(req:refine("cloudflare again, with @testing"))
+    assert.truthy(wait_review(buf))
+    text = prompt_text(2)
+    assert.truthy(text:find("Use fakes.", 1, true))
+    assert.falsy(text:find("Deploy with wrangler.", 1, true))
+    assert.falsy(told("not attached"))
+    assert.is_true(req:refine("testing and cloudflare"))
+    assert.truthy(wait_review(buf))
+    assert.falsy(prompt_text(3):find("<skill", 1, true))
+  end)
+
+  it(
+    "takes skills from the user's words, not from a preset or a mentioned file, and says what it cannot read",
+    function()
+      setup({ default_turn = { { chunk = "Fine." } } })
+      h.write(dir .. "/.nvim/skills/explain.md", "Explain briefly.")
+      h.write(dir .. "/docs/explain.md", "A document.")
+      vim.fn.mkdir(dir .. "/.nvim/skills/empty", "p")
+      open("worker.lua", "local x = 1\n")
+      edit.start({ lines = { 0, 0 }, preset = "explain", instruction = "see @docs/explain.md, not the empty one" })
+      mock.wait(function()
+        return #prompts() > 0
+      end)
+      assert.truthy(prompt_text():find("Instruction: Explain", 1, true), prompt_text())
+      assert.falsy(prompt_text():find("<skill", 1, true))
+      assert.truthy(told("skill empty: no text files"))
+    end
+  )
+
+  it("sends each rules text once and leaves out what the agent reads itself", function()
+    local function rules(agent, both, reads)
+      setup({
+        init = {
+          protocolVersion = 1,
+          agentCapabilities = { promptCapabilities = { embeddedContext = true } },
+          agentInfo = { name = agent, version = "1" },
+        },
+        default_turn = { { chunk = "Fine." } },
+      }, { ai = { agents = { mock = { reads_rules = reads } } } })
+      h.write(dir .. "/.nvim/rules.md", "House rules.")
+      h.write(dir .. "/AGENTS.md", "Use tabs.\n")
+      h.write(dir .. "/CLAUDE.md", both or "Use tabs.")
+      open("worker.lua", "local x = 1\n")
+      edit.start({ lines = { 0, 0 }, preset = "explain" })
+      mock.wait(function()
+        return #prompts() > 0
+      end)
+      local out = {}
+      for name in prompt_text():gmatch('<project_rules path="([^"]+)">') do
+        out[#out + 1] = name
+      end
+      edit.cancel("all")
+      require("slop.services.ai.acp").stop_all()
+      return out
+    end
+    local all = { ".nvim/rules.md", "AGENTS.md", "CLAUDE.md" }
+    assert.same({ ".nvim/rules.md", "AGENTS.md" }, rules("mock"))
+    assert.same(all, rules("mock", "Other rules."))
+    -- OpenCode reads CLAUDE.md only without an AGENTS.md, Claude Code is certain to read CLAUDE.md
+    assert.same({ ".nvim/rules.md" }, rules("OpenCode"))
+    assert.same({ ".nvim/rules.md", "CLAUDE.md" }, rules("OpenCode", "Other rules."))
+    assert.same({ ".nvim/rules.md" }, rules("@agentclientprotocol/claude-agent-acp"))
+    assert.same({ ".nvim/rules.md", "AGENTS.md" }, rules("@agentclientprotocol/claude-agent-acp", "Other rules."))
+    assert.same({ ".nvim/rules.md", "CLAUDE.md" }, rules("codex-acp", "Other rules."))
+    assert.same(all, rules("OpenCode", "Other rules.", false))
+    assert.same({ "AGENTS.md" }, rules("mock", "Other rules.", { ".nvim/rules.md", "CLAUDE.md" }))
   end)
 
   it("includes rules files, @file mentions and diagnostics; serves reads from the live buffer", function()
@@ -1091,6 +1201,12 @@ describe("edit module (mock ACP agent)", function()
       assert.is_nil(sent:find("#" .. name, 1, true))
       assert.is_nil(sent:find("Additional instructions", 1, true))
     end
+    h.source_plugin()
+    vim.cmd("1Slop edit preset add types")
+    assert.truthy(mock.wait(function()
+      return #prompts() == 4
+    end))
+    assert.matches("Add type annotations", prompt_text(4))
   end)
 
   it("refine keeps the review and says why when it cannot work", function()

@@ -17,6 +17,8 @@ My fun plugin where I just add slop features instead of relying on unmaintained 
 | [<img src="media/previews/complete.webp" alt="Watch an inline completion and inspect its sources" width="220">](media/demos/complete.mp4?raw=true) | **Complete** · [0:08](media/demos/complete.mp4?raw=true)<br>[`:h slop-complete`](doc/slop-complete.txt) | Accept ghost text with `<C-y>` and see which buffers contributed. Also supports nvim-cmp.<br>`:Slop complete sources` |
 | [<img src="media/previews/commit.webp" alt="Watch a staged diff become a commit subject" width="220">](media/demos/commit.mp4?raw=true) | **Commit** · [0:10](media/demos/commit.mp4?raw=true)<br>[`:h slop-commit`](doc/slop-commit.txt) | Inspect the staged diff and generate a commit message. Set `commit.auto = false` to preview before generation.<br>`:Slop commit preview` |
 | [<img src="media/previews/edit.webp" alt="Watch an inline change, pending reviews and acceptance" width="220">](media/demos/edit.mp4?raw=true) | **Edit** · [0:10](media/demos/edit.mp4?raw=true)<br>[`:h slop-edit`](doc/slop-edit.txt) | Describe a change to selected code, inspect the diff and jump between pending reviews.<br>`:Slop edit reviews` |
+| — | **Review**<br>[`:h slop-review`](doc/slop-review.txt) | Comment on code or let the AI review your changes, then accept or reject a fix for each comment.<br>`:Slop review` |
+| — | **Provider**<br>[`:h slop-provider`](doc/slop-provider.txt) | Switch every AI module to another provider at once and see tokens and costs.<br>`:Slop provider` |
 | [<img src="media/previews/rest.webp" alt="Watch a two-step HTTP request chain" width="220">](media/demos/rest.mp4?raw=true) | **REST** · [0:08](media/demos/rest.mp4?raw=true)<br>[`:h slop-rest`](doc/slop-rest.txt) | Preview dependencies in a `.http` file, then run them and inspect the JSON response.<br>`:Slop rest plan` |
 | [<img src="media/previews/cloak.webp" alt="Watch Cloak mask shell exports and multiline secrets" width="220">](media/demos/cloak.mp4?raw=true) | **Cloak** · [0:08](media/demos/cloak.mp4?raw=true)<br>[`:h slop-cloak`](doc/slop-cloak.txt) | Mask sensitive exports in `.zshrc` and multiline values. Reveal a single line until the cursor moves.<br>`:Slop cloak preview_line` |
 | [<img src="media/previews/term.webp" alt="Watch two named terminal sessions retain their output" width="220">](media/demos/term.mp4?raw=true) | **Term** · [0:13](media/demos/term.mp4?raw=true)<br>[`:h slop-term`](doc/slop-term.txt) | Switch between project shells without stopping their jobs or losing scrollback.<br>`:Slop term use tests` |
@@ -95,7 +97,7 @@ You can leave AI unconfigured and still use local actions such as `:Slop doc che
 return { "hexdigest123/slop.nvim", opts = { ai = false } }
 ```
 
-`ai = { enabled = false }` does the same and lets you keep provider settings. Both disable Ask, Complete, Commit, Edit, Doc and REST's AI actions. The HTTP client, terminal, project commands, marks, TODOs, cloak, color, context and LSP progress still work. `:Slop modules enable` cannot override the switch.
+`ai = { enabled = false }` does the same and lets you keep provider settings. Both disable Ask, Complete, Commit, Edit, Review, Doc and REST's AI actions. The HTTP client, terminal, project commands, marks, TODOs, cloak, color, context and LSP progress still work. `:Slop modules enable` cannot override the switch.
 
 ### Preview colors as you type
 
@@ -171,7 +173,7 @@ The agent handles model selection and authentication. Use `acp = { cmd = { "vibe
 
 ### Mix providers by module
 
-`ask`, `edit`, `complete`, `commit`, `doc` and `rest` all accept the same `provider`, `api` and `acp` options. A module can select the other shared block or supply its own. For example, replace the entire `opts` table above to use OpenCode for most tasks, Anthropic for Doc, and a local Ollama model for completion (`ollama pull qwen2.5-coder:7b`):
+`ask`, `edit`, `review`, `complete`, `commit`, `doc` and `rest` all accept the same `provider`, `api` and `acp` options. A module can select the other shared block or supply its own. For example, replace the entire `opts` table above to use OpenCode for most tasks, Anthropic for Doc, and a local Ollama model for completion (`ollama pull qwen2.5-coder:7b`):
 
 ```lua
 opts = {
@@ -195,6 +197,30 @@ Completion runs as you type. A chat API or ACP agent can fill in the middle, but
 
 Run `:Slop health` to check each module's provider, key variable or agent executable. If you use `ai.providers` or `ai.agents`, select each named entry explicitly. See `:h slop-ai` for examples.
 
+### Switch providers
+
+Give another setup a name under `ai.profiles`. Then switch all modules at once with **`<leader>am`** or `:Slop provider offline`, and go back with `:Slop provider default`:
+
+```lua
+ai = {
+  provider = "api",
+  api = { service = "anthropic", model = "claude-sonnet-4-6" },
+  profiles = {
+    offline = {
+      api = {
+        service = "ollama", model = "qwen2.5-coder:7b",
+        url = "http://localhost:11434/v1/chat/completions", api_key = false,
+      },
+      complete = false, -- off while you use this profile
+    },
+  },
+},
+```
+
+While you use a profile, no module sends anything to the provider it had before. A profile can also give single modules their own provider. See `:h slop-ai-profiles`.
+
+`:Slop provider usage` shows the requests, tokens and costs of each module and model today, in the last seven days or this month. The counts stay on your computer and never contain any text.
+
 ### Ask about code
 
 Press **`<leader>aq`**, type **Where is the implementation of the clock?** and press **Enter**. Or run `:SlopAsk Where is the implementation of the clock?`.
@@ -208,6 +234,30 @@ To inspect the local context first, use `:Slop ask preview Where is the implemen
 A response might say “The clock starts in `src/clock.lua:42:5`.” Once the answer finishes, press **Enter** on that line to jump to line 42, column 5. Use `]r` / `[r` to move between references, `gq` to open them in quickfix, and `q` to close. `:Slop ask open` brings the answer back.
 
 Press **`a`** in the answer split to ask a follow-up like **Who calls it?** After jumping to code or closing the split, use `:Slop ask followup Who calls it?` in the same project. Ask includes up to four previous exchanges. To start fresh, run `:SlopAsk` or press `<leader>aq` from a source buffer.
+
+To learn how some code changed over time, select it and press **`<leader>ah`**. Ask explains how it differs from its first version, which commits changed it and why. Press **Enter** on a commit hash in the answer to see what that commit did to your lines. To check the request before it is sent, use `:10,20Slop! ask history`.
+
+### Review code
+
+Run `:Slop review` before you commit, or `:Slop review main` to check everything on your branch. What the AI finds becomes a comment on its line and an entry in the quickfix list.
+
+You can also write comments yourself. Select some code, press **`<leader>ar`** and say what should change. Then press **`<leader>af`** on a comment, or run `:Slop review fix all`, and accept or reject each change in an inline diff. `]r` and `[r` move between comments. They last until you quit Neovim. See `:h slop-review`.
+
+### Project skills
+
+A skill is guidance that Edit and Ask send only when you name it. Put a folder or a Markdown file in your project's `.nvim/skills`:
+
+```text
+.nvim/skills/cloudflare/SKILL.md
+.nvim/skills/cloudflare/references/d1.md
+.nvim/skills/testing.md
+```
+
+Then mention its name: **how can we integrate cloudflare with this**. Slop adds everything in the `cloudflare` folder to the prompt and tells you so. See `:h slop-ai-skills`.
+
+### Spend fewer tokens
+
+An ACP agent can send far more text than slop's prompt: its own instructions, tools and MCP servers go out with every model call. Most providers cache that repeated text and charge less for it. See `:h slop-ai-tokens`, and `:h slop-complete-cost` for completion.
 
 ### nvim-cmp users
 

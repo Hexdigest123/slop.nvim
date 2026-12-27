@@ -21,7 +21,7 @@ function M.agent(plan)
   function log.entries()
     local text = h.read(log_path) or ""
     local out = {}
-    for line in text:gmatch("[^\n]+") do
+    for line in text:gmatch("([^\n]+)\n") do -- not a last line that is still being written
       out[#out + 1] = vim.json.decode(line, { luanil = { object = true, array = true } })
     end
     return out

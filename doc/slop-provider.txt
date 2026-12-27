@@ -1,0 +1,85 @@
+*slop-provider.txt*  Switch AI providers and count tokens
+
+Send the requests of all AI modules somewhere else with one key, and see how
+many tokens they used. Both work with an API and with an agent (|slop-ai|).
+
+==============================================================================
+SWITCH PROVIDERS                                        *slop-provider-switch*
+
+Add profiles to your configuration first (|slop-ai-profiles|). Then press
+`<leader>am` and choose one. Next to the list you see where each module would
+send its requests.
+
+:Slop provider [name]                                         *:Slop-provider*
+        Switch to a profile, or choose one without a name: >
+            :Slop provider offline
+            :Slop provider default
+<
+        `default` is your configuration without a profile.
+
+A switch lasts until you quit Neovim. Set `ai.profile` to start with a
+profile every time.
+
+- Running requests finish where they started. Changes that wait for your
+  decision stay.
+- A follow-up in Ask or a refinement in Edit needs the configuration it
+  started with. After a switch, ask a new question or start a new edit.
+- An agent that you chose with `:Slop edit agent` is used until the next
+  switch. The `agent` of an Edit preset is not used with a profile.
+
+This shows the profile in your statusline: >vim
+    set statusline=%f\ %=%{v:lua.require'slop'.provider.current()}
+<
+==============================================================================
+TOKENS AND COSTS                                         *slop-provider-usage*
+
+:Slop provider usage [period]                           *:Slop-provider-usage*
+        Show what the requests of each module and model used. The period is
+        `today` unless you name `week` (the last seven days), `month` (this
+        calendar month) or `session` (this Neovim only). Press `s`, `t`, `w`
+        or `m` for another period and `q` to close the window.
+
+`input` contains the tokens in `cached`, which many providers sell for less.
+`output` contains the thinking of the model.
+
+Slop shows what the provider or agent reports and estimates nothing. A line
+below the table tells how many requests came without counts, for example
+because you cancelled them. A cost appears only if the provider names one, as
+OpenRouter and some agents do. `≥` means that some requests had no price.
+
+For streamed answers, OpenAI, Groq, Ollama, LM Studio and llama.cpp count
+tokens only on request, so slop asks them to. If another service shows no
+counts, try this in its `api` block: >lua
+    params = { stream_options = { include_usage = true } }
+<
+If a server refuses this field, remove it with `stream_options = vim.NIL`.
+
+The counts are in `stdpath("state")/slop/usage/`, one file per month. They
+hold the time, module, provider, model and numbers, but never any text. Slop
+sends them nowhere. Every Neovim adds its counts every five minutes and when
+it quits. Delete the files to start again. `usage = false` stops counting.
+
+==============================================================================
+OPTIONS AND LUA API                                     *slop-provider-config*
+
+Defaults: >lua
+    provider = {
+      enabled = true,
+      usage = true,             -- count tokens
+      keymaps = { pick = "<leader>am" },
+    }
+<
+Lua: >lua
+    local provider = require("slop").provider
+    provider.pick()             -- choose a profile
+    provider.switch("offline")  -- false if there is no such profile
+    provider.current()          -- "default" or the profile in use
+    provider.list()             -- "default" and the names of all profiles
+    provider.usage("week")      -- the rows of the table, "today" by default
+<
+`User SlopProviderChanged` fires after a switch with the data `{ name }`.
+`SlopProviderHead` and `SlopProviderTotal` highlight the first row of the
+table and the total. The counts of a single request are part of
+`SlopAiRequestFinished` (|slop-progress-sources|).
+
+ vim:tw=78:ts=8:noet:ft=help:norl:

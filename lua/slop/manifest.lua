@@ -71,6 +71,16 @@ return {
     cmd = true,
     keys = {
       ask = { mode = { "n", "x" }, lhs = "<leader>aq", desc = "slop: ask about the project or selection" },
+      history = { mode = { "n", "x" }, lhs = "<leader>ah", desc = "slop: explain how the selection changed over time" },
+    },
+  },
+
+  provider = {
+    ai = true,
+    events = { "User SlopAiRequestFinished" },
+    cmd = true,
+    keys = {
+      pick = { mode = "n", lhs = "<leader>am", desc = "slop: switch AI provider" },
     },
   },
 
@@ -110,6 +120,17 @@ return {
       preset = { mode = { "n", "x" }, lhs = "<leader>ap", desc = "slop: AI edit preset" },
       agent = { mode = "n", lhs = "<leader>ag", desc = "slop: select AI agent" },
       cancel = { mode = "n", lhs = "<leader>as", desc = "slop: cancel AI edit" },
+    },
+  },
+
+  review = {
+    ai = true,
+    cmd = true,
+    keys = {
+      comment = { mode = { "n", "x" }, lhs = "<leader>ar", desc = "slop: comment on this line or the selection" },
+      fix = { mode = { "n", "x" }, lhs = "<leader>af", desc = "slop: let the AI resolve the comments here" },
+      next = { mode = "n", lhs = "]r", desc = "slop: next review comment" },
+      prev = { mode = "n", lhs = "[r", desc = "slop: previous review comment" },
     },
   },
 

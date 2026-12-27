@@ -195,8 +195,8 @@ local function words_of(s)
 end
 
 --- Completion for :Slop. Handles a range prefix ("'<,'>Slop ..."), bang and abbreviations (":Sl ...").
---- Level 1: core subcommands + enabled modules; level 2: the module's subcommands (spec loaded, no setup);
---- level 3+: the subcommand's complete(arg_lead, args_after_sub, cmdline).
+--- Level 1: core subcommands + enabled modules; level 2: the module's subcommands (spec loaded, no setup) and what
+--- its default subcommand completes; level 3+: the subcommand's complete(arg_lead, args_after_sub, cmdline).
 ---@param arg_lead string
 ---@param cmdline string
 ---@param cursor_pos? integer  bytes before the cursor (Nvim passes the whole line); 0/nil: at the end
@@ -238,15 +238,21 @@ function M.complete(arg_lead, cmdline, cursor_pos)
       end
     end
   end
-  if #words == 2 then
-    return util.complete_prefix(vim.tbl_keys(cmds), arg_lead)
-  end
-  local sub = cmds[words[2]]
-  if sub and sub.complete then
-    local ok, res = pcall(sub.complete, arg_lead, vim.list_slice(words, 3), cmdline)
+  local function complete(sub, first)
+    local ok, res = pcall(sub.complete, arg_lead, vim.list_slice(words, first), cmdline)
     return ok and type(res) == "table" and res or {}
   end
-  return {}
+  if #words == 2 then
+    local names = vim.tbl_keys(cmds)
+    for _, sub in pairs(cmds) do
+      if sub.default and sub.complete then
+        vim.list_extend(names, complete(sub, 2)) -- (the subcommand itself may be left out)
+      end
+    end
+    return util.uniq(util.complete_prefix(names, arg_lead))
+  end
+  local sub = cmds[words[2]]
+  return sub and sub.complete and complete(sub, 3) or {}
 end
 
 return M
