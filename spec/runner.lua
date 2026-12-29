@@ -2,6 +2,8 @@
 -- Minimal busted-style test runner for Neovim (no busted/nlua needed).
 --
 --   nvim --headless --clean -u NONE -l spec/runner.lua [path ...]   (or ./scripts/test [path ...])
+--   ./scripts/test --report [--lines=FIRST:LAST] spec/path_spec.lua
+-- --report adds one @@CASE JSON record per test for editors. Lines are 1-based, inclusive.
 --
 -- Paths may be spec files, directories, or substrings of spec paths. Default: every spec/**/*_spec.lua.
 -- Each spec FILE runs in its own `nvim --headless --clean -u NONE` child process (isolation), with
@@ -23,6 +25,19 @@ local script = vim.fs.normalize(vim.fn.fnamemodify(debug.getinfo(1, "S").source:
 local ROOT = vim.fs.dirname(vim.fs.dirname(script))
 
 local args = _G.arg or {}
+local report = args[1] == "--report"
+local options = {}
+local first, last
+if report then
+  table.insert(options, table.remove(args, 1))
+  if args[1] and args[1]:match("^%-%-lines=") then
+    local range = table.remove(args, 1)
+    first, last = range:match("^%-%-lines=(%d+):(%d+)$")
+    first, last = tonumber(first), tonumber(last)
+    assert(first and first > 0 and last >= first, "Expected --lines=FIRST:LAST")
+    table.insert(options, range)
+  end
+end
 
 ---------------------------------------------------------------------------------------------------
 -- Child mode: run one spec file in this process.
@@ -53,7 +68,10 @@ local function run_child(file)
     end
   end
   _G.it = function(name, fn)
-    table.insert(current.children, { name = name, fn = fn })
+    local line = report and debug.getinfo(fn, "S").linedefined
+    if not first or (line >= first and line <= last) then
+      table.insert(current.children, { name = name, fn = fn, line = line })
+    end
   end
   _G.pending = function(name)
     if running_case then
@@ -62,7 +80,10 @@ local function run_child(file)
       running_case.skip = name or "skipped"
       return
     end
-    table.insert(current.children, { name = name, pending = true })
+    local line = report and debug.getinfo(2, "l").currentline
+    if not first or (line >= first and line <= last) then
+      table.insert(current.children, { name = name, pending = true, line = line })
+    end
   end
   _G.before_each = function(fn)
     table.insert(current.before, fn)
@@ -192,12 +213,24 @@ local function run_child(file)
     return list
   end
 
+  local function record(child, status, message)
+    if report then
+      io.write("@@CASE " .. vim.json.encode({
+        path = file,
+        line = child.line,
+        status = status,
+        message = message and tostring(message) or nil,
+      }) .. "\n")
+    end
+  end
+
   local function run_suite(suite, names)
     for _, child in ipairs(suite.children) do
       local full = vim.list_extend(vim.deepcopy(names), { child.name })
       if child.children then
         run_suite(child, full)
       elseif child.pending then
+        record(child, "skipped")
         results.pending = results.pending + 1
         io.write(("  - %s (pending)\n"):format(table.concat(full, " › ")))
       else
@@ -219,12 +252,15 @@ local function run_child(file)
         end
         running_case = nil
         if tok and child.skip then
+          record(child, "skipped", child.skip)
           results.pending = results.pending + 1
           io.write(("  - %s: %s (pending)\n"):format(table.concat(full, " › "), child.skip))
         elseif tok then
+          record(child, "passed")
           results.passed = results.passed + 1
           io.write(("  ✓ %s\n"):format(table.concat(full, " › ")))
         else
+          record(child, "failed", terr)
           results.failed = results.failed + 1
           io.write(("  ✗ %s\n      %s\n"):format(table.concat(full, " › "), tostring(terr):gsub("\n", "\n      ")))
         end
@@ -317,7 +353,9 @@ local function run_parent(filters)
       XDG_CONFIG_HOME = home .. "/config",
       SLOP_TEST_TMP = home,
     }
-    vim.system({ nvim, "--headless", "--clean", "-u", "NONE", "-l", script, "--child", file }, {
+    local cmd = vim.list_extend({ nvim, "--headless", "--clean", "-u", "NONE", "-l", script }, options)
+    vim.list_extend(cmd, { "--child", file })
+    vim.system(cmd, {
       cwd = ROOT,
       env = env,
       text = true,
@@ -352,7 +390,6 @@ local function run_parent(filters)
       io.write("  stderr: " .. res.stderr:gsub("\n", "\n  ") .. "\n")
     end
     if not p then
-      failed_files[#failed_files + 1] = rel
       total.failed = total.failed + 1
       io.write(("  ✗ crashed (exit %s, signal %s)\n"):format(res and res.code, res and res.signal))
     else
@@ -363,8 +400,13 @@ local function run_parent(filters)
         total.failed = total.failed + 1
         io.write(("  ✗ unhandled error on stderr: %s\n"):format(err_line))
       end
-      if tonumber(f) > 0 or res.code ~= 0 or err_line then
-        failed_files[#failed_files + 1] = rel
+    end
+    if not p or tonumber(f) > 0 or res.code ~= 0 or err_line then
+      failed_files[#failed_files + 1] = rel
+      if report then
+        -- A file can fail before registering tests, or after they all passed.
+        local problem = { path = file, status = "failed", message = err_line or "See test output" }
+        io.write("@@CASE " .. vim.json.encode(problem) .. "\n")
       end
     end
   end
