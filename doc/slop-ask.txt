@@ -15,8 +15,8 @@ Examples: >
     :10,20Slop ask preview Who calls the clock?
     :SlopAsk How can we integrate cloudflare with this?
 <
-The last one also sends `.nvim/skills/cloudflare/` if your project has it
-(|slop-ai-skills|).
+The last one also sends the `cloudflare` skill if you have it in the project
+or in `~/.nvim/skills/` (|slop-ai-skills|).
 
 The answer streams into the `slop://ask` Markdown split. For example: >
     The clock starts in `src/clock.lua:42:5`.
@@ -181,7 +181,7 @@ appears when the request finishes. Ask treats the reply as text and never
 executes instructions from it. ACP agents can use their own tools during
 the request; review the permission caveats in |slop-ai-acp|.
 
-If a question names a project skill (|slop-ai-skills|), Ask adds it to the
+If a question names a skill (|slop-ai-skills|), Ask adds it to the
 system instructions, where the preview shows it. Follow-ups keep it while
 the question that named it is part of the history. Questions about a file
 outside a marked project use no skills.

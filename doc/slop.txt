@@ -11,7 +11,7 @@ CONTENTS                                                       *slop-contents*
   5. Keymaps ................................................. |slop-keymaps|
   6. Highlights .............................................. |slop-highlights|
   7. Events .................................................. |slop-events|
-  8. Project folder .......................................... |slop-project|
+  8. Project and global folders ............................... |slop-project|
   9. Secrets ................................................. |slop-secrets|
  10. Health .................................................. |slop-health|
  11. Writing a module ........................................ |slop-module|
@@ -224,7 +224,7 @@ you used `:silent Slop`. Outside synchronous `:Slop` dispatch (for example
 messages may still appear.
 
 ==============================================================================
-8. PROJECT FOLDER                                               *slop-project*
+8. PROJECT AND GLOBAL FOLDERS                                   *slop-project*
 
 slop searches for `project.root_markers` with `vim.fs.root()`, starting
 from the buffer's file, then the current directory. Help buffers start at
@@ -240,6 +240,25 @@ the parent `.nvim/.gitignore`.
 slop refuses symbolic links in any component of `project.dir` and along
 the paths to files beneath it. A linked `state/.gitignore` is replaced
 with a regular file without following the link.
+
+Global files                                                    *slop-global*
+
+To share settings across projects, create `~/.nvim/` yourself. Slop never
+creates this folder. Add any of these files, in the same format as their
+project equivalents: >
+    ~/.nvim/rules.md             Edit and Review instructions
+    ~/.nvim/AGENTS.md            Additional rules for Edit and Review
+    ~/.nvim/CLAUDE.md            Additional rules for Edit and Review
+    ~/.nvim/skills/testing.md    Guidance you name in Edit or Ask
+    ~/.nvim/commit.md            Commit message conventions
+    ~/.nvim/commands.txt         Saved shell commands
+<
+Slop reads global rules and commit conventions first, then the project's.
+A project skill replaces a global skill with the same name. The command
+picker lists project commands first and shows identical lines once.
+
+`project.dir` only changes the project folder. Generated state such as
+history, marks and cookies is never shared across projects via `~/.nvim/`.
 
 ==============================================================================
 9. SECRETS                                                      *slop-secrets*

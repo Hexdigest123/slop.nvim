@@ -1064,7 +1064,7 @@ function M.in_review(buf)
   return diff ~= nil and #diff.list(buf) > 0
 end
 
---- Rules files (e.g. ".nvim/rules.md", "AGENTS.md", "CLAUDE.md") that exist, redacted.
+--- Rules files (e.g. ".nvim/rules.md", "AGENTS.md", "CLAUDE.md") that exist, redacted, global first.
 --- With opts.from (a directory inside root), every directory from root down to `from` is searched
 --- (walk-up), root first, so the most specific file comes last.
 ---@param root? string
@@ -1073,7 +1073,8 @@ end
 ---@return {path: string, rel: string, text: string}[]
 function M.rules(root, names, opts)
   opts = opts or {}
-  root = norm(root or require("slop.core.project").root())
+  local project = require("slop.core.project")
+  root = norm(root or project.root())
   local dirs = { root }
   if opts.from then
     local from = norm(opts.from)
@@ -1088,15 +1089,27 @@ function M.rules(root, names, opts)
     end
   end
   local out, seen = {}, {}
+  local function add(path, label)
+    if path and not seen[path] then
+      seen[path] = true
+      local fc = M.file(path, { root = root, max_bytes = opts.max_bytes, skip_reviews = label ~= nil })
+      if fc then
+        out[#out + 1] = { path = fc.path, rel = label or fc.rel, text = fc.text }
+      end
+    end
+  end
+  -- Keep the global names distinct from files an ACP agent reads in the project on its own.
+  for _, name in ipairs(names or {}) do
+    local relative = name:gsub("^%./", ""):gsub("^%.nvim/", "")
+    add(project.global_file(relative), "~/.nvim/" .. relative)
+  end
   for _, dir in ipairs(dirs) do
+    -- If home is the project, do not retry a rejected link under ~/.nvim as a project rule.
+    local home = project.is_home(dir)
     for _, name in ipairs(names or {}) do
       local p = norm(vim.fs.joinpath(dir, name))
-      if not seen[p] and vim.uv.fs_stat(p) then
-        seen[p] = true
-        local fc = M.file(p, { root = root, max_bytes = opts.max_bytes })
-        if fc then
-          out[#out + 1] = { path = fc.path, rel = fc.rel, text = fc.text }
-        end
+      if not (home and vim.startswith(p, dir .. "/.nvim/")) and vim.uv.fs_stat(p) then
+        add(p)
       end
     end
   end

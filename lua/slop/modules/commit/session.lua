@@ -448,16 +448,24 @@ local function read_conventions(root, c)
     return nil
   end
   local project = require("slop.core.project")
-  local path = project.file(c.conventions, { root = root })
-  if not path then
-    return nil
-  end
   local secrets = require("slop.core.secrets")
-  if secrets.is_blocked(path) then
-    return nil
+  local parts = {}
+  local function add(path)
+    if path and not secrets.is_blocked(path) then
+      local text = project.read_file(path)
+      if text then
+        text = vim.trim(secrets.redact_text(text, path))
+        if text ~= "" and text ~= parts[1] then
+          parts[#parts + 1] = text
+        end
+      end
+    end
   end
-  local text = project.read_file(path)
-  return text and (secrets.redact_text(text, path)) or nil
+  add(project.global_file(c.conventions))
+  if root then
+    add(project.file(c.conventions, { root = root }))
+  end
+  return #parts > 0 and table.concat(parts, "\n\n") or nil
 end
 
 --- Collect everything the prompt needs (async, in parallel) and redact it.
@@ -530,7 +538,7 @@ local function gather(st, parsed, opts, cb)
       max_diff_chars = c.max_diff_chars,
       max_files_chars = math.floor(c.max_diff_chars / 6),
       cut = cut,
-      conventions = root and read_conventions(root, c) or nil,
+      conventions = read_conventions(root, c),
       instructions = secrets.redact_text(c.instructions),
       style = c.style,
       textwidth = vim.bo[st.buf].filetype == "gitcommit" and textwidth(st.buf) or 72,

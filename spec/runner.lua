@@ -5,7 +5,7 @@
 --
 -- Paths may be spec files, directories, or substrings of spec paths. Default: every spec/**/*_spec.lua.
 -- Each spec FILE runs in its own `nvim --headless --clean -u NONE` child process (isolation), with
--- XDG_{DATA,STATE,CACHE,CONFIG}_HOME pointed at a fresh temp dir. Files run in parallel (SLOP_TEST_JOBS).
+-- HOME and XDG_{DATA,STATE,CACHE,CONFIG}_HOME in a fresh temp dir. Files run in parallel (SLOP_TEST_JOBS).
 -- A file whose stderr reports an unhandled error (scheduled callback, timer, autocmd: "vim.schedule callback:",
 -- "Lua callback:", "stack traceback:", "E5108:", "Error in ...", "Error executing ...") fails even when every test
 -- passed; set vim.g.slop_test_allow_stderr = true in a spec that provokes such output on purpose.
@@ -289,6 +289,7 @@ local function run_parent(filters)
     return 1
   end
   local nvim = vim.v.progpath
+  local parsers = vim.fn.expand("~/.local/share/nvim/site/parser")
   local jobs = tonumber(os.getenv("SLOP_TEST_JOBS") or "") or math.max(1, math.min(8, #uv.cpu_info()))
   local queue, running, results = vim.list_slice(files), 0, {}
   local total = { passed = 0, failed = 0, pending = 0 }
@@ -301,8 +302,15 @@ local function run_parent(filters)
     end
     running = running + 1
     local home = vim.fn.tempname()
-    vim.fn.mkdir(home, "p")
+    vim.fn.mkdir(home .. "/home", "p")
+    -- Some specs opt in to locally installed Tree-sitter parsers. Keep the rest of HOME isolated.
+    if uv.fs_stat(parsers) then
+      local site = home .. "/home/.local/share/nvim/site"
+      vim.fn.mkdir(site, "p")
+      uv.fs_symlink(parsers, site .. "/parser", { dir = true })
+    end
     local env = {
+      HOME = home .. "/home",
       XDG_DATA_HOME = home .. "/data",
       XDG_STATE_HOME = home .. "/state",
       XDG_CACHE_HOME = home .. "/cache",

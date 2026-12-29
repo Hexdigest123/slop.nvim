@@ -103,7 +103,7 @@ local function select_command(line, root, id)
   end
   local names, invalid = arguments(command)
   if not names then
-    return refuse("use {{" .. invalid .. "}} as an unquoted argument in :Slop command edit")
+    return refuse("use {{" .. invalid .. "}} as an unquoted argument in commands.txt")
   end
   local values = {}
   local function ask(i)
@@ -129,24 +129,30 @@ local function select_command(line, root, id)
   ask(1)
 end
 
---- Read the saved list afresh for the current buffer's project.
+--- Read the saved lists afresh, with the current buffer's project first.
 function api.pick()
   local root = project.root()
   local path, exists = commands_file(root)
   if not path then
     return
   end
-  local items = {}
-  if exists then
-    local ok, lines = pcall(vim.fn.readfile, path)
+  local files = exists and { path } or {}
+  local global = project.global_file("commands.txt")
+  if global and global ~= path then
+    files[#files + 1] = global
+  end
+  local items, seen = {}, {}
+  for _, file in ipairs(files) do
+    local ok, lines = pcall(vim.fn.readfile, file)
     if not ok then
-      return refuse(("cannot read %s: %s"):format(path, lines))
+      return refuse(("cannot read %s: %s"):format(file, lines))
     end
     for i, line in ipairs(lines) do
       if line:find(control) then
-        return refuse(("control character in %s:%d; fix it with :Slop command edit"):format(path, i))
+        return refuse(("control character in %s:%d"):format(file, i))
       end
-      if not line:match("^%s*$") and not line:match("^%s*#") then
+      if not seen[line] and not line:match("^%s*$") and not line:match("^%s*#") then
+        seen[line] = true
         items[#items + 1] = line
       end
     end

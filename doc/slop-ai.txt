@@ -13,7 +13,7 @@ help link to jump to the relevant example:
   |slop-ai-acp|        Run an Agent Client Protocol command
   |slop-ai-overrides|  Choose a provider for one module or use named entries
   |slop-ai-profiles|   Switch all modules to another provider at once
-  |slop-ai-skills|     Give a prompt project guidance by naming it
+  |slop-ai-skills|     Add guidance to a prompt by naming a skill
   |slop-ai-tokens|     Spend fewer tokens
   |slop-ai-off|        Remove AI commands and shortcuts
 
@@ -299,7 +299,7 @@ stops all AI requests until you correct it. `:Slop health` names the mistake
 and also checks the keys and programs of the profiles you are not using.
 
 ==============================================================================
-PROJECT SKILLS                                               *slop-ai-skills*
+SKILLS                                                       *slop-ai-skills*
 
 A skill is guidance that Edit and Ask send only when you name it. Keep it in
 the project folder (|slop-project|), as a folder or as one Markdown file: >
@@ -307,6 +307,11 @@ the project folder (|slop-project|), as a folder or as one Markdown file: >
     .nvim/skills/cloudflare/references/d1.md
     .nvim/skills/testing.md
 <
+To reuse a skill across projects, create `~/.nvim/skills/` yourself and put
+the skill there (|slop-global|). If the same name appears in both places,
+Slop uses only the project skill. This includes spelling variants such as
+`Code_Review` and `code-review`.
+
 Write its name anywhere in your prompt, for example "how can we integrate
 cloudflare with this". Slop adds every text file of the `cloudflare` folder,
 `SKILL.md` first, and tells you which skills it used.
@@ -326,7 +331,7 @@ cloudflare with this". Slop adds every text file of the `cloudflare` folder,
 The default, per skill (`skills = false` turns them off): >lua
     ai = { skills = { max_chars = 32000 } }
 <
-`:Slop health` lists the skills of the current project. The model follows
+`:Slop health` lists the skills available in this project. The model follows
 what a skill says, so read the skills of a repository you did not write.
 
 ==============================================================================

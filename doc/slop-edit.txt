@@ -256,12 +256,15 @@ verbose diff is refused. It can contain changes to blocked files.
 During such an edit, slop also declines ACP reads and tool permissions
 that name the Git message file itself.
 
-Rules files: every existing file of `edit.rules_files` under the project root
-(default `.nvim/rules.md`, `AGENTS.md`, `CLAUDE.md`) is included. Files with
-the same text are sent once, and those the agent reads itself are left out
-(`reads_rules`, |slop-edit-agents|).
+Rules files: Edit and Review read `edit.rules_files` in `~/.nvim/` first
+(|slop-global|), then under the project root. The default names are
+`.nvim/rules.md`, `AGENTS.md` and `CLAUDE.md`. Slop drops a leading `.nvim/`
+for global lookup, so the first file there is `~/.nvim/rules.md`.
+Files with the same text are sent once, and those the agent reads itself
+are left out (`reads_rules`, |slop-edit-agents|). An empty list skips both
+sets of rules.
 
-Skills: name a project skill in the instruction or when you refine, and slop
+Skills: name a skill in the instruction or when you refine, and slop
 adds it, e.g. "how can we integrate cloudflare with this" for
 `.nvim/skills/cloudflare/`. See |slop-ai-skills|.
 

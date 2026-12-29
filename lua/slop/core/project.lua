@@ -1,9 +1,10 @@
---- Project root and the project-local `<root>/.nvim/` folder.
+--- Project root, the project-local `<root>/.nvim/` folder and optional `~/.nvim/` settings.
 ---
 ---   project.root(buf?)                 -> "/path/to/repo"  (vim.fs.root(buf, markers) else cwd)
 ---   project.find_root(path)            -> the root of a path, or nil when no marker is found (no fallback)
 ---   project.dir("commit.md")           -> "<root>/.nvim/commit.md" (not created)
 ---   project.file("rules.md")           -> path if it exists, else nil
+---   project.global_file("rules.md")    -> "~/.nvim/rules.md" if it exists, else nil
 ---   project.state("rest", "cookies.txt") -> "<root>/.nvim/state/rest/cookies.txt"
 ---        (creates .nvim/state/rest/ lazily and ignores generated files via .nvim/state/.gitignore)
 ---   project.read_json(path) / project.write_json(path, data)  (atomic: temp file + rename)
@@ -121,6 +122,29 @@ function M.dir(...)
   return vim.fs.normalize(path, { expand_env = false })
 end
 
+--- The user opts in by creating ~/.nvim. project.dir only changes the project folder.
+---@return string?
+function M.global_dir()
+  local home = uv.os_homedir()
+  if home and home ~= "" then
+    local dir = vim.fs.joinpath(vim.fs.normalize(home, { expand_env = false }), ".nvim")
+    local st = uv.fs_lstat(dir)
+    return st and st.type == "directory" and dir or nil
+  end
+end
+
+--- The cwd fallback can be the home directory, including through another name.
+---@param dir string
+---@return boolean
+function M.is_home(dir)
+  local home = uv.os_homedir()
+  if not home or home == "" then
+    return false
+  end
+  local real = uv.fs_realpath(dir)
+  return dir == home or (real ~= nil and real == uv.fs_realpath(home))
+end
+
 -- A checkout can supply links at any component, including the first directory
 -- of a nested project.dir. The root itself may have been opened through a link.
 local function checked_subdir(root, dir)
@@ -132,13 +156,16 @@ local function checked_subdir(root, dir)
     if part == ".." then
       return nil, "project directory cannot contain '..'"
     elseif part ~= "." then
-      path = vim.fs.joinpath(path, part)
+      local parent = path
+      path = vim.fs.joinpath(parent, part)
       local st, err, code = uv.fs_lstat(path)
       if st and st.type ~= "directory" then
         local kind = st.type == "link" and "a symbolic link" or ("a " .. st.type)
         return nil, ("%s is %s, not a directory"):format(path, kind)
       elseif not st and code ~= "ENOENT" then
         return nil, err
+      elseif not st and part == ".nvim" and M.is_home(parent) then
+        return nil, "create ~/.nvim yourself before using it as a project folder"
       end
     end
   end
@@ -152,12 +179,8 @@ function M.checked_dir(opts)
   return checked_subdir(resolve_root(opts), cfg().dir)
 end
 
---- A regular file below the project directory, with no links along the way.
----@param name string
----@param opts? slop.project.Opts
----@return string?
-function M.file(name, opts)
-  local dir = M.checked_dir(opts)
+-- A regular file below a checked directory, with no links along the way.
+local function checked_file(dir, name)
   if not dir or type(name) ~= "string" or name:find("%z") or name:match("^[/\\]") or name:match("^%a:") then
     return
   end
@@ -171,6 +194,19 @@ function M.file(name, opts)
   local path = vim.fs.joinpath(dir, file or name)
   local st = uv.fs_lstat(path)
   return st and st.type == "file" and path or nil
+end
+
+---@param name string
+---@param opts? slop.project.Opts
+---@return string?
+function M.file(name, opts)
+  return checked_file(M.checked_dir(opts), name)
+end
+
+---@param name string
+---@return string?
+function M.global_file(name)
+  return checked_file(M.global_dir(), name)
 end
 
 ---@param path string

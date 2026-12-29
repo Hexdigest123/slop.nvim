@@ -86,7 +86,8 @@ the editor can differ from the final commit. See |slop-commit-flow|.
    - the last `recent` subjects of your own commits (`user.email`) and of the
      repository, used to match the style (the signature lines of signed
      commits are not part of them),
-   - `<root>/.nvim/commit.md` (|slop-commit-conventions|) and `instructions`.
+   - global and project conventions (|slop-commit-conventions|) and
+     `instructions`.
    The commit buffer of a bare repository whose work tree is not known (the
    editor did not inherit `GIT_DIR` / `GIT_WORK_TREE`) is described from that
    repository's own index, with git running in its git dir; never from the
@@ -241,7 +242,7 @@ Defaults: >lua
         stream = true,
         recent = 5,                 -- recent subjects (yours + repo's)
         branch = true,              -- send the branch name
-        conventions = "commit.md",  -- <root>/.nvim/<file>, false = off
+        conventions = "commit.md",  -- global and project file, false = off
         instructions = "",          -- extra prompt instructions
         max_diff_chars = 24000,     -- diff budget (bytes), a hard limit
         summarize = { "*.lock", "package-lock.json", "npm-shrinkwrap.json",
@@ -283,9 +284,11 @@ instructions, for example: >markdown
     Subject in English, max 60 chars. Reference the ticket from the branch
     name (ABC-123) in a `Refs:` trailer.
 <
-Slop reads a regular file below the project directory. It skips symbolic
-links in the file or its parent directories below the root, paths outside
-the project and files matching a secret glob. Its contents are redacted.
+To share conventions, put them in `~/.nvim/commit.md` (|slop-global|).
+Slop reads global conventions first, then the project's, then `instructions`.
+`commit.conventions` sets the file name for both folders. Set it to `false`
+to skip both files. Slop reads regular files, skips symbolic links and
+blocked paths, and redacts the contents.
 
 ==============================================================================
 7. PRIVACY                                               *slop-commit-privacy*

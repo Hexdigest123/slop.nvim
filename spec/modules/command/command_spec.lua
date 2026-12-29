@@ -7,6 +7,7 @@ describe("command module", function()
 
   before_each(function()
     h.reset()
+    vim.env.HOME = h.tmpdir("home")
     cwd, hidden = vim.fn.getcwd(), vim.o.hidden
     root = h.tmpdir("commands # %")
     file = root .. "/.nvim/commands.txt"
@@ -79,6 +80,24 @@ describe("command module", function()
     h.write(root .. "/src/.tools/commands.txt", "make test\n")
     require("slop").command.pick()
     assert.same({ "make test" }, choices)
+  end)
+
+  it("appends shared commands once and keeps :Slop command edit local", function()
+    local global = vim.env.HOME .. "/.nvim/commands.txt"
+    h.write(global, "# shared\ngit status\n@Show :: cat {{file}}\n")
+    vim.cmd("Slop command")
+    assert.same({ "git status", "@Show :: cat {{file}}" }, choices)
+    assert.is_nil(vim.uv.fs_stat(root .. "/.nvim"))
+    vim.cmd("Slop command edit")
+    assert.equal(file, api.nvim_buf_get_name(0))
+    h.write(file, "make test\ngit status\n")
+    vim.cmd("Slop command")
+    assert.same({ "make test", "git status", "@Show :: cat {{file}}" }, choices)
+    h.write(global, "invalid\0line\n")
+    choices = nil
+    vim.cmd("Slop command")
+    assert.is_nil(choices)
+    assert.truthy(note:find(global .. ":1", 1, true))
   end)
 
   it("refuses control characters and links without showing their contents", function()

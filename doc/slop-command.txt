@@ -24,7 +24,10 @@
 
 :Slop command [pick]                      *:Slop-command* *:Slop-command-pick*
         Open the picker with `<leader>!` in Normal mode or run this command.
-        Each invocation reads the saved file. Filter by command or label.
+        Each invocation reads the project list, then `~/.nvim/commands.txt`
+        if you created it (|slop-global|). Identical lines appear once.
+        Use `:edit ~/.nvim/commands.txt` to change your global list.
+        Filter by command or label.
         In the built-in picker, use <C-n> and <C-p> to move and <Esc> to
         cancel. The picker follows `ui.picker` (|slop-config|).
 

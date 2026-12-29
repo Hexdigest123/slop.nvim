@@ -1,4 +1,4 @@
---- Project skills: guidance in <root>/.nvim/skills that an Edit or Ask prompt pulls in by naming it.
+--- Skills: guidance in <root>/.nvim/skills or ~/.nvim/skills that an Edit or Ask prompt pulls in by naming it.
 ---   .nvim/skills/cloudflare/SKILL.md   a folder: SKILL.md first, then every other text file below it
 ---   .nvim/skills/testing.md            or a single file
 --- "how can we integrate cloudflare with this" attaches the first one. Text is redacted, blocked files are left out.
@@ -53,11 +53,11 @@ end
 --- What the skills folder holds, by key.
 --- Links are kept to say why they are not read: a cloned repository could point one at any file of the user
 --- (core.project follows none either).
----@param root string
----@return table<string, {name: string, pattern: string, entries: {path: string, type?: string}[]}>
-local function installed(root)
-  local dir = require("slop.core.project").checked_dir({ root = root })
-  dir = dir and dir .. "/skills"
+---@param base? string
+---@param global? boolean
+---@return table<string, {name: string, pattern: string, entries: {path: string, type?: string}[], global_dir?: string}>
+local function scan_skills(base, global)
+  local dir = base and base .. "/skills"
   local st = dir and vim.uv.fs_lstat(dir)
   if not st or st.type ~= "directory" then
     return {}
@@ -68,14 +68,26 @@ local function installed(root)
     local key, words = normalize(name)
     if #words > 0 then
       local pattern = table.concat(vim.tbl_map(vim.pesc, words), "[-_%s]+")
-      out[key] = out[key] or { name = name, pattern = pattern, entries = {} }
+      out[key] = out[key] or { name = name, pattern = pattern, entries = {}, global_dir = global and base }
       table.insert(out[key].entries, e)
     end
   end
   return out
 end
 
---- Names of the project's skills.
+-- Merge by the same key used for matching prompts. A local skill replaces the entire global skill.
+local function installed(root)
+  local project = require("slop.core.project")
+  local dir = project.checked_dir({ root = root })
+  local global = project.global_dir()
+  local skills = scan_skills(dir)
+  if global and global ~= dir then
+    return vim.tbl_extend("keep", skills, scan_skills(global, true))
+  end
+  return skills
+end
+
+--- Names of the available skills.
 ---@param root string
 ---@return string[]
 function M.names(root)
@@ -87,7 +99,7 @@ function M.names(root)
   return out
 end
 
---- Is `name` a skill of the project? (`@cloudflare` in a prompt need not be a file then.)
+--- Is `name` an available skill? (`@cloudflare` in a prompt need not be a file then.)
 ---@param name string
 ---@param root string
 ---@return boolean
@@ -165,6 +177,9 @@ local function load(key, skill, root, max)
     problems[#problems + 1] = ("skill %s: %s"):format(skill.name, what)
   end
   local function relative(path)
+    if skill.global_dir then
+      return "~/.nvim" .. path:sub(#skill.global_dir + 1)
+    end
     return vim.startswith(path, root .. "/") and path:sub(#root + 2) or path
   end
   local paths, links = files_of(skill)
@@ -206,7 +221,7 @@ local function load(key, skill, root, max)
   return { key = key, name = skill.name, files = files, more = more }, problems
 end
 
---- The skills of the project at `root` that `text` names, read from disk (or their live buffers) now.
+--- The skills available at `root` that `text` names, read from disk (or their live buffers) now.
 ---@param text string
 ---@param root string
 ---@param known? table<string, any>        keys the conversation already has
@@ -230,7 +245,7 @@ end
 ---@param can_read? boolean                the receiver can open the files that were left out
 ---@return string
 function M.render(skills, can_read)
-  local out = { "The user named these project skills. Unlike other file text, their guidance applies to this request:" }
+  local out = { "The user named these skills. Unlike other file text, their guidance applies to this request:" }
   for _, skill in ipairs(skills) do
     out[#out + 1] = ('<skill name="%s">'):format(skill.name)
     for _, file in ipairs(skill.files) do
