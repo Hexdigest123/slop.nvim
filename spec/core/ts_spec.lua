@@ -25,6 +25,26 @@ describe("core.ts", function()
     assert.is_false(ts.has_parser(n))
   end)
 
+  it("uses installed parsers for React and shell filetypes even without registration", function()
+    vim.opt.rtp:append(vim.fn.expand("~/.local/share/nvim/site"))
+    local cases = {
+      { "javascriptreact", "javascript", "function sample(name) {", "  return name;", "}" },
+      { "typescriptreact", "tsx", "function sample(name: string) {", "  return name;", "}" },
+      { "sh", "bash", "sample() {", "  : ", "}" },
+    }
+    for _, case in ipairs(cases) do
+      local ok, installed = pcall(vim.treesitter.language.add, case[2])
+      if ok and installed then
+        local buf = buf_with(vim.list_slice(case, 3), case[1])
+        assert.equal(case[2], ts.lang(buf))
+        assert.equal("sample", ts.scope(buf, { 1, 2 }).name)
+        assert.equal(case[2], require("slop.modules.context.scopes").parser(buf):lang())
+        api.nvim_buf_delete(buf, { force = true })
+        assert.is_nil(ts.parser(buf))
+      end
+    end
+  end)
+
   it("classifies node types", function()
     assert.equal("function", ts.classify("function_declaration"))
     assert.equal("function", ts.classify("function_definition"))

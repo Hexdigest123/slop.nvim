@@ -166,7 +166,7 @@ end
 ---@return integer
 local function max_width(width)
   local mw = cfg.window.max_width
-  local cols = vim.o.columns - cfg.window.x_padding - (bordered() and 2 or 0)
+  local cols = math.floor(vim.o.columns - cfg.window.x_padding) - (bordered() and 2 or 0)
   local limit = mw <= 1 and math.floor(vim.o.columns * mw) or math.floor(mw)
   return math.max(1, math.min(width, limit, cols))
 end
@@ -224,7 +224,7 @@ end
 function M.win_config(width, height)
   local w = cfg.window
   local bottom = vim.o.lines - vim.o.cmdheight - statusline_height() - w.y_padding
-  local room = math.max(1, bottom - (bordered() and 2 or 0) - (vim.o.showtabline > 0 and 1 or 0))
+  local room = math.max(1, math.floor(bottom) - (bordered() and 2 or 0) - (vim.o.showtabline > 0 and 1 or 0))
   return {
     relative = "editor",
     anchor = "SE",

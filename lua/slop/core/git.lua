@@ -1,6 +1,6 @@
 --- Async git helpers (vim.system, never blocking). OWNER: commit.
 ---
---- Every command runs through `git.run()`: `git -c core.quotepath=off --no-pager <args>` with the editor's
+--- Every command runs through `git.run()`: `git --no-pager` with consistent diff formatting and the editor's
 --- environment inherited (so a `GIT_INDEX_FILE` that `git commit -a` / `git commit <paths>` exported to
 --- `$EDITOR` is honoured, and the `GIT_DIR` / `GIT_WORK_TREE` of `git --git-dir=… --work-tree=… commit`) plus
 --- `GIT_OPTIONAL_LOCKS=0` (never fight the index lock held by `git commit`). An editor that did not inherit
@@ -12,6 +12,7 @@
 local M = {}
 
 local uv = vim.uv
+local project = require("slop.core.project")
 
 --- `git hash-object -t tree /dev/null` in a SHA-1 repository: diff base for root commits (staged_diff asks git for
 --- the empty tree of the repository's own object format, so SHA-256 repositories work too).
@@ -59,7 +60,7 @@ local function abs(p, base)
     end
     p = vim.fs.joinpath(base, p)
   end
-  return vim.fs.normalize(vim.fs.abspath(p))
+  return vim.fs.normalize(vim.fs.abspath(p), { expand_env = false })
 end
 
 --- Run `git <args>`; cb runs on the main loop.
@@ -69,7 +70,9 @@ end
 ---@return vim.SystemObj?
 function M.run(args, opts, cb)
   opts = opts or {}
-  local cmd = { "git", "-c", "core.quotepath=off", "--no-pager" }
+  -- Keep the space prefix on blank context lines for every hunk consumer,
+  -- including `log -L` and staged diffs. Empty lines otherwise lose their sign.
+  local cmd = { "git", "-c", "core.quotepath=off", "-c", "diff.suppressBlankEmpty=false", "--no-pager" }
   vim.list_extend(cmd, args)
   local env = { GIT_OPTIONAL_LOCKS = "0", GIT_TERMINAL_PROMPT = "0", LC_ALL = "C" }
   for k, v in pairs(opts.env or {}) do
@@ -112,7 +115,7 @@ end
 ---@param gitdir string
 ---@return string?
 local function worktree_of(gitdir)
-  gitdir = vim.fs.normalize(gitdir)
+  gitdir = vim.fs.normalize(gitdir, { expand_env = false })
   if vim.fs.basename(gitdir) == ".git" then
     return vim.fs.dirname(gitdir)
   end
@@ -191,7 +194,7 @@ function M.git_dir(src)
   if inside then
     return inside
   end
-  local root = vim.fs.root(path, ".git")
+  local root = project.find_root(path, { ".git" })
   if not root then
     return nil
   end
@@ -228,7 +231,7 @@ function M.root(src)
     -- `git --git-dir=X --work-tree=Y commit` (bare "dotfiles" repos, yadm, vcsh) exports GIT_DIR and a
     -- GIT_WORK_TREE that is relative to the cwd git started the editor in
     local env_gd = vim.env.GIT_DIR
-    if env_gd and env_gd ~= "" and abs(env_gd) == vim.fs.normalize(gd) then
+    if env_gd and env_gd ~= "" and abs(env_gd) == gd then
       local ewt = vim.env.GIT_WORK_TREE
       local r = (ewt and ewt ~= "") and abs(ewt) or uv.cwd()
       if r then
@@ -243,14 +246,13 @@ function M.root(src)
       -- flatten.nvim): the fallbacks below would name another repository, whose diff would then be described
       return nil
     end
-    local r = vim.fs.root(apath, ".git")
+    local r = project.find_root(apath, { ".git" })
     if r then
-      return vim.fs.normalize(r)
+      return r
     end
   end
   local cwd = uv.cwd() -- nil when the cwd was deleted
-  local r = cwd and vim.fs.root(cwd, ".git")
-  return r and vim.fs.normalize(r) or nil
+  return cwd and project.find_root(cwd, { ".git" }) or nil
 end
 
 -- Diffs ------------------------------------------------------------------------------------------
@@ -295,7 +297,7 @@ function M.commit_index(cwd)
       end
     end
   end
-  for name, kind in vim.fs.dir(gd) do
+  for name, kind in project.entries(gd) do
     if kind == "file" and name:match("^next%-index%-%d+%.lock$") then
       consider(gd .. "/" .. name)
     end

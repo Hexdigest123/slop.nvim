@@ -260,16 +260,19 @@ end
 ---@return fun(data: string?)
 function M.sse_decoder(on_event)
   local buf = ""
+  local first, skip_lf = true, false
   local ev = { data = {} }
   local function dispatch()
-    if #ev.data > 0 or ev.event then
-      if #ev.data > 0 then
-        on_event({ event = ev.event, data = table.concat(ev.data, "\n"), id = ev.id })
-      end
+    if #ev.data > 0 then
+      on_event({ event = ev.event, data = table.concat(ev.data, "\n"), id = ev.id })
     end
     ev = { data = {} }
   end
   local function line(l)
+    if first then
+      first = false
+      l = l:gsub("^\239\187\191", "") -- optional UTF-8 BOM, possibly split across chunks
+    end
     if l == "" then
       dispatch()
       return
@@ -277,7 +280,7 @@ function M.sse_decoder(on_event)
     if l:sub(1, 1) == ":" then
       return
     end
-    local field, value = l:match("^([^:]*):?%s?(.*)$")
+    local field, value = l:match("^([^:]*):? ?(.*)$") -- only a single ASCII space is optional
     if field == "data" then
       ev.data[#ev.data + 1] = value
     elseif field == "event" then
@@ -289,21 +292,34 @@ function M.sse_decoder(on_event)
   return function(data)
     if data == nil then
       if buf ~= "" then
-        line((buf:gsub("\r$", "")))
+        line(buf)
         buf = ""
       end
       dispatch()
       return
     end
-    buf = buf .. data
+    -- CR, LF and CRLF are all line endings. Dispatch on CR immediately, even
+    -- when the optional LF arrives in a later chunk (or never arrives).
+    if data == "" then
+      return
+    end
+    local pos = skip_lf and data:byte(1) == 10 and 2 or 1
+    skip_lf = false
     while true do
-      local nl = buf:find("\n", 1, true)
+      local nl = data:find("[\r\n]", pos)
       if not nl then
+        buf = buf .. data:sub(pos)
         break
       end
-      local l = buf:sub(1, nl - 1):gsub("\r$", "")
-      buf = buf:sub(nl + 1)
-      line(l)
+      line(buf .. data:sub(pos, nl - 1))
+      buf = ""
+      pos = nl + 1
+      if data:byte(nl) == 13 then
+        skip_lf = nl == #data
+        if data:byte(pos) == 10 then
+          pos = pos + 1
+        end
+      end
     end
   end
 end

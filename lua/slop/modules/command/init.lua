@@ -28,6 +28,15 @@ local function commands_file(root)
   return path, stat ~= nil
 end
 
+local function cancel()
+  generation = generation + 1
+  if picker then
+    picker.close()
+    picker = nil
+  end
+  review.close()
+end
+
 local function edit(path)
   -- :edit on the current buffer would reload the file or fail on an unsaved list.
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
@@ -53,6 +62,9 @@ end
 
 --- Resolve the project before leaving the help, terminal or result window.
 function api.edit()
+  -- The picker's prompt is an unnamed scratch buffer. Its cwd can belong
+  -- to another project, so return to the source before choosing the list.
+  cancel()
   local path = commands_file(project.root())
   if path then
     local ok, err = pcall(edit, path)
@@ -131,6 +143,8 @@ end
 
 --- Read the saved lists afresh, with the current buffer's project first.
 function api.pick()
+  -- Return to the source before resolving its project, even if the new list is empty.
+  cancel()
   local root = project.root()
   local path, exists = commands_file(root)
   if not path then
@@ -160,7 +174,6 @@ function api.pick()
   if #items == 0 then
     return log.notify("No commands yet. Use :Slop command edit to add one per line.")
   end
-  generation = generation + 1
   local id = generation
   local title = "Project commands · cwd: " .. vim.fn.strtrans(vim.fn.pathshorten(vim.fn.getcwd()))
   picker = require("slop.core.ui.picker").pick(items, {
@@ -188,15 +201,7 @@ return {
   description = "Pick a project shell command and prefill :!",
   defaults = { enabled = true, keymaps = { pick = "<leader>!" } },
   setup = function() end,
-  teardown = function()
-    generation = generation + 1
-    if picker then
-      picker.close()
-      picker = nil
-    end
-    review.close()
-    pcall(vim.api.nvim_del_augroup_by_name, "slop.command")
-  end,
+  teardown = cancel,
   commands = {
     pick = { desc = "pick a shell command", default = true, impl = api.pick },
     edit = { desc = "edit the project's commands.txt", impl = api.edit },

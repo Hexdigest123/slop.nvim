@@ -695,6 +695,23 @@ describe("rest module", function()
     )
   end)
 
+  it("keeps literal dollar names in scans, unsaved requests and environment lookups", function()
+    local dir = root .. "/$HOME"
+    local f = http_file("$HOME/api/posts.$HOME.http", "GET /original")
+    h.write(dir .. "/http-client.env.json", '{"dev":{"label":"example"}}')
+    h.write(dir .. "/vendor/ignored.http", "GET /ignored")
+    local discover = require("slop.modules.rest.discover")
+    assert.same({ f }, discover.get(dir).files)
+    assert.equal("/original", discover.parse(f).requests[1].url)
+    assert.equal("example", require("slop.modules.rest.env").load(f, dir, "dev").label)
+    vim.cmd.edit(vim.fn.fnameescape(f))
+    vim.api.nvim_set_current_line("GET /updated")
+    local req = require("slop.modules.rest.api").request_at_cursor(0)
+    assert.equal(f, req.file)
+    assert.equal("/updated", discover.parse(f).requests[1].url)
+    vim.cmd("enew!")
+  end)
+
   it("status() never scans the project", function()
     h.write(root .. "/http-client.env.json", vim.json.encode({ dev = { base = "x" } }))
     local discover = require("slop.modules.rest.discover")
@@ -766,6 +783,26 @@ describe("rest module", function()
     assert.equal("GET /b: unresolved variable: {{id}}", vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1])
   end)
 
+  it("rejects a rounded JSON number even if its exact digits are also in a string", function()
+    local view = require("slop.modules.rest.view")
+    local executable, system, formatted = vim.fn.executable, vim.system, nil
+    vim.fn.executable = function()
+      return 1
+    end
+    vim.system = function(_, _, cb)
+      cb({ code = 0, stdout = '[1234567890123456800,"1234567890123456789"]\n' })
+      return {}
+    end
+    view.format('[1234567890123456789,"1234567890123456789"]', "json", true, function(text)
+      formatted = text
+    end)
+    vim.fn.executable, vim.system = executable, system
+    wait_for(function()
+      return formatted ~= nil
+    end)
+    assert.matches("^%[%s*1234567890123456789,", formatted)
+  end)
+
   it("the result keys (H, q, r) are back after the result buffer was :bdelete'd", function()
     local view = require("slop.modules.rest.view")
     local function show()
@@ -791,10 +828,10 @@ describe("rest module", function()
 
   it("shows CRLF text bodies without CRs and SVG as XML", function()
     local view = require("slop.modules.rest.view")
-    local function show(ctype, body)
+    local function show(ctype, body, method)
       local shown
       local res = { status = 200, headers = {}, body = body, content_type = ctype }
-      view.show({ req = { method = "GET", url = "/x" }, res = res }, function(b)
+      view.show({ req = { method = method or "GET", url = "/x" }, res = res }, function(b)
         shown = b
       end)
       wait_for(function()
@@ -807,6 +844,7 @@ describe("rest module", function()
     assert.equal("xml", ft)
     assert.truthy(table.concat(lines, "\n"):find("<svg", 1, true))
     assert.is_true(view.is_binary("\0\1", "image/png"))
+    assert.same({ "" }, (show("image/png", "", "HEAD")))
   end)
   -- Requests are told apart by file ------------------------------------------------------------------------
 

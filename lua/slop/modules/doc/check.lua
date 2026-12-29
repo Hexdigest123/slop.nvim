@@ -19,7 +19,7 @@ local function binding(node)
     elseif kind == "assignment_pattern" then
       node = node:field("left")[1]
     elseif kind == "rest_pattern" then
-      node = node:named_child(0)
+      node = node:named_child(node:named_child_count() - 1) -- `... /* comment */ args`
     else
       return node
     end
@@ -57,38 +57,74 @@ end
 local typed =
   { string = true, number = true, int = true, bool = true, table = true, tab = true, func = true, thread = true }
 
--- One tag per line, after the comment leader. Do not treat prose mentions or JSDoc property tags
--- (`options.size`) as formal parameters.
-local function tag(line, lua)
-  local text = vim.trim(line)
-  if lua then
-    text = text:gsub("^%-%-+%s*", "")
-  else
-    text = text:gsub("^/%*+%s*", ""):gsub("^%*+%s*", ""):gsub("^//+%s*", ""):gsub("%s*%*/$", "")
+-- A type or default can contain nested delimiters and quoted literals such as [sep="]"].
+local function group(text, close)
+  local open, depth, i = text:sub(1, 1), 1, 2
+  local quote
+  while i <= #text do
+    local c = text:sub(i, i)
+    if quote then
+      if c == "\\" then
+        i = i + 1
+      elseif c == quote then
+        quote = nil
+      end
+    elseif c == '"' or c == "'" or c == "`" then
+      quote = c
+    elseif c == open then
+      depth = depth + 1
+    elseif c == close then
+      depth = depth - 1
+      if depth == 0 then
+        return text:sub(2, i - 1), text:sub(i + 1)
+      end
+    end
+    i = i + 1
   end
-  local kind, rest = text:match("^@(%a+)(.*)$")
-  if not kind then
-    return
-  end
+end
+
+local identifier = "[%a_$\128-\255][%w_$\128-\255]*"
+
+-- Read a complete parameter name, ignoring JSDoc properties (`options.size`, `items[].id`).
+local function tag(kind, rest, lua)
+  local name
   if lua then
     if kind ~= "param" and kind ~= "tparam" and not typed[kind] then
       return
     end
-    rest = vim.trim(rest:gsub("^%b[]", ""))
+    if rest:sub(1, 1) == "[" then
+      local _, tail = group(rest, "]")
+      rest = tail or ""
+    end
+    rest = vim.trim(rest)
     if kind == "tparam" then
       rest = rest:match("^%S+%s+(.+)$") or ""
     end
+    name = rest:match("^%S+")
   else
     if kind ~= "param" and kind ~= "arg" and kind ~= "argument" then
       return
     end
-    rest = vim.trim(rest):gsub("^%b{}%s*", ""):gsub("^%[", ""):gsub("^%.%.%.", "")
+    rest = vim.trim(rest)
+    if rest:sub(1, 1) == "{" then
+      local _, tail = group(rest, "}")
+      rest = vim.trim(tail or "")
+    end
+    if rest:sub(1, 1) == "[" then
+      local body, tail = group(rest, "]")
+      if body and (tail == "" or tail:match("^%s")) then
+        name = vim.trim(body:match("^[^=]*"))
+      end
+    else
+      name = rest:match("^%S+")
+    end
+    name = name and name:gsub("^%.%.%.", "")
+    if name and (name:match("^" .. identifier .. "%.%S") or name:match("^" .. identifier .. "%b[]")) then
+      return
+    end
   end
-  local name = rest:match("^([^%s%?=%]]+)")
-  if name and not lua and (name:find(".", 1, true) or name:find("[", 1, true)) then
-    return
-  end
-  if not name or (name ~= "..." and not name:match("^[%a_$\128-\255][%w_$\128-\255]*$")) then
+  name = name and name:gsub("%?$", "")
+  if not name or not ((lua and name == "...") or name:match("^" .. identifier .. "$")) then
     return nil, "unsupported parameter tag; expected @param name or @param {type} name"
   end
   return name
@@ -113,7 +149,7 @@ end
 function M.check(opts)
   opts = opts or {}
   local t, err, node = require("slop.modules.doc.target").find(opts.buf, opts.pos, "func")
-  if not t then
+  if not t or not node then
     return nil, err
   end
   local lua = t.lang == "lua"
@@ -125,13 +161,14 @@ function M.check(opts)
     return nil, why
   end
   local documented = {}
-  local method = lua and t.name and t.name:find(":", 1, true)
-  for _, line in ipairs(t.doc) do
-    local name, problem = tag(line, lua)
+  local head = lua and node:field("name")[1]
+  local implicit_self = head and head:type() == "method_index_expression" and not vim.tbl_contains(params, "self")
+  for kind, rest in require("slop.modules.doc.langs").tags(t.doc, lua) do
+    local name, problem = tag(kind, rest, lua)
     if problem then
       return nil, problem
     end
-    if name and not (method and name == "self") and not (not lua and name == "this") then
+    if name and not (implicit_self and name == "self") and not (not lua and name == "this") then
       documented[#documented + 1] = name
     end
   end

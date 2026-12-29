@@ -321,10 +321,14 @@ function M.progress(opts)
     if opts.on_cancel then
       local ok, au = pcall(vim.api.nvim_create_autocmd, "Progress", {
         group = require("slop.core.util").augroup("ui.spinner"),
-        pattern = source,
+        pattern = "*",
         desc = "slop: progress cancel",
         callback = function(ev)
-          local d = ev.data or {}
+          local d = ev.data
+          -- Progress sources are literal names, including any autocmd pattern characters.
+          if ev.match ~= source or type(d) ~= "table" or (d.source and d.source ~= source) then
+            return
+          end
           if d.id == self.id and d.status == "cancel" then
             M.cancel(self.id)
           end

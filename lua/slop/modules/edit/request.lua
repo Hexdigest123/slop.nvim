@@ -262,10 +262,8 @@ function Request:_progress_stop(status, msg)
     self._spinner:stop()
     self._spinner = nil
   end
-  if self._progress then
-    self._progress:finish(status, msg)
-    self._progress = nil
-  end
+  local progress = self._progress
+  self._progress = nil
   if self._busy then
     self._busy = false
     pcall(function()
@@ -273,6 +271,9 @@ function Request:_progress_stop(status, msg)
         vim.bo[self.buf].busy = math.max(0, vim.bo[self.buf].busy - 1)
       end
     end)
+  end
+  if progress then
+    progress:finish(status, msg) -- a Progress handler may start a refinement
   end
 end
 
@@ -473,7 +474,7 @@ function Request:start()
     else
       self:_send(blocks)
     end
-    return true
+    return self.state ~= "cancelled"
   end
   local acp = require("slop.services.ai.acp")
   local client = acp.client({ agent = self.backend.agent, config = self.backend.acp })
@@ -539,6 +540,9 @@ function Request:_send(blocks)
   self.message = ""
   self.diffs = {}
   self:_set_status("waiting for " .. self.agent)
+  if self._finished then
+    return -- a Progress handler cancelled this turn
+  end
   local added = self._new_skills or {}
   self._new_skills = nil
   for _, skill in ipairs(added) do
@@ -753,13 +757,13 @@ function Request:_complete()
       self:_fail("the agent returned no answer")
       return
     end
+    self.state = "done"
     self:_progress_stop("success", "done")
     ui.clear(self)
     if not ui.show_float(title, self.message) then
       -- the user is typing somewhere: the float would take their keys (and close an open prompt)
       log().notify("the answer is ready: it opens when you are back in Normal mode", vim.log.levels.INFO)
     end
-    self.state = "done"
     self:_finish("explained")
     return
   end
@@ -775,6 +779,7 @@ function Request:_complete()
     )
   end
   if self.sink == "scratch" then
+    self.state = "done"
     self:_progress_stop("success", "done")
     ui.clear(self)
     local lines = replacement.validate(text, { old_text = "", linewise = true, placeholder = secrets.placeholder() })
@@ -793,7 +798,6 @@ function Request:_complete()
         vim.log.levels.INFO
       )
     end
-    self.state = "done"
     self:_finish("scratch")
     return
   end
@@ -837,7 +841,6 @@ function Request:_complete()
     self._prefix, self._suffix = prefix, suffix
     new_full = vim.split(prefix .. table.concat(lines, "\n") .. suffix, "\n", { plain = true })
   end
-  self:_progress_stop("success", "review")
   ui.clear(self)
   self.state = "review"
   -- for refine: where the region is now, and whether the preview deletes it at the end of the buffer (the diff
@@ -846,6 +849,7 @@ function Request:_complete()
   self._proposal = new_full
   self._preview_eof = #new_full == 0 and r[1] > 0 and r[3] == api.nvim_buf_line_count(buf) - 1
   local diff = require("slop.core.ui.diff")
+  ui.before_preview(buf, r, new_full)
   self.diff = diff.show(buf, { r[1], r[3] + 1 }, new_full, {
     keymaps = M.diff_keys(self.cfg),
     title = title,
@@ -865,6 +869,9 @@ function Request:_complete()
   elseif self.cfg.apply == "auto" and self.diff:is_active() then
     self.diff:accept_all()
   end
+  -- Progress callbacks can cancel, change or reload the source synchronously.
+  -- Publish success only after the checked coordinates have been consumed.
+  self:_progress_stop("success", "review")
 end
 
 --- Can the shown review be refined? Says why not: refining withdraws the diff first, so it must be known beforehand

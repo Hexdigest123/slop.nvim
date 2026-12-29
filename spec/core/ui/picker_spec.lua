@@ -288,6 +288,27 @@ describe("core.ui.picker", function()
       hd._move(1)
       -- the next preview is not that file any more
       assert.is_nil(vim.b[pbuf].slop_secret_path)
+      assert.equal("", vim.bo[pbuf].filetype)
+      hd.close()
+    end)
+
+    it("clears a missing preview and distinguishes it from a failed preview", function()
+      vim.o.columns, vim.o.lines = 160, 50
+      local hd = open({ "code", "missing", "broken" }, {
+        preview = function(it)
+          if it == "code" then
+            return { lines = { "return 1" }, filetype = "lua" }
+          elseif it == "broken" then
+            error("oops")
+          end
+        end,
+      })
+      local buf = hd._bufs.preview
+      hd._move(1)
+      assert.same({ "" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.equal("", vim.bo[buf].filetype)
+      hd._move(1)
+      assert.matches("preview error: .*oops", vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1])
       hd.close()
     end)
 
@@ -795,6 +816,22 @@ describe("core.ui.picker", function()
         return #results > 1
       end)
       assert.same({ "cancel", "two" }, results)
+    end)
+
+    it("keeps a false item distinct from cancellation in multi-select", function()
+      vim.ui.select = function(items, _, cb)
+        cb(items[1])
+      end
+      local got
+      picker.pick({ false, true }, {
+        backend = "select",
+        multi = true,
+        sync_accept = true,
+        on_select = function(items)
+          got = items
+        end,
+      })
+      assert.same({ false }, got)
     end)
 
     it("uses vim.ui.select with format_item", function()

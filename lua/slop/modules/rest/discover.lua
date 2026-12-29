@@ -60,7 +60,7 @@ function M.scan(root, skip, exts)
     extset[e] = true
   end
   for name, kind in
-    vim.fs.dir(root, {
+    require("slop.core.project").entries(root, {
       depth = 30,
       skip = function(dir)
         return not skip[vim.fs.basename(dir)]
@@ -113,19 +113,20 @@ function M.invalidate(root, file)
     roots = {}
   end
   if file then
-    parsed[vim.fs.normalize(file)] = nil
+    parsed[vim.fs.normalize(file, { expand_env = false })] = nil
   end
 end
 
 --- Loaded buffer of the file `path`: exact name match (vim.fn.bufnr() also accepts a buffer whose name merely
 --- matches the path as a pattern, e.g. "api.http.orig" for "api.http"), or the same file reached via a symlink.
----@param path string  normalized absolute path
+---@param path string  absolute path
 ---@return integer?
 function M.loaded_buf(path)
+  path = vim.fs.normalize(path, { expand_env = false })
   local base, real = vim.fs.basename(path), nil
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(b) then
-      local name = vim.fs.normalize(vim.api.nvim_buf_get_name(b))
+      local name = vim.fs.normalize(vim.api.nvim_buf_get_name(b), { expand_env = false })
       if name == path then
         return b
       end
@@ -144,7 +145,7 @@ end
 ---@param path string
 ---@return slop.rest.File
 function M.parse(path)
-  path = vim.fs.normalize(path)
+  path = vim.fs.normalize(path, { expand_env = false })
   local parser = require("slop.modules.rest.parser")
   local buf = M.loaded_buf(path)
   if buf then

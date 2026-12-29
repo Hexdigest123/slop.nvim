@@ -38,6 +38,7 @@ describe("complete.postprocess", function()
       { "single line mode", "foo()\nbar()", { multiline = false }, "foo()" },
       { "rest of line ) dropped", "a, b)", { before = "f(", after = ")" }, "a, b" },
       { "rest of line on first line", "a)\n  more", { before = "f(", after = ")" }, "a\n  more" },
+      { "padded first line", "a)  \n  more", { before = "f(", after = ")" }, "a\n  more" },
       { "rest of line kept when not at end", "a) + 1", { before = "f(", after = ")" }, "a) + 1" },
       { "space before rest", "x then", { before = "if ", after = " then" }, "x" },
       { "space kept", "x = 1", { before = "local ", after = "= 1" }, "x " },
@@ -102,8 +103,18 @@ describe("complete.postprocess", function()
       { "own } inside {}", "x = { 1 }", "f({", "})", "x = { 1 }" },
       { "own quotes inside quotes", '" .. name .. "', 'local s = "', '"', '" .. name .. "' },
       { "own > of a generic", "Map<K, V>", "List<", ">", "Map<K, V>" },
+      { "own > after padding", "Map<K, V>", "List< ", ">", "Map<K, V>" },
+      { "padded generic", "Map< K, V >>", "List<", " >", "Map< K, V >" },
+      { "repeated > before a space", "T>", "List<", " > ;", "T" },
+      { "a comparison is no bracket", "x < y>", "f<", ">", "x < y" },
       { "repeated )", "a, b)", "f(", ")", "a, b" },
       { "repeated ) after an own one", "len(x))", "print(", ")", "len(x)" },
+      { "only the first closer repeated", "len(x))", "f(g(", "))", "len(x)" },
+      { "only the first closer before punctuation", "len(x))", "print(", ");", "len(x)" },
+      { "quote before the remaining closers", 'hello"', 'print("', '");', "hello" },
+      { "echo ends with the next block opener", "a}] {", "if flags[Key{X: ", "}] {", "a" },
+      { "echo omits the space before a brace", "ready()){", "if (", ") {", "ready()" },
+      { "echo adds a space before a semicolon", "g(x)) ;", "f(", ");", "g(x)" },
       { "repeated >", "String>", "List<", ">", "String" },
       { "an arrow is no bracket", "x => x.y>", "f<", ">", "x => x.y" },
       { "needed ): two brackets are open, one is closed", "x)", "f(g(", ")", "x)" },
@@ -135,6 +146,12 @@ describe("complete.postprocess", function()
         "if x then\n    return x\n  end",
       },
       {
+        "only the outer end is already in the document",
+        "\n  if x then\n    return x\n  end\nend",
+        { before = "function f()", next_lines = { "end" } },
+        "\n  if x then\n    return x\n  end",
+      },
+      {
         "the same with braces",
         "if (x) {\n    return x;\n  }",
         { before = "  ", next_lines = { "}" } },
@@ -161,6 +178,14 @@ describe("complete.postprocess", function()
     for _, c in ipairs(cases) do
       assert.equal(c[4], pp.process(c[2], ctx(c[3])), c[1])
     end
+  end)
+
+  it("uses all the following closing lines supplied by the engine", function()
+    local doc = {}
+    for level = 8, 0, -1 do
+      doc[#doc + 1] = ("  "):rep(level) .. "end"
+    end
+    assert.equal("run()", pp.snip_closers("run()\n" .. table.concat(doc, "\n"), doc))
   end)
 
   it("keeps compound closers and the bodies of dedented clauses, then stops at unrelated code", function()
@@ -251,6 +276,7 @@ describe("complete.postprocess", function()
     assert.equal(".bar(", pp.preview("foo.bar(", ctx(chat)))
     assert.equal("bar(", pp.preview("bar(", ctx(chat)))
     assert.equal("a, b", pp.preview("a, b)", ctx({ before = "f(", after = ")", multiline = false })))
+    assert.equal("arg", pp.preview("arg\r", ctx({ before = "f(", after = ")", multiline = false })))
     assert.equal("", pp.preview("\nreturn x", ctx({ before = "local x = 1", next_lines = { "return x" } })))
     assert.equal("foo()", pp.preview("foo()\n", ctx()))
   end)
@@ -269,6 +295,18 @@ describe("complete.postprocess", function()
     d, done = pp.partial("1\n2\n3\n4\n", ctx({ max_lines = 2 }))
     assert.equal("1\n2", d)
     assert.is_true(done)
+    assert.same({ "1\n2", true }, { pp.partial("1\n2\n", ctx({ max_lines = 2 })) })
+    local limited = ctx({ before = "  ", max_lines = 3 })
+    assert.same({ "x()\nend", true }, { pp.partial("x()\nend\nunrelated()\n", limited) })
+  end)
+
+  it("does not end a stream at a chat model's echo of the preceding closer", function()
+    local c = ctx({ before = "  })", chat = true })
+    local reply = "})\n  .map(fn)"
+    assert.same({ reply, false }, { pp.partial(reply, c) })
+    local raw, stopped = pp.partial(reply .. "\nnext()\n", c)
+    assert.is_true(stopped)
+    assert.equal("\n  .map(fn)", pp.preview(raw, c))
   end)
 
   it("is_repetitive / tokens", function()

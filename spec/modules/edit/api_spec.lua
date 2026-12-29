@@ -118,6 +118,11 @@ describe("edit over API", function()
     assert.is_true(edit.cancel())
     assert.equal(right, done[1].id)
     assert.equal(left, edit.requests()[1].id)
+    local point = edit.start({ range = { 0, 4, 0, 4 }, instruction = "insert" })
+    api.nvim_win_set_cursor(0, { 1, 4 })
+    assert.is_true(edit.cancel())
+    assert.equal(point, done[2].id)
+    assert.equal(left, edit.requests()[1].id)
   end)
 
   it("refuses a stale prompt and redacts persisted Edit and refine history", function()
@@ -142,25 +147,76 @@ describe("edit over API", function()
 
   it("pairs Edit events and releases progress on synchronous startup cancellation", function()
     local b = open("example.txt", "original\n")
-    local order, progress = {}, nil
+    local order = {}
     for _, name in ipairs({ "Start", "Done" }) do
       require("slop.core.events").on("edit", name, function()
         order[#order + 1] = name
       end)
     end
+    for step = 1, 2 do -- initial progress, then the update just before sending
+      order = {}
+      local updates, progress = 0, nil
+      api.nvim_create_autocmd("Progress", {
+        pattern = "slop",
+        callback = function(ev)
+          updates = updates + 1
+          if updates == step then
+            progress = ev.data.id
+            edit.cancel("all")
+            return true
+          end
+        end,
+      })
+      assert.is_nil(edit.start({ lines = { 0, 0 }, instruction = "change" }))
+      assert.same({ "Start", "Done" }, order)
+      assert.equal(0, #calls)
+      assert.equal(0, vim.bo[b].busy)
+      assert.falsy(require("slop.core.ui.spinner").can_cancel(progress))
+    end
+  end)
+
+  it("publishes success only after applying the answer, even if a Progress handler reloads the file", function()
+    local b, path = open("reload.txt", "original\n")
+    local id = edit.start({ lines = { 0, 0 }, instruction = "change" })
+    local cancelled
     api.nvim_create_autocmd("Progress", {
       once = true,
       pattern = "slop",
-      callback = function(ev)
-        progress = ev.data.id
-        edit.cancel("all")
+      callback = function()
+        cancelled = edit.cancel(id)
+        h.write(path, "reloaded\n")
+        vim.cmd("silent edit!")
       end,
     })
-    edit.start({ lines = { 0, 0 }, instruction = "change" })
-    assert.same({ "Start", "Done" }, order)
-    assert.equal(0, #calls)
+    replace(1, "proposal")
+    assert.is_false(cancelled)
+    assert.same({ "reloaded" }, lines(b))
+    assert.equal("accepted", done[1].result)
+    assert.same({}, edit.requests())
     assert.equal(0, vim.bo[b].busy)
-    assert.falsy(require("slop.core.ui.spinner").can_cancel(progress))
+  end)
+
+  it("keeps a refinement started by a Progress handler cancellable", function()
+    opts.edit.apply = "diff"
+    slop.setup(opts)
+    local b = open("refine.txt", "original\n")
+    local id = edit.start({ lines = { 0, 0 }, instruction = "change" })
+    api.nvim_create_autocmd("Progress", {
+      once = true,
+      pattern = "slop",
+      callback = function()
+        requests.active[id]:refine("try again")
+      end,
+    })
+    replace(1, "proposal")
+    assert.equal(1, vim.bo[b].busy)
+    local spinner = require("slop.core.ui.spinner")
+    assert.is_true(spinner.cancel(started[2].progress_id))
+    replace(2, "late")
+    assert.is_false(spinner.can_cancel(started[2].progress_id))
+    assert.equal(0, vim.bo[b].busy)
+    assert.same({ "original" }, lines(b))
+    assert.equal("cancelled", done[1].result)
   end)
 
   it("clips Git message context and implicit scope, and refuses ranges crossing the diff", function()
@@ -349,6 +405,42 @@ describe("edit over API", function()
       assert.same(case[3], lines(b))
       assert.truthy(vim.fn.bufnr("slop://edit/output-" .. id) > 0)
     end
+  end)
+
+  it("keeps only the surviving blank line when a concurrent edit removes one at EOF", function()
+    for i, cut in ipairs({ 1, 2, 2 }) do
+      local b = open("blank" .. i .. ".txt", "before\n\n\n")
+      local upper = edit.start({ lines = { 1, 1 }, instruction = "upper" })
+      local lower = edit.start({ lines = { 2, 2 }, instruction = "lower" })
+      local removed, kept = requests.active[upper], requests.active[lower]
+      if cut == 2 then
+        removed, kept = kept, removed
+      end
+      -- Either delete one line directly or trim the last blank from a larger edit.
+      edit.start({ lines = { i == 3 and 0 or cut, cut }, instruction = "delete" })
+      replace(#calls, i == 3 and "before\n" or "")
+      assert.same({ "before", "" }, lines(b))
+      assert.is_nil(removed:region())
+      assert.same({ 1, 0, 1, 0 }, kept:region())
+      vim.cmd("silent undo")
+      assert.same({ cut, 0, cut, 0 }, removed:region())
+      assert.same({ 3 - cut, 0, 3 - cut, 0 }, kept:region())
+      vim.cmd("silent redo")
+      assert.is_nil(removed:region())
+      assert.same({ 1, 0, 1, 0 }, kept:region())
+      assert.is_true(edit.cancel("all"))
+    end
+  end)
+
+  it("avoids guessing which blank an external preview deleted at EOF", function()
+    local b = open("external.txt", "before\n\n\n")
+    local id = edit.start({ lines = { 2, 2 }, instruction = "fill" })
+    local other = require("slop.core.ui.diff").show(b, { 2, 3 }, {}, { keymaps = false })
+    assert.is_nil(requests.active[id]:region())
+    assert.is_true(other:reject_all())
+    assert.same({ 2, 0, 2, 0 }, requests.active[id]:region())
+    replace(1, "filled")
+    assert.same({ "before", "", "filled" }, lines(b))
   end)
 
   it("invalidates old tracks on :bdelete even if Neovim reuses buffer and mark ids", function()

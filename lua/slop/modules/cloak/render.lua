@@ -9,7 +9,7 @@
 ---   masked with one overlay per character.
 --- conceal: persistent `conceal = ""` + inline virt_text marks reconciled for the drawn rows (ephemeral
 ---   inline virt_text does not render), windows get conceallevel=2 / concealcursor=nvic (restored later).
----   Until a window has conceallevel >= 1 (it got the buffer without BufWinEnter), overlay masks are drawn.
+---   Until a window has both options (it got the buffer without BufWinEnter), overlay masks are drawn.
 --- Both modes give windows a local foldtext="" (fold lines are drawn with their masks) and turn 'inccommand'
 --- off while a ":" command is typed over a masked buffer (the live preview shows substituted text).
 ---
@@ -27,10 +27,10 @@ local api = vim.api
 ---@field display boolean        display providers of core.secrets may add spans
 ---@field has_spans? boolean     a span was drawn (display-only buffers get side effects only then)
 ---@field tick integer
----@field tabs? string           'tabstop'|'vartabstop' (and how 'list' draws tabs) the row cache was computed with
+---@field tabs? string           display width settings the row cache was computed with
 ---@field ts? integer
 ---@field vts? integer[]
----@field ctl? boolean           tabs are drawn as ^I ('list' without "tab:" in 'listchars')
+---@field ctl? boolean           tabs are drawn as ^I or <09> ('list' without "tab:" in 'listchars')
 ---@field rows table<integer, slop.cloak.RowSpan[]>
 ---@field drawn table<integer, string>  conceal mode: row -> key of what is drawn
 
@@ -52,7 +52,7 @@ local S = {
   bufs = {}, ---@type table<integer, slop.cloak.BufState|false>
   bufs_key = {}, ---@type table<integer, string>  what an entry was computed for (see buf_state())
   reveal = {}, ---@type table<integer, {buf: integer, srow: integer, erow: integer, ids: integer[]}>
-  saved = {}, ---@type table<integer, table<integer, table<string, any>>>  win -> buf -> saved options
+  saved = {}, ---@type table<integer, table<integer, table<string, any>>>  win -> buf -> options (empty = restored)
   --- buf -> option -> cloak set it to `to` in place of the user's `from` (other windows may copy `to` along with the
   --- buffer, see apply_win)
   orig = {}, ---@type table<integer, table<string, {from: any, to: any}>>
@@ -87,9 +87,13 @@ end
 ---@param vcol integer
 ---@param ts integer
 ---@param vts? integer[]
+---@param ctl? boolean
 ---@return integer
-local function tab_width(vcol, ts, vts)
-  if not vts or #vts == 0 then
+local function tab_width(vcol, ts, vts, ctl)
+  if ctl then
+    return vim.o.display:find("uhex", 1, true) and 4 or 2
+  end
+  if not vts or #vts == 0 or vts[1] == 0 then -- 'vartabstop' accepts "0" to use 'tabstop'
     ts = ts > 0 and ts or 8
     return ts - (vcol % ts)
   end
@@ -135,7 +139,7 @@ local function text_width(text)
 end
 
 --- Display width of `s` starting at screen column `vcol`: tabs expand per 'tabstop'/'vartabstop' (`ctl`: they are
---- drawn as ^I), the rest as Neovim draws it (wide chars, ^X for control chars, <xx> for invalid bytes;
+--- drawn as ^I or <09>), the rest as Neovim draws it (wide chars, ^X for control chars, <xx> for invalid bytes;
 --- nvim_strwidth() says 1 for ^X).
 ---@param s string
 ---@param vcol integer
@@ -153,7 +157,7 @@ function M.width(s, vcol, ts, vts, ctl)
       w = w + text_width(text)
     end
     if tab ~= "" then
-      w = w + (ctl and 2 or tab_width(vcol + w, ts, vts))
+      w = w + tab_width(vcol + w, ts, vts, ctl)
     end
   end
   return w
@@ -205,7 +209,7 @@ local function chars_of(s, vcol, ts, vts, ctl)
     end
     pos = pos + n
     if tab ~= "" then
-      add(pos, ctl and 2 or tab_width(vcol + w, ts, vts))
+      add(pos, tab_width(vcol + w, ts, vts, ctl))
       pos = pos + 1
     end
   end
@@ -292,13 +296,13 @@ local function pieces(line, s, st)
   return out
 end
 
---- Tab settings of a buffer, plus a key that changes when they do.
+--- Tab settings of a buffer, plus a key for options that change cell widths without an edit.
 ---@param buf integer
 ---@return integer ts, integer[]? vts, string key
 local function tabs_of(buf)
   local ts, vts = vim.bo[buf].tabstop, vim.bo[buf].vartabstop
   local list = vts ~= "" and vim.tbl_map(tonumber, vim.split(vts, ",", { plain = true })) or nil
-  return ts, list, ts .. "|" .. vts
+  return ts, list, ts .. "|" .. vts .. "|" .. vim.o.ambiwidth .. "|" .. vim.o.display
 end
 
 --- Mask text for a span (cloak.nvim determine_replacement, by display width).
@@ -511,6 +515,49 @@ end
 -- Decoration provider -------------------------------------------------------------------------
 
 local schedule_win -- forward
+local focused ---@type integer?  nil between WinLeave and WinEnter
+
+-- A split copies its source's window-local overrides. Keep the corresponding user
+-- values even for a :noautocmd split first discovered by the decoration provider.
+local function inherit(win, src)
+  local buf = api.nvim_win_get_buf(win)
+  local orig = S.orig[buf]
+  if not orig then
+    return
+  end
+  local function source(w)
+    local saved = S.saved[w] and S.saved[w][buf]
+    if saved and next(saved) and api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == buf then
+      return saved
+    end
+  end
+  local from = src and source(src)
+  if not from then
+    for _, w in ipairs(vim.fn.win_findbuf(buf)) do
+      if w ~= win and w ~= focused then
+        from = source(w)
+        if from then
+          break
+        end
+      end
+    end
+  end
+  -- A preview can already have its own values. For inherited overrides, prefer
+  -- the source's snapshot and fall back to orig if that window has closed.
+  local copy = {}
+  for opt in pairs(from or orig) do
+    local cur = vim.wo[win][0][opt]
+    if not orig[opt] or cur ~= orig[opt].to then
+      copy[opt] = cur
+    elseif from then
+      copy[opt] = from[opt]
+    else
+      copy[opt] = orig[opt].from
+    end
+  end
+  S.saved[win] = { [buf] = copy }
+  return copy
+end
 
 ---@class slop.cloak.Drawing
 ---@field buf integer
@@ -574,27 +621,30 @@ local function on_win(_, win, buf)
   if not shown(buf, st) then
     return false
   end
+  if not S.saved[win] and S.orig[buf] then
+    inherit(win, focused)
+  end
   ---@cast st slop.cloak.BufState
   local tick = api.nvim_buf_get_changedtick(buf)
   local ts, vts, tabs = tabs_of(buf)
-  -- 'list' without "tab:" in 'listchars' draws a tab as ^I: two cells, wherever it is
+  -- 'list' without "tab:" in 'listchars' draws a tab as ^I (or <09> with 'display' containing uhex)
   local ctl = vim.wo[win].list and not ("," .. vim.wo[win].listchars):find(",tab:", 1, true)
   if ctl then
     tabs = tabs .. "|^I"
   end
   if st.tick ~= tick or st.tabs ~= tabs then
-    -- mask widths depend on the tab settings too (a wider tab must not reuse a narrower mask)
+    -- Both overlay text and persistent inline marks depend on the display widths.
     st.tick, st.tabs, st.ts, st.vts, st.ctl, st.rows, st.drawn = tick, tabs, ts, vts, ctl, {}, {}
   end
-  local conceal = render_mode() == "conceal" and vim.wo[win].conceallevel >= 1
+  local conceal = render_mode() == "conceal" and vim.wo[win].conceallevel == 2 and vim.wo[win].concealcursor == "nvic"
   local info = not conceal and vim.fn.getwininfo(win)[1]
   drawing[win] = {
     buf = buf,
     st = st,
     tick = tick,
     hl = (S.cfg and S.cfg.highlight_group) or "SlopCloakMask",
-    -- conceal marks need conceallevel >= 1; a window that got the buffer without BufWinEnter (fzf-lua swaps
-    -- preview buffers with eventignore, noautocmd floats) only gets it from schedule_win: draw overlays until then
+    -- Without 'concealcursor' the cursor line shows both inline text and the original. A noautocmd
+    -- preview only gets these options from schedule_win: draw overlays until then.
     conceal = conceal,
     -- overlays in a window that wraps (until schedule_win sets 'nowrap', or with `nowrap = false`): the width of
     -- its text area, beyond which a line needs one overlay per character
@@ -647,16 +697,18 @@ local function on_line(_, win, buf, row)
   if not line then
     return
   end
-  if d.conceal then
+  if render_mode() == "conceal" then
     local nsc = ns_conceal()
-    local rev = revealed_any(buf, row)
-    local key = d.tick .. (rev and "r" or "") .. line
+    -- Inline text is buffer-wide. Remove it on the fallback frame too, or it pushes the
+    -- original text past the end of the overlay in a new view of an already drawn buffer.
+    local inline = d.conceal and not revealed_any(buf, row)
+    local key = d.tick .. (inline and "" or "r") .. line
     if st.drawn[row] ~= key then
       st.drawn[row] = key
       for _, m in ipairs(api.nvim_buf_get_extmarks(buf, nsc, { row, 0 }, { row, -1 }, {})) do
         api.nvim_buf_del_extmark(buf, nsc, m[1])
       end
-      if not rev then
+      if inline then
         for _, s in ipairs(M.masked_spans(win, buf, row, line)) do
           pcall(api.nvim_buf_set_extmark, buf, nsc, row, s.col, {
             end_col = s.end_col,
@@ -670,7 +722,11 @@ local function on_line(_, win, buf, row)
         end
       end
     end
-  elseif not revealed(win, buf, row) then
+    if d.conceal then
+      return
+    end
+  end
+  if not revealed(win, buf, row) then
     local nso = ns()
     local spans = M.masked_spans(win, buf, row, line)
     -- a line that does not fit the window continues on the next screen row, where one overlay cannot follow
@@ -737,6 +793,18 @@ local function save_opt(win, buf, opt, val)
 end
 
 ---@param win integer
+---@param saved? table<string, any>
+local function restore_opts(win, saved)
+  for opt, val in pairs(saved or {}) do
+    pcall(function()
+      if vim.wo[win][0][opt] ~= val then
+        vim.wo[win][0][opt] = val
+      end
+    end)
+  end
+end
+
+---@param win integer
 ---@param entered? boolean  the window just got the buffer (BufWinEnter)
 local function apply_win(win, entered)
   local buf = api.nvim_win_get_buf(win)
@@ -759,30 +827,30 @@ local function apply_win(win, entered)
     end
     for opt, val in pairs(want) do
       local cur = vim.wo[win][0][opt]
-      if cur ~= val then
+      -- A pre-existing split can already have exactly the requested value. Only a
+      -- newly entered view without its own snapshot may have copied our override.
+      if entered and not saved and cur == val and orig[opt] and orig[opt].to == val then
+        save_opt(win, buf, opt, orig[opt].from)
+      else
         save_opt(win, buf, opt, cur)
+      end
+      if cur ~= val then
         S.orig[buf] = S.orig[buf] or {}
         S.orig[buf][opt] = { from = cur, to = val }
         vim.wo[win][0][opt] = val
-      elseif not (saved and saved[opt] ~= nil) and orig[opt] and orig[opt].to == val then
-        save_opt(win, buf, opt, orig[opt].from) -- copied from a cloaked window
       end
     end
   else
-    for opt, val in pairs(saved or {}) do
-      pcall(function()
-        vim.wo[win][0][opt] = val
-      end)
-    end
-    for opt, o in pairs(entered and orig or {}) do
-      if not (saved and saved[opt] ~= nil) and vim.wo[win][0][opt] == o.to then
+    restore_opts(win, saved)
+    for opt, o in pairs(entered and not saved and orig or {}) do
+      if vim.wo[win][0][opt] == o.to then
         pcall(function()
           vim.wo[win][0][opt] = o.from -- copied from a cloaked window, never saved here
         end)
       end
     end
-    if saved then
-      S.saved[win][buf] = nil
+    if saved and next(saved) then
+      S.saved[win][buf] = {} -- the user's own view, including changes while the display is off
     end
     if saved or entered then
       -- This window has the user's values again, and the next window to show the buffer copies them from here:
@@ -902,7 +970,17 @@ function M.refresh(buf)
       end
     end
   end
-  for _, win in ipairs(api.nvim_list_wins()) do
+  local wins = api.nvim_list_wins()
+  -- A :noautocmd split can be disabled or reconfigured before its first redraw.
+  -- Capture its source before restoring any of the other windows.
+  if next(S.orig) then
+    for _, win in ipairs(wins) do
+      if not S.saved[win] then
+        inherit(win, focused)
+      end
+    end
+  end
+  for _, win in ipairs(wins) do
     local b = api.nvim_win_get_buf(win)
     if buf == nil or b == buf then
       M.apply_win(win)
@@ -995,6 +1073,19 @@ function M.end_reveal(win, buf)
   end
 end
 
+-- Also check before drawing: a noautocmd window/buffer change skips the leave events.
+local function check_reveals()
+  for win, r in pairs(S.reveal) do
+    if
+      win ~= api.nvim_get_current_win()
+      or r.buf ~= api.nvim_get_current_buf()
+      or not revealed(win, r.buf, api.nvim_win_get_cursor(win)[1] - 1)
+    then
+      M.end_reveal(win)
+    end
+  end
+end
+
 --- Reveal `count` rows from the cursor in the current window until the cursor leaves them / the window /
 --- the buffer, or the text changes. No-op when the buffer is not cloaked or display is off.
 ---@param count? integer
@@ -1016,20 +1107,16 @@ function M.preview_line(count)
     group = group,
     buffer = buf,
     desc = "slop: cloak re-cloak previewed line",
-    callback = function()
-      local cw = api.nvim_get_current_win()
-      local crow = api.nvim_win_get_cursor(cw)[1] - 1
-      if cw ~= win or crow < r.srow or crow > r.erow then
-        M.end_reveal(win)
-      end
-    end,
+    callback = check_reveals,
   })
   r.ids[#r.ids + 1] = api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, {
     group = group,
     buffer = buf,
     desc = "slop: cloak re-cloak previewed line",
     callback = function()
-      M.end_reveal(win)
+      if api.nvim_get_current_win() == win then
+        M.end_reveal(win)
+      end
     end,
   })
   if st then
@@ -1072,12 +1159,78 @@ end
 ---@param rules_for fun(path: string): slop.cloak.Rule[]
 function M.start(cfg, rules_for)
   S.cfg, S.rules, S.active = cfg, rules_for, true
-  api.nvim_set_decoration_provider(ns(), { on_win = on_win, on_line = on_line })
+  focused, S.split_src = api.nvim_get_current_win(), nil
+  local secrets = require("slop.core.secrets")
+  local generation, display = secrets.generation(), has_display_providers()
+  -- nvim_open_win may keep its initial buffer without firing WinEnter or BufWinEnter.
+  -- Reapply once in that case, before even the first fold line is drawn.
+  local opening = {}
+  local function finish_copy(win)
+    local buf = opening[win]
+    opening[win] = nil
+    if buf and api.nvim_win_is_valid(win) and api.nvim_win_get_buf(win) == buf then
+      M.apply_win(win)
+    end
+  end
+  api.nvim_set_decoration_provider(ns(), {
+    on_start = function()
+      check_reveals()
+      -- Registration changes no buffer text. Invalidate persistent masks and repaint
+      -- unchanged rows too; a removed provider may leave no on_line work to do.
+      if generation ~= secrets.generation() then
+        local previous = display
+        generation, display = secrets.generation(), has_display_providers()
+        if previous or display then
+          M.invalidate()
+          api.nvim__redraw({ valid = false, flush = false })
+          vim.schedule(function()
+            if S.active then
+              M.refresh() -- restore window options and completion, including hidden buffers
+            end
+          end)
+        end
+      end
+      for win in pairs(opening) do
+        finish_copy(win)
+      end
+    end,
+    on_win = on_win,
+    on_line = on_line,
+  })
   local group = require("slop.core.util").augroup("cloak")
+  -- Neovim saves window options for a hidden buffer before BufWinLeave. Put the user's values
+  -- back before that snapshot: teardown can't reach it once no window shows the buffer.
+  local leaving
+  api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, {
+    group = group,
+    desc = "slop: cloak restore options before hiding a buffer",
+    callback = function(ev)
+      local win = api.nvim_get_current_win()
+      if ev.event == "BufLeave" then
+        local saved = S.saved[win] and S.saved[win][ev.buf]
+        if saved and next(saved) then
+          leaving = { win = win, buf = ev.buf, view = vim.fn.winsaveview() }
+          restore_opts(win, saved)
+          -- Neovim will remember this view's own options, even if they coincide with
+          -- another split's overrides. Don't infer a copy when it comes back.
+          S.saved[win][ev.buf] = {}
+        end
+      else
+        focused, S.split_src = nil, win
+        if leaving and leaving.win == win and leaving.buf == ev.buf then
+          -- Just switching focus: the window still displays the buffer. Restoring 'wrap' reset leftcol.
+          M.apply_win(win)
+          vim.fn.winrestview(leaving.view)
+          leaving = nil
+        end
+      end
+    end,
+  })
   api.nvim_create_autocmd("BufWinEnter", {
     group = group,
     desc = "slop: cloak window options",
     callback = function(ev)
+      leaving = nil
       local cur = api.nvim_get_current_win() -- the window the buffer entered
       for _, win in ipairs(vim.fn.win_findbuf(ev.buf)) do
         M.apply_win(win, win == cur)
@@ -1099,6 +1252,9 @@ function M.start(cfg, rules_for)
     callback = function(ev)
       S.bufs[ev.buf], S.bufs_key[ev.buf], S.completion[ev.buf], S.unlisted[ev.buf] = nil, nil, nil, nil
       S.orig[ev.buf] = nil
+      for _, bufs in pairs(S.saved) do
+        bufs[ev.buf] = nil
+      end
       require("slop.modules.cloak.patterns").forget(ev.buf)
     end,
   })
@@ -1124,12 +1280,23 @@ function M.start(cfg, rules_for)
       local w = tonumber(ev.match)
       if w then
         M.end_reveal(w)
-        S.saved[w], drawing[w] = nil, nil
+        if S.saved[w] and api.nvim_win_is_valid(w) then
+          restore_opts(w, S.saved[w][api.nvim_win_get_buf(w)])
+        end
+        S.saved[w], drawing[w], opening[w] = nil, nil, nil
       end
     end,
   })
   -- a split / float of a cloaked window inherits its local options, cloak's overrides included: give it the
   -- source's saved values too, or they would never be restored (WinNew runs with the new window current)
+  api.nvim_create_autocmd("WinEnter", {
+    group = group,
+    desc = "slop: cloak remember the source for tab splits and floats",
+    callback = function()
+      focused, S.split_src = api.nvim_get_current_win(), nil
+      finish_copy(focused)
+    end,
+  })
   api.nvim_create_autocmd("WinNewPre", {
     group = group,
     desc = "slop: cloak remember the split window",
@@ -1144,18 +1311,18 @@ function M.start(cfg, rules_for)
       local new, src = api.nvim_get_current_win(), S.split_src
       S.split_src = nil
       local buf = api.nvim_win_get_buf(new)
-      local from = src and S.saved[src] and S.saved[src][buf]
-      if not from then -- floats have no WinNewPre: any window showing the buffer
-        for w, bufs in pairs(S.saved) do
-          if w ~= new and bufs[buf] and api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == buf then
-            from = bufs[buf]
-            break
-          end
-        end
+      -- nvim_open_win skips WinNewPre for floats and splits of a non-current
+      -- window. Only the float copies the focused window in that case.
+      if not src and api.nvim_win_get_config(new).relative ~= "" then
+        src = focused
       end
-      if from then
-        S.saved[new] = S.saved[new] or {}
-        S.saved[new][buf] = vim.deepcopy(from)
+      local from = inherit(new, src)
+      if from and focused then
+        -- nvim_open_win creates a copy before WinLeave and may immediately replace
+        -- its buffer without BufLeave. Keep the overrides out of that hidden snapshot.
+        -- WinEnter or the first redraw will reapply them if the copy stays visible.
+        restore_opts(new, from)
+        opening[new] = buf
       end
     end,
   })

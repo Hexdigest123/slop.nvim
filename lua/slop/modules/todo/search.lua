@@ -100,6 +100,9 @@ end
 ---@param words table<string, slop.todo.Group>
 ---@param author? string
 local function add(out, path, lnum, line, words, author)
+  if lnum == 1 then
+    line = line:gsub("^\239\187\191", "") -- Neovim and rg strip the UTF-8 BOM; git grep and the Lua walk keep it.
+  end
   keywords.scan(line, words, function(start, after, word, group, who)
     if not author or author == who then
       out[#out + 1] = keywords.with_message({
@@ -438,7 +441,7 @@ local function walk(root, words, job, cb, author, changed)
         return files[i], "file"
       end
     else
-      iter = vim.fs.dir(root, {
+      iter = require("slop.core.project").entries(root, {
         depth = 64,
         skip = function(name)
           return not skipped(name)

@@ -91,6 +91,13 @@ describe("registry", function()
     assert.truthy(#registry.validate_spec(fake("log"), "log") > 0)
     errs = registry.validate_spec(fake("bad", { highlights = true }), "bad")
     assert.matches("spec.highlights must be a table", errs[1])
+    local greet = { mode = { "n", false }, desc = "greet", rhs = "X" }
+    errs = registry.validate_spec(fake("hello", { keymaps = { greet = greet } }), "hello")
+    assert.matches("needs mode", errs[1])
+    errs = registry.validate_spec(fake("hello", { keymaps = { greet = 1 } }), "hello")
+    assert.matches("must be a table", errs[1])
+    errs = registry.validate_spec(fake("bad", { keymaps = { { mode = "n", desc = "run", rhs = "X" } } }), "bad")
+    assert.matches("keymap name", errs[1])
   end)
 
   it("loads once and returns the api", function()
@@ -140,6 +147,28 @@ describe("registry", function()
     assert.truthy(registry.load("m"))
     registry.load("m")
     assert.are.same({ "svc:1", "module" }, order)
+  end)
+
+  it("never returns an uninitialized service after its setup failed", function()
+    local calls = 0
+    package.preload["slop.services.retry"] = function()
+      return {
+        name = "retry",
+        description = "test",
+        setup = function()
+          calls = calls + 1
+          if calls == 1 then
+            error("try again")
+          end
+        end,
+      }
+    end
+    assert.has_error(function()
+      registry.service("retry")
+    end, "try again")
+    assert.equal("retry", registry.service("retry").name)
+    registry.service("retry")
+    assert.equal(2, calls)
   end)
 
   it("marks modules with setup errors as failed without retrying", function()
@@ -423,6 +452,121 @@ return {
     assert.equal(2, ran.off)
   end)
 
+  it("withdraws a removed module's mapping before and after the first load", function()
+    local name, plug = "custom", "<Plug>(slop-custom-go)"
+    local spec = fake(name, {
+      manifest = { keys = { go = { mode = "n", desc = "go", lhs = false } } },
+      keymaps = { go = { mode = "n", desc = "go", rhs = function() end } },
+      teardown = function() end,
+    })
+    h.source_plugin()
+    for _, load in ipairs({ false, true }) do
+      config.setup({ modules = { custom = spec } })
+      if load then
+        assert.truthy(registry.load(name))
+      end
+      assert.not_equal("", vim.fn.maparg(plug, "n"))
+      config.setup({})
+      assert.equal("", vim.fn.maparg(plug, "n"))
+    end
+  end)
+
+  it("releases a disabled registration, keeping keys taken over by the user", function()
+    local plug = "<Plug>(slop-sample-go)"
+    local buf = vim.api.nvim_get_current_buf()
+    local spec = fake("sample", {
+      api = { version = 1 },
+      keymaps = {
+        go = { mode = "n", desc = "append", rhs = "AX<Esc>" },
+        local_key = { mode = "n", desc = "local", buffer = true, lhs = "<F3>", rhs = function() end },
+        mine = { mode = "n", desc = "mine", rhs = function() end },
+      },
+    })
+    config.setup({ modules = { sample = spec } })
+    assert.equal(1, registry.load("sample").version)
+    require("slop.core.keymaps").apply_buf("sample", buf)
+    assert.not_equal("", vim.fn.maparg("<F3>", "n"))
+    local other = "<Plug>(slop-sample-mine)"
+    vim.keymap.set("n", other, "gg")
+    registry.disable("sample")
+    config.setup({})
+    assert.is_false(registry.is_loaded("sample"))
+    assert.same({}, config.unknown_top())
+    assert.equal("", vim.fn.maparg(plug, "n"))
+    assert.equal("", vim.fn.maparg("<F3>", "n"))
+    assert.equal("gg", vim.fn.maparg(other, "n"))
+    config.setup({ modules = { sample = fake("sample", { api = { version = 2 } }) } })
+    assert.equal(2, registry.load("sample").version)
+  end)
+
+  it("keeps an unchanged vim.g registration but sees its replacement", function()
+    local starts = 0
+    local spec = fake("sample", {
+      api = { version = 1 },
+      setup = function()
+        starts = starts + 1
+      end,
+      teardown = function() end,
+    })
+    vim.g.slop = { modules = { sample = spec } }
+    assert.equal(1, registry.load("sample").version)
+    config.setup({})
+    assert.equal(1, registry.load("sample").version)
+    assert.equal(1, starts)
+    spec.api.version = 2
+    vim.g.slop = { modules = { sample = spec } }
+    config.setup({})
+    assert.equal(2, registry.load("sample").version)
+    assert.equal(2, starts)
+  end)
+
+  it("remembers a disabled vim.g registration until setup removes it", function()
+    vim.g.slop = { modules = { sample = fake("sample") } }
+    assert.truthy(registry.load("sample"))
+    registry.disable("sample")
+    vim.g.slop = nil
+    config.setup({})
+    assert.is_false(registry.is_loaded("sample"))
+    assert.same({}, config.unknown_top())
+  end)
+
+  it("disables and restores string mappings along with function mappings", function()
+    local plug = "<Plug>(slop-stringmap-go)"
+    config.setup({
+      modules = {
+        stringmap = fake("stringmap", {
+          keymaps = { go = { mode = "n", desc = "append", rhs = "AX<esc>" } },
+          teardown = function() end,
+        }),
+      },
+    })
+    vim.api.nvim_set_current_line("")
+    registry.load("stringmap")
+    h.feed(plug)
+    assert.equal("X", vim.api.nvim_get_current_line())
+    registry.disable("stringmap")
+    h.feed(plug)
+    assert.equal("X", vim.api.nvim_get_current_line())
+    registry.enable("stringmap")
+    h.feed(plug)
+    assert.equal("XX", vim.api.nvim_get_current_line())
+  end)
+
+  it("suspends a string mapping even if the next mode fails to install", function()
+    local plug = "<Plug>(slop-sample-go)"
+    local spec = fake("sample", {
+      keymaps = { go = { mode = { "n", "invalid" }, desc = "append", rhs = "AX<esc>" } },
+    })
+    config.setup({ modules = { sample = spec } })
+    assert.is_nil(registry.load("sample"))
+    assert.equal("failed", registry.status("sample"))
+    local before = vim.api.nvim_get_current_line()
+    h.feed(plug)
+    assert.equal(before, vim.api.nvim_get_current_line())
+    config.setup({})
+    assert.equal("", vim.fn.maparg(plug, "n"))
+  end)
+
   it("a failed setup: its keys report it (also :Slop), partial setup is undone, keys work once fixed", function()
     local notes, ran, broken, torn = {}, 0, true, false
     vim.notify = function(msg)
@@ -444,6 +588,7 @@ return {
       end,
       commands = { run = { default = true, impl = function() end } },
       keymaps = {
+        append = { mode = "n", desc = "append", rhs = "AX<Esc>" },
         go = {
           mode = "n",
           desc = "go",
@@ -457,6 +602,9 @@ return {
     assert.is_nil(registry.load("flaky"))
     assert.is_true(torn)
     assert.equal(0, #vim.api.nvim_get_autocmds({ event = "User", pattern = "SlopFlakyProbe" }))
+    local before = vim.api.nvim_get_current_line()
+    h.feed("<Plug>(slop-flaky-append)")
+    assert.equal(before, vim.api.nvim_get_current_line())
     h.feed("<Plug>(slop-flaky-go)")
     assert.equal(0, ran)
     assert.matches("'flaky' is unavailable %(failed to load: .*boom", notes[#notes])

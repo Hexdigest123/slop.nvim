@@ -104,12 +104,10 @@ end
 ---@param out string
 ---@return boolean
 local function numbers_kept(body, out)
-  for _, lit in ipairs(require("slop.modules.rest.vars").long_numbers(body)) do
-    if not out:find(lit, 1, true) then
-      return false
-    end
-  end
-  return true
+  -- Compare numeric tokens in order: the same digits may also occur inside a string.
+  local long_numbers = require("slop.modules.rest.vars").long_numbers
+  local literals = long_numbers(body)
+  return #literals == 0 or vim.deep_equal(literals, long_numbers(out))
 end
 
 --- Pretty-print `body` for `ft` asynchronously (jq / xmllint when available). cb(text) on the main loop.
@@ -329,7 +327,10 @@ function M.running(e)
   stop_formatters()
   current = e
   local buf = open()
-  require("slop.core.ui.scratch").set_winbar(buf, M.winbar(e))
+  if current == e then -- opening the window can itself replace the run
+    require("slop.core.ui.scratch").set_winbar(buf, M.winbar(e))
+    set_body(buf, {}) -- the previous response belongs to a different entry
+  end
 end
 
 --- The request shown as running will never finish (cancelled): say so in the winbar. Nothing is (re)opened.
@@ -338,7 +339,8 @@ function M.stopped(msg)
   if not (current and current.running) then
     return
   end
-  current = vim.tbl_extend("force", current, { running = false, err = msg })
+  -- Cancellation can arrive while running() is still opening the window.
+  current.running, current.err = false, msg
   local buf = require("slop.core.ui.scratch").find(M.NAME)
   if buf then
     require("slop.core.ui.scratch").set_winbar(buf, M.winbar(current))
@@ -368,7 +370,7 @@ function M.show(e, on_shown)
     return
   end
   local res = e.res
-  if M.is_binary(res.body, res.content_type) then
+  if res.body ~= "" and M.is_binary(res.body, res.content_type) then
     scratch.get(M.NAME, { filetype = "text" })
     set_body(buf, { ("(binary response: %s, %s)"):format(res.content_type or "?", M.human_size(#res.body)) })
     if on_shown then

@@ -19,8 +19,6 @@ local api = vim.api
 ---@field doc string[]                      existing doc comment / docstring lines (empty: none)
 ---@field docstring boolean                 python: the doc is a docstring inside the body
 
--- filetypes whose parser has another name, when nothing registered it
-local FT_LANG = { sh = "bash", zsh = "bash", javascriptreact = "javascript", typescriptreact = "tsx" }
 -- filetype of code embedded in another language, when vim.treesitter.language.get_filetypes() has no better name
 local LANG_FT = { tsx = "typescriptreact" }
 
@@ -61,6 +59,19 @@ local function last_row(node)
     return erow - 1
   end
   return erow
+end
+
+-- `#[inline] // detail` and `@Decorator() // detail` are a single header row.
+local function attribute(node, attrs)
+  if attrs[node:type()] then
+    return node
+  end
+  if next(attrs) and is_comment(node) then
+    local prev = node:prev_named_sibling()
+    if prev and attrs[prev:type()] and last_row(prev) == node:range() then
+      return prev
+    end
+  end
 end
 
 --- Node text name (field `name`), single line.
@@ -165,8 +176,9 @@ end
 local function probe(buf, tree, row, col)
   local l = line(buf, row)
   col = math.max(col, #indent_of(l))
-  if col >= #l and #l > 0 then
-    col = #l - 1
+  local last = l:sub(1, col + 1):match("^.*()%S") or #l
+  if col >= last and last > 0 then
+    col = last - 1 -- blanks after a block comment or decorator still belong to it
   end
   local ok, node = pcall(tree.named_node_for_range, tree, { row, col, row, col }, { ignore_injections = true })
   if not ok or not node then
@@ -174,16 +186,17 @@ local function probe(buf, tree, row, col)
   end
   local lang = require("slop.modules.doc.langs").langs[tree:lang()] or {}
   local attrs = lang.attrs or {}
-  -- inside an attribute (`#[derive(Debug)]`): its node on this row
-  while node and not is_comment(node) and not attrs[node:type()] and node:parent() and node:parent():range() == row do
+  -- A decorator's arguments, including comments, may be several rows below its opening line.
+  local comment
+  while node and not attrs[node:type()] do
+    if is_comment(node) then
+      comment = node -- outermost comment (lua: comment > comment_content)
+    end
     node = node:parent()
   end
-  if not node or not (is_comment(node) or attrs[node:type()]) then
+  node = node or (comment and (attribute(comment, attrs) or comment))
+  if not node then
     return row, col
-  end
-  -- inside the comment's text (lua: comment > comment_content): the comment node itself
-  while is_comment(node) and node:parent() and is_comment(node:parent()) do
-    node = node:parent()
   end
   if is_comment(node) then
     -- a comment after code (`int a(void); // first`) belongs to its line, not to the item below it: the cursor
@@ -199,7 +212,7 @@ local function probe(buf, tree, row, col)
     cur = nxt
     nxt = cur:next_named_sibling()
   end
-  if nxt and nxt:range() == last_row(cur) + 1 then
+  if nxt and nxt:range() <= last_row(cur) + 1 then
     local srow, scol = nxt:range()
     return srow, scol
   end
@@ -387,7 +400,7 @@ local function doc_above(node, buf, syntax)
   local prev = previous(node)
   while prev and is_comment(prev) do
     local srow, scol, erow, ecol = prev:range()
-    local attached = erow == top - 1 or (erow == top and ecol == 0 and erow > srow)
+    local attached = last_row(prev) == top - 1 -- Rust `///` nodes include their terminating newline
     local text = line(buf, srow)
     local own_line = scol == #indent_of(text) and (ecol == 0 or not line(buf, erow):sub(ecol + 1):find("%S"))
     -- a directive above the doc (`-- stylua: ignore`, `// clang-format off`, `//go:generate ...`) is no part of
@@ -395,10 +408,14 @@ local function doc_above(node, buf, syntax)
     if not attached or not own_line or matches({ text }, skip) or is_directive(prev, buf, syntax) then
       break
     end
+    local lines = api.nvim_buf_get_lines(buf, srow, top, false)
+    if syntax and syntax.detached and syntax.detached(lines) then
+      break
+    end
     run[#run + 1] = {
       row = srow,
       text = text,
-      license = matches(api.nvim_buf_get_lines(buf, srow, last_row(prev) + 1, false), langs.license),
+      license = matches(lines, langs.license),
     }
     top = srow
     prev = previous(prev)
@@ -411,8 +428,8 @@ local function doc_above(node, buf, syntax)
       local style = langs.doc_leader(c.text)
       local first = i -- nearest comment that still is license
       while first > 1 do
-        local below = langs.doc_leader(run[first - 1].text)
-        if below and below ~= style then
+        local below, block = langs.doc_leader(run[first - 1].text)
+        if below and (block or below ~= style) then
           break
         end
         first = first - 1
@@ -530,12 +547,9 @@ function M.find(buf, pos, kind)
     return nil, ("unknown kind %s (func, class or type)"):format(vim.inspect(kind))
   end
   local ft = vim.bo[buf].filetype
-  local ok, parser = pcall(vim.treesitter.get_parser, buf, nil, { error = false })
-  if (not ok or not parser) and FT_LANG[ft] then
-    ok, parser = pcall(vim.treesitter.get_parser, buf, FT_LANG[ft], { error = false })
-  end
-  if not ok or not parser then
-    return nil, ("no treesitter parser for filetype '%s'"):format(vim.bo[buf].filetype)
+  local parser = require("slop.core.ts").parser(buf)
+  if not parser then
+    return nil, ("no treesitter parser for filetype '%s'"):format(ft)
   end
   local row, col
   if pos then
@@ -590,8 +604,12 @@ function M.build(buf, node, anchor, kind, lname, lang, ft)
   local attrs = lang and lang.attrs or {}
   local prev = previous(first)
   -- attributes (`#[derive]`) and tool directives directly above belong to the item: the doc goes above them
-  while prev and (attrs[prev:type()] or is_directive(prev, buf, syntax)) and last_row(prev) >= first:range() - 1 do
-    first = prev
+  while prev and last_row(prev) >= first:range() - 1 do
+    local header = attribute(prev, attrs) or (is_directive(prev, buf, syntax) and prev)
+    if not header then
+      break
+    end
+    first = header
     prev = previous(first)
   end
   local srow = first:range()

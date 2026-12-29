@@ -231,7 +231,7 @@ function M.files(root)
   local out = {}
   local skip = { [".git"] = true, node_modules = true, vendor = true, target = true, dist = true, build = true }
   for name, kind in
-    vim.fs.dir(root, {
+    require("slop.core.project").entries(root, {
       depth = 8,
       skip = function(dir)
         return not skip[vim.fs.basename(dir)]

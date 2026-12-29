@@ -572,16 +572,17 @@ function M.fim(buf, row, col, opts)
 
   -- volatile context (15%): recent edits (most recent first) > ring
   local volatile = {}
-  local edit_kept = {}
+  parts.edits = ""
   if opts.recent_edits ~= false then
     local eb = edits_blocks(report, eligible)
     if #eb > 0 then
-      local intro = "These are recently edited files. Do not suggest code that has been deleted."
-      local outro = "End of recent edits"
-      local budget = share.volatile - #intro - #outro - 4 * #(cs or "")
+      -- Pack the actual lines sent. Each one gets its own comment delimiters.
+      local intro = block({ "These are recently edited files. Do not suggest code that has been deleted." })
+      local outro = block({ "End of recent edits" })
+      local budget = share.volatile - #intro - #outro - 2
       local blocks = {}
       for _, edit in ipairs(eb) do
-        blocks[#blocks + 1] = table.concat(edit.lines, "\n")
+        blocks[#blocks + 1] = block(edit.lines)
       end
       local kept = M.pack(blocks, math.max(0, budget), function(i)
         sources.add(report, "recent_edit", eb[i].buf)
@@ -589,14 +590,13 @@ function M.fim(buf, row, col, opts)
       if #kept > 0 then
         local lines = { intro }
         for i = #kept, 1, -1 do -- oldest first in the prompt
-          vim.list_extend(lines, vim.split(kept[i], "\n", { plain = true }))
+          lines[#lines + 1] = kept[i]
         end
         lines[#lines + 1] = outro
-        edit_kept = { block(lines) }
+        parts.edits = table.concat(lines, "\n")
       end
     end
   end
-  parts.edits = edit_kept[1] or ""
   local volatile_used = parts.edits ~= "" and (#parts.edits + 1) or 0
   if parts.edits ~= "" then
     volatile[#volatile + 1] = parts.edits
@@ -697,7 +697,7 @@ end
 local function walk(root)
   local out, t0 = {}, vim.uv.hrtime()
   for name, kind in
-    vim.fs.dir(root, {
+    require("slop.core.project").entries(root, {
       depth = 20,
       skip = function(dir)
         return not SKIP_DIRS[vim.fs.basename(dir)]

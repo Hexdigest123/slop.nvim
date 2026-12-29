@@ -4,6 +4,7 @@ local M = {}
 local api = vim.api
 local util = require("slop.core.util")
 local ns = util.ns("review")
+local prompt = util.ns("review.prompt")
 
 ---@class slop.review.Comment
 ---@field id integer
@@ -47,17 +48,21 @@ function M.highlight(c)
   return c.severity == "error" and "SlopReviewError" or c.severity == "warning" and "SlopReviewWarn" or "SlopReviewInfo"
 end
 
----@param c slop.review.Comment
-local function draw(c)
-  local line = c.text:match("^[^\n]*")
-  line = (c.fixing and "⋯ " or "● ") .. line:gsub("%c", " ") .. (#line < #c.text and " …" or "")
-  c.mark = api.nvim_buf_set_extmark(c.buf, ns, c.first - 1, 0, {
+local function anchor(c, namespace)
+  c.mark = api.nvim_buf_set_extmark(c.buf, namespace, c.first - 1, 0, {
     id = c.mark,
     end_row = c.last,
     end_col = 0,
     strict = false,
     invalidate = true,
   })
+end
+
+---@param c slop.review.Comment
+local function draw(c)
+  local line = c.text:match("^[^\n]*")
+  line = (c.fixing and "⋯ " or "● ") .. line:gsub("%c", " ") .. (#line < #c.text and " …" or "")
+  anchor(c, ns)
   c.shown = api.nvim_buf_set_extmark(c.buf, ns, c.first - 1, 0, {
     id = c.shown,
     end_row = c.last - 1,
@@ -86,7 +91,8 @@ local function find(have, want, around, near, lo, hi)
       i = i + 1
     end
     if not want[i] then
-      local same = (have[at - 1] == around[1] and 1 or 0) + (have[at + #want] == around[2] and 1 or 0)
+      -- read() represents the edges of the file by empty strings, too.
+      local same = ((have[at - 1] or "") == around[1] and 1 or 0) + ((have[at + #want] or "") == around[2] and 1 or 0)
       if not best or same > most or (same == most and math.abs(at - near) < math.abs(best - near)) then
         best, most = at, same
       end
@@ -95,8 +101,8 @@ local function find(have, want, around, near, lo, hi)
   return best
 end
 
---- Remember the text at a comment's lines.
----@param c slop.review.Comment
+--- Remember the text at a saved comment's or a draft's lines.
+---@param c {first: integer, last: integer, lines?: string[], around?: string[]}
 ---@param buf integer
 local function read(c, buf)
   local first, last = c.first - 1, c.last
@@ -105,25 +111,95 @@ local function read(c, buf)
   c.around = { before or "", api.nvim_buf_get_lines(buf, last, last + 1, false)[1] or "" }
 end
 
---- Attach a comment to the lines it was made for, whatever their indentation is now. If they are not there any more
---- it stays where it was.
+--- Find the lines again, whatever their indentation is now. If they are gone, stay where the comment was.
 ---@param c slop.review.Comment
----@param buf integer
+---@param have string[]        squeeze() of the file
 ---@param lo? integer        look in these lines only
 ---@param hi? integer
----@param squeezed? string[]  squeeze() of all lines, if there are more comments to place
-local function place(c, buf, lo, hi, squeezed)
-  local have = squeezed or squeeze(api.nvim_buf_get_lines(buf, 0, -1, false))
+---@param require_all? boolean  leave the comment alone unless all its lines are found
+---@return boolean
+local function locate(c, have, lo, hi, require_all)
   lo, hi = lo or 1, hi or #have
-  local want, around, size = squeeze(c.lines), squeeze(c.around), c.last - c.first
+  local want, around = squeeze(c.lines), squeeze(c.around)
   local first = find(have, want, around, c.first, lo, hi)
+  if require_all and not first then
+    return false
+  end
   if not first and #want > 1 and want[1] ~= "" then
     first = find(have, { want[1] }, around, c.first, lo, hi)
   end
   c.first = first or math.max(lo, math.min(c.first, hi))
-  c.last = math.min(c.first + size, first and #have or hi)
+  c.last = math.min(c.first + #want - 1, first and #have or hi)
+  return true
+end
+
+local function place(c, buf, squeezed)
+  if c.lines then
+    locate(c, squeezed or squeeze(api.nvim_buf_get_lines(buf, 0, -1, false)))
+  end
   c.buf, c.hidden = buf, nil
   read(c, buf)
+  draw(c)
+end
+
+--- A replacement in one edit inverts the mark. A later insertion at a deleted range does too, but its
+--- comment is already hidden and should wait for undo.
+local function follow(c, namespace, rejected)
+  local mark = api.nvim_buf_get_extmark_by_id(c.buf, namespace, c.mark, { details = true })
+  local row, stop = mark[1], mark[3] and mark[3].end_row
+  local count = api.nvim_buf_line_count(c.buf)
+  if not row or (not mark[3].invalid and (row >= count or stop > count)) then
+    -- Undoing :edit! can leave the marks from the reload beyond the end of the buffer.
+    return locate(c, squeeze(api.nvim_buf_get_lines(c.buf, 0, -1, false)), 1, count, namespace == prompt)
+  end
+  if rejected and row ~= stop then
+    -- Rejecting individual hunks reinserts their lines outside the surviving (or inverted) mark.
+    -- Restore a complete match overlapping that mark, never a duplicate elsewhere in the file.
+    local first, last = math.min(row, stop) + 1, math.max(row, stop)
+    local have = squeeze(api.nvim_buf_get_lines(c.buf, 0, -1, false))
+    if locate(c, have, math.max(1, first - #c.lines + 1), last, true) then
+      return true
+    end
+  end
+  if not mark[3].invalid then
+    c.first, c.last = row + 1, math.max(row + 1, stop)
+  elseif not c.hidden and row > stop then
+    if not table.concat(api.nvim_buf_get_lines(c.buf, stop, row, false)):find("%S") then
+      return false
+    end
+    -- A draft is only checked on submission. A deletion and a later insertion can look like a replacement.
+    return locate(c, squeeze(api.nvim_buf_get_lines(c.buf, 0, -1, false)), stop + 1, row, namespace == prompt)
+  else
+    return false
+  end
+  return true
+end
+
+--- Follow a selection just like a saved comment while its prompt is open.
+function M.track(buf, first, last)
+  local draft = { buf = buf, first = first, last = last }
+  read(draft, buf)
+  anchor(draft, prompt)
+  return function()
+    if util.buf_valid(buf) then
+      local found = follow(draft, prompt)
+      api.nvim_buf_del_extmark(buf, prompt, draft.mark)
+      if found then
+        return { draft.first, draft.last }
+      end
+    end
+  end
+end
+
+local function refresh(c, rejected)
+  if not follow(c, ns, rejected) then
+    c.hidden = true
+    return
+  end
+  c.hidden = nil
+  if not c.fixing then
+    read(c, c.buf) -- keep the original text until the edit preview is accepted or rejected
+  end
   draw(c)
 end
 
@@ -131,20 +207,8 @@ end
 ---@param buf integer
 function M.refresh(buf)
   for _, c in ipairs(comments) do
-    if c.buf == buf and c.mark and not c.fixing then
-      local mark = api.nvim_buf_get_extmark_by_id(buf, ns, c.mark, { details = true })
-      local row, stop = mark[1], mark[3] and mark[3].end_row
-      if not row then
-        place(c, buf)
-      elseif not mark[3].invalid then
-        c.first, c.last, c.hidden = row + 1, math.max(row + 1, stop), nil
-        read(c, buf)
-        draw(c)
-      elseif row > stop and table.concat(api.nvim_buf_get_lines(buf, stop, row, false)):find("%S") then
-        place(c, buf, stop + 1, row) -- all of its lines were replaced by these (a formatter, another plugin)
-      else
-        c.hidden = true
-      end
+    if c.buf == buf and c.mark then
+      refresh(c)
     end
   end
 end
@@ -154,9 +218,9 @@ end
 function M.load(buf)
   local path, squeezed = M.path(buf), nil
   for _, c in ipairs(path and comments or {}) do
-    if c.path == path and not c.fixing then
+    if c.path == path then
       squeezed = squeezed or squeeze(api.nvim_buf_get_lines(buf, 0, -1, false))
-      place(c, buf, nil, nil, squeezed)
+      place(c, buf, squeezed)
     end
   end
 end
@@ -170,9 +234,13 @@ function M.unload(buf)
       return true
     end
     c.buf, c.mark, c.shown = nil, nil, nil
+    if c.fixing then
+      c.hidden = nil -- the preview may be discarded by the reload
+    end
     return not c.hidden
   end, comments)
   api.nvim_buf_clear_namespace(buf, ns, 0, -1) -- `:edit!` keeps marks, at the old line numbers
+  api.nvim_buf_clear_namespace(buf, prompt, 0, -1) -- let follow() find a draft's text again, too
 end
 
 --- The buffer got another name.
@@ -189,17 +257,21 @@ end
 --- `lines` and `around` are needed if the file is not loaded, or if `first` and `last` count the lines of another
 --- version of it.
 ---@param new {path: string, first: integer, last: integer, text: string, lines?: string[], around?: string[], severity?: string, ai?: boolean}
+---@param disk? string[] current file contents for a finding in a closed file
 ---@return slop.review.Comment
-function M.add(new)
+function M.add(new, disk)
   last_id = last_id + 1
   local c = vim.tbl_extend("force", { id = last_id }, new) --[[@as slop.review.Comment]]
   comments[#comments + 1] = c
   local buf = loaded(c.path)
   if buf then
-    if not c.lines then
-      read(c, buf)
-    end
     place(c, buf)
+  elseif disk then
+    -- The same lines can now be a different occurrence, even at the original line number.
+    local around = { disk[c.first - 1] or "", disk[c.last + 1] or "" }
+    if not vim.deep_equal(around, c.around) or not vim.deep_equal(vim.list_slice(disk, c.first, c.last), c.lines) then
+      locate(c, squeeze(disk))
+    end
   end
   return c
 end
@@ -208,22 +280,23 @@ end
 ---@param text string
 function M.update(c, text)
   c.text = text
-  if c.buf and not c.hidden then
-    draw(c)
+  if c.buf and vim.tbl_contains(comments, c) then
+    refresh(c) -- the comment may have moved or been removed while the prompt was open
   end
 end
 
 --- An edit request took the comment on, or gave it back.
 ---@param c slop.review.Comment
 ---@param id integer?
-function M.set_fixing(c, id)
+---@param rejected? boolean
+function M.set_fixing(c, id, rejected)
   c.fixing = id
   if not c.buf or not api.nvim_buf_is_loaded(c.buf) then
     c.buf, c.mark, c.shown = nil, nil, nil
   elseif id then
     draw(c)
   else
-    place(c, c.buf)
+    refresh(c, rejected)
   end
 end
 

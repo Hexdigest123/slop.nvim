@@ -47,6 +47,7 @@ describe("color literals", function()
       ["rgb(0 128 32/50%)"] = "106040",
       ["hsl(0 0% 100% / 25%)"] = "587088",
     }, 0x204060)
+    check({ ["rgb(0 0 0 / 90%)"] = "1A1A1A" }, 0xffffff)
   end)
 
   it("wraps hue angles and converts HSL, HSV, HSB and HWB", function()
@@ -81,7 +82,7 @@ describe("color literals", function()
   end)
 
   it("skips HTML character references and hyphenated CSS IDs without losing adjacent colors", function()
-    assert.same({}, colors("&#169; &#8217; #add-button {} #fade-in {} #def-2 {}"))
+    assert.same({}, colors("&#169; &#8217; #add-button {} #fade-in {} #def-2 {} #add--primary {}"))
     assert.same({ { "#fff", "FFFFFF" }, { "#000", "000000" } }, colors("#fff-#000"))
   end)
 

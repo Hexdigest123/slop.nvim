@@ -28,7 +28,9 @@ end
 function M.over(base, alpha, r, g, b)
   local br, bg, bb = M.channels(base)
   local function byte(v, under)
-    return math.floor(clamp(v) * 255 * alpha + under * (1 - alpha) + 0.5)
+    -- Allow for floating-point error at half steps, e.g. 255 * (1 - 0.9) just below 25.5.
+    -- The sRGB transfer curve amplifies matrix roundoff near black by 12.92.
+    return math.floor(clamp(v) * 255 * alpha + under * (1 - alpha) + 0.5 + 1e-11)
   end
   return byte(r, br) * 65536 + byte(g, bg) * 256 + byte(b, bb)
 end
@@ -61,9 +63,9 @@ function M.rgb(space, r, g, b)
   elseif space == "display-p3" then
     r, g, b = linear(r), linear(g), linear(b)
     r, g, b =
-      1.22494018 * r - 0.22494018 * g,
-      -0.04205695 * r + 1.04205695 * g,
-      -0.01963755 * r - 0.07863605 * g + 1.09827360 * b
+      1.2249401762805598 * r - 0.22494017628055996 * g,
+      -0.04205695470968816 * r + 1.042056954709688 * g,
+      -0.019637554590334432 * r - 0.07863604555063189 * g + 1.0982736001409663 * b
   end
   return srgb(r), srgb(g), srgb(b)
 end
@@ -86,12 +88,14 @@ function M.lab(ok, l, a, b)
     return t > 6 / 29 and t ^ 3 or (116 * t - 16) * 27 / 24389
   end
   local f = (l * 100 + 16) / 116
-  local x, y, z = 0.964296 * inverse(f + a / 500), inverse(f), 0.825105 * inverse(f - b / 200)
+  local x, y, z = inverse(f + a / 500), inverse(f), inverse(f - b / 200)
+  -- Fold the D50 white point (x = .3457, y = .3585) into the matrix.
+  -- Each row sums to one so grays stay neutral when rounding at half steps.
   return M.rgb(
     "srgb-linear",
-    3.13413596 * x - 1.61738633 * y - 0.49066195 * z,
-    -0.97879550 * x + 1.91625457 * y + 0.03344273 * z,
-    0.07195538 * x - 0.22897683 * y + 1.40538606 * z
+    3.022233652294479 * x - 1.617385998018042 * y - 0.404847654276437 * z,
+    -0.9438482461515547 * x + 1.9162543773959884 * y + 0.027593868755566357 * z,
+    0.06938627393942091 * x - 0.22897675981518203 * y + 1.159590485875761 * z
   )
 end
 

@@ -165,19 +165,33 @@ end
 -- Neovim restores displaced boundaries on undo, even across several partial deletions.
 -- A replacement can shrink or invert the mark, so keep the calculated range in that case.
 local function tracked_range(buf, selection)
-  local range = selection.range or selection.deleted
-  local mark = range and util.mark_range(buf, selection_ns, selection.region)
-  if
-    mark
-    and (mark[1] < range[1] or (mark[1] == range[1] and mark[2] <= range[2]))
-    and (mark[3] > range[3] or (mark[3] == range[3] and mark[4] >= range[4]))
-  then
-    selection.range, selection.deleted = mark, nil
+  local range = selection.range
+  local mark = (range or selection.deleted) and util.mark_range(buf, selection_ns, selection.region)
+  if not mark then
+    return range
+  elseif not range then
+    -- Undo can restore a mark that was already shortened or invalid before
+    -- deletion. Reuse the wider calculated range only for the same mark.
+    local deleted = selection.deleted
+    selection.range = vim.deep_equal(mark, deleted.mark) and deleted.range or mark
+    selection.deleted = nil
+  else
+    -- One edge can be restored while the other still borders a replacement.
+    if mark[1] < range[1] or (mark[1] == range[1] and mark[2] < range[2]) then
+      range[1], range[2] = mark[1], mark[2]
+    end
+    if mark[3] > range[3] or (mark[3] == range[3] and mark[4] > range[4]) then
+      range[3], range[4] = mark[3], mark[4]
+    end
   end
-  return selection.range
+  return selection.range, mark
 end
 
-local function splice(buf, selections, row, col, old_rows, old_cols, old_bytes, new_rows, new_cols)
+local function splice(buf, selections, row, col, old_rows, old_cols, old_bytes, new_rows, new_cols, new_bytes)
+  -- :%delete leaves Neovim's single empty placeholder line behind.
+  if row == 0 and old_rows > 0 and new_rows == 1 and new_bytes == 1 and api.nvim_buf_line_count(buf) == 1 then
+    new_rows = 0
+  end
   local old_end, new_end = row + old_rows, row + new_rows
   local old_col = old_rows == 0 and col + old_cols or old_cols
   local new_col = new_rows == 0 and col + new_cols or new_cols
@@ -199,10 +213,7 @@ local function splice(buf, selections, row, col, old_rows, old_cols, old_bytes, 
       local first, left = move(r[1], r[2], false)
       local last, right = move(r[3], r[4], true)
       if first > last or (first == last and left >= right) then
-        -- Even deleting the whole buffer is a replacement (one empty line).
-        if vim.deep_equal(r, util.mark_range(buf, selection_ns, selection.region)) then
-          selection.deleted = r
-        end
+        selection.deleted = { range = r, mark = util.mark_range(buf, selection_ns, selection.region) }
         selection.range = nil
       else
         -- A join across an edge leaves that edge inside a line. Keep its byte
@@ -214,6 +225,15 @@ local function splice(buf, selections, row, col, old_rows, old_cols, old_bytes, 
       end
     end
   end
+end
+
+local function set_region(buf, id, range)
+  return api.nvim_buf_set_extmark(buf, selection_ns, range[1], range[2], {
+    id = id,
+    end_row = range[3],
+    end_col = range[4],
+    invalidate = true,
+  })
 end
 
 -- A new question and the last successful conversation can both track the same buffer.
@@ -228,14 +248,26 @@ local function watch(buf)
       selection.range, selection.deleted, selections[selection] = nil, nil, nil
     end
   end
+  -- A replacement may shorten or invalidate the mark. Give Neovim the
+  -- calculated boundaries to restore if the *next* edit is undone.
+  local function sync()
+    for selection in pairs(selections) do
+      local range, mark = tracked_range(buf, selection)
+      if range and not vim.deep_equal(range, mark) then
+        set_region(buf, selection.region, range)
+      end
+    end
+  end
   api.nvim_buf_attach(buf, false, {
-    on_bytes = function(_, _, _, row, col, _, old_rows, old_cols, old_bytes, new_rows, new_cols)
+    on_bytes = function(_, _, _, row, col, _, ...)
       if not next(selections) then
         watched[buf] = nil
         return true
       end
-      splice(buf, selections, row, col, old_rows, old_cols, old_bytes, new_rows, new_cols)
+      splice(buf, selections, row, col, ...)
     end,
+    on_lines = sync,
+    on_changedtick = sync, -- undo and redo finish moving marks after on_lines
     on_reload = invalidate,
     on_detach = function()
       invalidate()
@@ -258,12 +290,7 @@ function M.track_selection(origin, range)
       id = next_mark,
       invalidate = true,
     }),
-    region = api.nvim_buf_set_extmark(buf, selection_ns, r[1], r[2], {
-      id = next_mark - 1,
-      end_row = r[3],
-      end_col = r[4],
-      invalidate = true,
-    }),
+    region = set_region(buf, next_mark - 1, r),
     linewise = origin.linewise,
     range = r,
   }
@@ -276,11 +303,13 @@ function M.selection_range(origin)
   if not r or not util.buf_valid(buf) then
     return
   end
-  if origin.linewise then
+  -- Deleting the tail of a characterwise selection can put its exclusive
+  -- end just past EOF. Keep the last surviving line, including its text.
+  if origin.linewise or (r[4] == 0 and r[3] == api.nvim_buf_line_count(buf)) then
     local last = r[3] - (r[4] == 0 and 1 or 0)
     local text = api.nvim_buf_get_lines(buf, last, last + 1, false)[1]
     if text then
-      return { r[1], 0, last, #text }
+      return { r[1], origin.linewise and 0 or r[2], last, #text }
     end
   else
     return vim.list_slice(r)
@@ -354,7 +383,6 @@ function M.editor(job, range)
     local cursor = util.mark_range(buf, selection_ns, job.selection.cursor)
     if cursor then
       pos = { cursor[1] + 1, cursor[2] }
-      job.cursor = pos
     end
     local text
     text, truncated = selection_text(buf, range)
@@ -366,17 +394,23 @@ function M.editor(job, range)
       truncated and "\n[Selection truncated]" or ""
     )
   end
-  local row = pos[1] - 1
+  -- A deletion or reload may have removed the original cursor position.
+  local row = math.min(pos[1], api.nvim_buf_line_count(buf)) - 1
   local first = math.max(0, row - 12)
   local source = api.nvim_buf_get_lines(buf, first, row + 13, false)
   local safe, hidden = secrets.redact_lines(buf, source, first)
   local here = row - first + 1
+  local col = math.min(pos[2], math.max(0, #source[here] - 1))
+  if col > 0 then
+    col = col + vim.str_utf_start(source[here], col + 1)
+  end
+  job.cursor = { row + 1, col }
   if safe[here] and source[here] == safe[here] and rel then
     job.line = safe[here]
     job.tick = api.nvim_buf_get_changedtick(buf)
   end
-  local out = { ("Cursor: %s:%d:%d (%s)"):format(rel, row + 1, pos[2] + 1, vim.bo[buf].filetype) }
-  local parsed, scope = pcall(require("slop.core.ts").scope, buf, { row, pos[2] })
+  local out = { ("Cursor: %s:%d:%d (%s)"):format(rel, row + 1, col + 1, vim.bo[buf].filetype) }
+  local parsed, scope = pcall(require("slop.core.ts").scope, buf, { row, col })
   if parsed and scope then
     local header = secrets.redact_lines(buf, scope.header, scope.range[1])
     out[#out + 1] = ("Tree-sitter %s at %s:%d: %s"):format(

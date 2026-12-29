@@ -1,6 +1,7 @@
 --- Keep the execution context visible alongside the editable :! line.
 local api = vim.api
 local M = {}
+local group
 local hint
 local pending
 local restore
@@ -50,6 +51,10 @@ end
 
 function M.close()
   pending = nil
+  if group then
+    pcall(api.nvim_del_augroup_by_id, group)
+    group = nil
+  end
   if hint then
     hint:close()
     hint = nil
@@ -107,12 +112,13 @@ local function show(lines)
   for _, line in ipairs(lines) do
     width = math.max(width, vim.fn.strdisplaywidth(line))
   end
+  local height = #lines
   hint = require("slop.core.ui.float").open({
     title = #lines > 1 and "Review :! · warning" or "Review :!",
     row = 0,
     width = width,
     height = function()
-      return #lines
+      return height
     end,
     enter = false,
     focusable = false,
@@ -121,15 +127,23 @@ local function show(lines)
   })
   api.nvim_buf_set_lines(hint.buf, 0, -1, false, lines)
   vim.bo[hint.buf].modifiable = false
-  local rows = api.nvim_win_text_height(hint.win, {}).all
-  if rows > #lines then
-    hint:update({ height = rows })
+  -- The float's VimResized handler adjusts its width first, changing how many rows wrap.
+  local function fit()
+    if hint and hint:is_valid() then
+      local rows = api.nvim_win_text_height(hint.win, {}).all
+      if rows ~= height then
+        height = rows
+        hint:update()
+      end
+    end
   end
+  fit()
+  api.nvim_create_autocmd("VimResized", { group = group, callback = fit })
 end
 
 function M.open(command, root)
   M.close()
-  local group = require("slop.core.util").augroup("command", true)
+  group = require("slop.core.util").augroup("command", true)
   api.nvim_create_autocmd("CmdlineEnter", {
     group = group,
     pattern = ":",

@@ -76,8 +76,36 @@ end
 
 -- After an edit, clearing everything (ggdG to abort a commit) also removes Git's comments and
 -- scissors. Distinguish that from an untouched blank placeholder left by regeneration itself.
+local function empty_after_edit(p)
+  return p.only_trailers or (p.empty and (p.first_comment ~= nil or p.scissors ~= nil))
+end
+
 local function matches_after_edit(draft, p)
-  return (p.first_comment or p.scissors or not p.empty) and vim.deep_equal(p.message, draft.remaining)
+  if p.empty or p.only_trailers then
+    return empty_after_edit(p)
+  end
+  if vim.deep_equal(p.message, draft.remaining) then
+    return true
+  end
+  -- Allow corrected values in the retained trailer paragraph and changes to sign-offs.
+  -- A new "fix: ..." line is a message even though it has the shape of a trailer.
+  if #draft.remaining == 0 or vim.tbl_contains(p.message, "") then
+    return false
+  end
+  local function fields(lines)
+    local keys, signed = {}, false
+    for _, line in ipairs(lines) do
+      if git().parse_commit_buffer({ line }, { comment_char = p.comment_char, diff = false }).only_trailers then
+        signed = true
+      else
+        -- Compare the field order and indentation of folded values, preserving edits to their text.
+        keys[#keys + 1] = line:match("^([%w%-]+:)%s*%S") or line:match("^%s+") or line
+      end
+    end
+    return keys, signed
+  end
+  local keys, signed = fields(p.message)
+  return signed and vim.deep_equal(keys, (fields(draft.remaining)))
 end
 
 --- Nothing was written yet: no message, or only the sign-off trailers git put there (`git commit -s`).
@@ -250,10 +278,11 @@ local function restore_draft(st)
   if not unchanged then
     -- A BufWritePre hook (e.g. EditorConfig) can trim the verbose diff before we run. Check the
     -- whole message, including any text appended below the old prefix, before restoring anything.
-    if not matches_after_edit(draft, parse(buf, st.cc)) then
+    local p = parse(buf, st.cc)
+    if not matches_after_edit(draft, p) then
       return
     end
-    local current = api.nvim_buf_get_lines(buf, 0, count, false)
+    local current = api.nvim_buf_get_lines(buf, 0, math.max(count, p.trailers and p.trailers[1] or 0), false)
     if not vim.deep_equal(current, draft.cleared) then
       -- Comments or spacing in the cleared area changed too. Keep them and the trailers in place;
       -- only put back the missing subject and body, replacing at most the initial empty line.
@@ -270,6 +299,8 @@ local function restore_draft(st)
       count = current[1] == "" and 1 or 0
       if body[#body] == "" and current[count + 1] == "" then
         table.remove(body)
+      elseif p.trailers and body[#body] ~= "" and current[count + 1] ~= "" then
+        body[#body + 1] = "" -- a sign-off may have been added to a draft without trailers
       end
       lines = body
     end
@@ -315,16 +346,52 @@ local function check_stale(st)
   return true
 end
 
+-- Parse the final paragraph together with the trailers Git already put in the buffer.
+-- A generated "Refs: ..." belongs with an existing sign-off; a "fix: ..." subject doesn't.
+local function reply_trailers(lines, kept, cc)
+  if #kept == 0 or #lines == 0 then
+    return
+  end
+  local opts = { comment_char = cc, diff = false }
+  if not vim.tbl_contains(lines, "") then
+    -- A mixed block at the top wouldn't be recognised as trailers. Still check
+    -- for a reply consisting entirely of an echo or just sign-offs.
+    if vim.deep_equal(lines, kept) or git().parse_commit_buffer(lines, opts).only_trailers then
+      return 1
+    end
+    return
+  end
+  local combined = vim.list_extend(vim.list_slice(lines), kept)
+  local block = git().parse_commit_buffer(combined, opts).trailers
+  if block and block[1] <= #lines then
+    return block[1]
+  end
+end
+
 --- Where a suggestion goes in `buf`, and how many line breaks have to follow it: on the first empty line of the
 --- message area (line 1 in git's own layout, the line after a comment-only commit.template), else above line 1.
 --- Above a comment or a trailer it must end with a line break of its own: glued to the comment, that line would
 --- no longer start with the comment character and git would commit it as message text.
 ---@param buf integer
 ---@param cc string
+---@param lines string[]
 ---@return integer row, integer gap  row: 0-based
-local function anchor(buf, cc)
+local function anchor(buf, cc, lines)
   local p = parse(buf, cc)
   local trailer = p.trailers and p.trailers[1] or nil
+  local join = reply_trailers(lines, p.message, cc)
+  if not p.empty and not trailer then
+    -- Removing all leading blanks makes a mixed trailer paragraph look like a subject.
+    -- vacant() already checked that only the retained paragraph remains.
+    return 0, join and 1 or 2
+  end
+  if trailer and join then
+    -- Git only reads the last paragraph as trailers. Insert next to the retained ones.
+    if trailer > 1 and api.nvim_buf_get_lines(buf, trailer - 2, trailer - 1, false)[1] == "" then
+      return trailer - 2, 0
+    end
+    return trailer - 1, 1
+  end
   local blank = p.first_blank
   if blank then
     -- (an empty line below the first screen of a long template is no place to show something)
@@ -333,10 +400,17 @@ local function anchor(buf, cc)
       blank = nil
     end
   end
-  if blank then
-    return blank - 1, trailer == blank + 1 and 1 or 0 -- (a trailer block starts after an empty line)
+  local row, gap = blank and blank - 1 or 0, blank and 0 or 1
+  if trailer then
+    -- Git strips intervening comments. Only a remaining blank line separates the trailer paragraph.
+    for _, line in ipairs(api.nvim_buf_get_lines(buf, blank or 0, trailer - 1, false)) do
+      if not line:find("%S") then
+        return row, gap
+      end
+    end
+    gap = gap + 1
   end
-  return 0, trailer == 1 and 2 or 1
+  return row, gap
 end
 
 ---@param st slop.commit.State
@@ -347,7 +421,7 @@ end
 local function show(st, lines, loading, row, gap)
   local buf = st.buf
   if not row then
-    row, gap = anchor(buf, st.cc)
+    row, gap = anchor(buf, st.cc, lines)
   end
   st.shown, st.shown_loading = lines, loading
   local text = vim.deepcopy(lines)
@@ -386,7 +460,7 @@ local function reanchor(st)
   if not mine then
     return
   end
-  local row, gap = anchor(st.buf, st.cc)
+  local row, gap = anchor(st.buf, st.cc, st.shown)
   if g.row ~= row or g.col ~= 0 or #g.lines ~= #st.shown + gap then
     show(st, st.shown, st.shown_loading == true, row, gap)
   end
@@ -648,6 +722,38 @@ end
 
 -- Requests ---------------------------------------------------------------------------------------
 
+-- Keep a folded trailer together when matching an echoed entry from an amended message.
+local function trailer_entries(lines, first)
+  local entries = {}
+  for i = first, #lines do
+    if i > first and lines[i]:match("^%s") then
+      entries[#entries] = entries[#entries] .. "\n" .. lines[i]
+    else
+      entries[#entries + 1] = lines[i]
+    end
+  end
+  return entries
+end
+
+local function without_echoed_trailers(st, lines)
+  local kept = parse(st.buf, st.cc).message
+  local first = reply_trailers(lines, kept, st.cc)
+  if not first then
+    return lines
+  end
+  local existing = trailer_entries(kept, 1)
+  local out = vim.list_slice(lines, 1, first - 1)
+  for _, entry in ipairs(trailer_entries(lines, first)) do
+    if not vim.tbl_contains(existing, entry) then
+      vim.list_extend(out, vim.split(entry, "\n", { plain = true }))
+    end
+  end
+  if out[#out] == "" then
+    table.remove(out)
+  end
+  return out
+end
+
 local function request(st)
   local c = cfg()
   local ctx = st.ctx
@@ -658,8 +764,11 @@ local function request(st)
   st.status = "streaming"
   local parse_opts = { comment_char = ctx.comment_char, partial = true }
   local shown = false
+  local function streaming()
+    return seq == st.seq and st.status == "streaming"
+  end
   local function on_chunk(_, so_far, acc)
-    if seq ~= st.seq or check_stale(st) then
+    if not streaming() or check_stale(st) then
       return
     end
     local lines = prompt.parse_reply(so_far or acc, parse_opts)
@@ -692,7 +801,7 @@ local function request(st)
       end or nil,
       on_done = function(text, err)
         util().main(function()
-          if seq ~= st.seq then
+          if not streaming() then
             return
           end
           st.handle = nil
@@ -714,6 +823,7 @@ local function request(st)
             wrap = c.wrap,
             textwidth = ctx.textwidth,
           })
+          lines = without_echoed_trailers(st, lines)
           if #lines == 0 then
             fail(st, "the model returned an empty message")
             return
@@ -736,7 +846,7 @@ local function request(st)
     fail(st, handle)
     return
   end
-  if seq == st.seq and st.status == "streaming" then
+  if streaming() then
     st.handle = handle
   end
 end
@@ -763,7 +873,10 @@ function M.attach(buf, opts)
   if opts.auto ~= false and not require("slop.services.ai.backend").resolve("commit", cfg()).provider then
     return nil
   end
-  if not util().buf_valid(buf) or vim.bo[buf].buftype ~= "" or not vim.bo[buf].modifiable then
+  if not util().buf_valid(buf) or vim.bo[buf].filetype ~= "gitcommit" then
+    return nil
+  end
+  if vim.bo[buf].buftype ~= "" or not vim.bo[buf].modifiable then
     return nil
   end
   local kind = message_kind(buf)
@@ -836,14 +949,34 @@ function M.attach(buf, opts)
       end
     end,
   })
+  ids[5] = api.nvim_create_autocmd({ "BufFilePost", "FileType" }, {
+    group = group,
+    buffer = buf,
+    desc = "slop: commit: stop tracking a buffer that is no longer a commit message",
+    callback = function()
+      if vim.bo[buf].filetype ~= "gitcommit" or message_kind(buf) == "other" then
+        forget()
+        clear_ghost(st)
+        restore_draft(st)
+      end
+    end,
+  })
+  -- The initial Git lookup is part of automatic generation: dismissal or writing the
+  -- buffer while it runs must also prevent the subsequent provider request.
+  if opts.auto ~= false and cfg().auto and kind == "commit" then
+    st.status = "gathering"
+  end
   with_comment_char(st, function()
     if states[buf] ~= st then
       return
     end
     st.initial = git().parse_commit_buffer(lines, { comment_char = st.cc, diff = false }).message
-    if opts.auto ~= false and st.seq == 0 and cfg().auto and kind == "commit" and vacant(st, parse(buf, st.cc)) then
-      -- An external editor can't distinguish --allow-empty from a manually opened empty buffer.
-      M.generate(buf, { staged_only = true })
+    if st.seq == 0 and st.status == "gathering" then
+      st.status = "idle"
+      if cfg().auto and vacant(st, parse(buf, st.cc)) then
+        -- An external editor can't distinguish --allow-empty from a manually opened empty buffer.
+        M.generate(buf, { staged_only = true })
+      end
     end
   end)
   return st
@@ -899,6 +1032,7 @@ function M.preview(buf, opts)
   end
   if not st.cc and st.seq == 0 then
     cancel(st) -- the initial comment-character lookup must not trigger automatic generation
+    st.status = "idle"
   end
   with_comment_char(st, function()
     if states[buf] ~= st then
@@ -966,7 +1100,7 @@ function M.generate(buf, opts)
     with_comment_char(st, function()
       if states[buf] == st and st.seq == seq then
         st.status = "idle"
-        if api.nvim_buf_get_changedtick(buf) == tick then
+        if api.nvim_buf_get_changedtick(buf) == tick or empty_after_edit(parse(buf, st.cc)) then
           M.generate(buf, opts)
         end
       end
@@ -1079,7 +1213,7 @@ end
 function M.accept(buf)
   buf = resolve(buf)
   local st = shown(buf)
-  if not st or st.status == "streaming" then
+  if not st or st.status == "streaming" or not vim.bo[buf].modifiable then
     -- The final stop reason can still say the provider cut the message off.
     return false
   end

@@ -36,18 +36,31 @@ function M.stop()
   end
 end
 
-function M.current(buf)
+local function client_states(buf)
   local caps = package.loaded["vim.lsp._capability"]
   local states = caps and vim.tbl_get(caps, "all", "document_color", "active", buf, "client_state")
-  if type(states) ~= "table" or not vim.lsp.util.buf_versions then
-    M.clear(buf)
+  if type(states) == "table" and vim.lsp.util.buf_versions then
+    return states
+  end
+end
+
+local function stale(state, source)
+  return not state or state.hl_info ~= source.infos
+end
+
+function M.current(buf)
+  local states = client_states(buf)
+  if not states then
+    if buffers[buf] then
+      M.clear(buf)
+      api.nvim__redraw({ buf = buf, valid = false, flush = false })
+    end
     return
   end
   local sources = buffers[buf] or {}
-  buffers[buf] = sources
   local refresh = false
   for id, source in pairs(sources) do
-    if not states[id] or states[id].hl_info ~= source.infos then
+    if stale(states[id], source) then
       api.nvim_buf_clear_namespace(buf, source.ns, 0, -1)
       sources[id] = nil
       refresh = true
@@ -67,7 +80,41 @@ function M.current(buf)
     -- A function-style LSP renderer may set no marks, leaving all the window's lines marked valid.
     api.nvim__redraw({ buf = buf, valid = false, flush = false })
   end
+  buffers[buf] = next(sources) and sources or nil
   return sources
+end
+
+-- Detaching or resetting a custom style can leave every line valid, skipping on_win entirely.
+function M.prune()
+  for buf, sources in pairs(buffers) do
+    local states = client_states(buf)
+    for id, source in pairs(sources) do
+      if stale(states and states[id], source) then
+        if api.nvim_buf_is_loaded(buf) then
+          M.current(buf)
+        else
+          buffers[buf] = nil
+        end
+        break
+      end
+    end
+  end
+end
+
+-- Insertions at an anchor's edges stay outside the mark. Track adjoining identifier characters
+-- so extending #F00 to #F00FF0 releases the old range, while whitespace edits leave it intact.
+local function edge(line, pos)
+  local byte = line:byte(pos)
+  if byte and byte >= 128 then
+    -- On the left pos is the final byte, on the right it is the first.
+    local char = line:sub(pos + vim.str_utf_start(line, pos), pos + vim.str_utf_end(line, pos))
+    return vim.fn.charclass(char) > 1 and char or " "
+  end
+  return line:sub(pos, pos):match("[#%w_%-]") or " "
+end
+
+local function token(line, first, last)
+  return edge(line, first) .. line:sub(first + 1, last) .. edge(line, last + 1)
 end
 
 function M.each(sources, buf, row, line, emit)
@@ -84,7 +131,7 @@ function M.each(sources, buf, row, line, emit)
               invalidate = true,
               undo_restore = false,
             })
-            source.text[i] = line:sub(first + 1, last)
+            source.text[i] = token(line, first, last)
           end
         end
       end
@@ -93,7 +140,7 @@ function M.each(sources, buf, row, line, emit)
       -- no highlighting, so a changed or newly masked value can immediately lose its old color.
       for _, mark in ipairs(api.nvim_buf_get_extmarks(buf, source.ns, { row, 0 }, { row, -1 }, { details = true })) do
         local i, first, d = mark[1], mark[3], mark[4]
-        if not d.invalid and d.end_row == row and source.text[i] == line:sub(first + 1, d.end_col) then
+        if not d.invalid and d.end_row == row and source.text[i] == token(line, first, d.end_col) then
           emit(first, d.end_col, source.infos[i].lsp_info.color)
         end
       end

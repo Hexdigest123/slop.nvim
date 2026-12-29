@@ -1,5 +1,6 @@
 local h = require("helpers")
 local mock = require("services.ai.mock_server")
+local check = require("fuzz").check
 
 -- Integration tests: the real engine + ai service + context against a mock Codestral server.
 -- Insert mode: each test body runs inside an insert-mode mapping (<F12>) so nvim_get_mode() is "i" and vim.wait()
@@ -80,6 +81,16 @@ describe("complete module", function()
     local nc = #lines == 1 and c + #s or #lines[#lines]
     api.nvim_win_set_cursor(0, { nr + 1, nc })
     engine.sync(buf)
+  end
+
+  -- Drive callbacks between specific edits without depending on network timing.
+  local function capture_requests()
+    local requests = {}
+    require("slop.services.ai.backend").request = function(_, _, req)
+      requests[#requests + 1] = req
+      return { cancel = function() end }
+    end
+    return requests
   end
 
   --- run fn in insert mode (append at cursor); errors are re-raised after <Esc>
@@ -288,6 +299,59 @@ describe("complete module", function()
       assert.equal("hed()", text())
       assert.equal(1, #srv.requests)
     end)
+  end)
+
+  it("does not reuse cached indentation after changing the buffer's tab settings", function()
+    local reply = "\n\treturn 1\nend"
+    responses = { { reply }, { reply }, { reply } }
+    setup()
+    open({ "function f()" })
+    vim.bo[buf].tabstop = 4
+    vim.bo[buf].expandtab = true
+    insert(function()
+      assert(engine.trigger(buf, { manual = true }))
+      wait_ghost("\n    return 1\nend", true)
+      vim.bo[buf].tabstop = 2
+      assert(engine.trigger(buf, { manual = true }))
+      wait_ghost("\n  return 1\nend", true)
+      vim.bo[buf].expandtab = false
+      assert(engine.trigger(buf, { manual = true }))
+      wait_ghost(reply, true)
+    end)
+  end)
+
+  it("clearing the cache keeps the ghost but prevents outstanding replies from restoring old candidates", function()
+    setup()
+    local requests = capture_requests()
+    open({ "" })
+    insert(function()
+      check(18914, 20, function(rand, i)
+        local stage, n = rand(1, 4), #requests
+        local function clear_at(step)
+          if stage == step then
+            engine.clear_cache()
+          end
+        end
+        local before = "local v" .. i .. " = "
+        api.nvim_set_current_line(before)
+        api.nvim_win_set_cursor(0, { 1, #before })
+        assert(engine.trigger(buf, { manual = true }))
+        clear_at(1)
+        requests[n + 1].on_done({ "first()" })
+        clear_at(2)
+        assert(engine.next())
+        clear_at(3)
+        requests[n + 2].on_done({ "second()" })
+        clear_at(4)
+        assert.equal("second()", text())
+        assert(engine.trigger(buf, { manual = true }))
+        assert.equal(n + 3, #requests, "cache cleared at step " .. stage)
+        requests[n + 3].on_done({ "fresh()" })
+        assert(engine.trigger(buf, { manual = true }))
+        assert.equal(n + 3, #requests)
+        assert.equal("fresh()", text())
+      end)
+    end, "i")
   end)
 
   it("a timeout's partial is never cached, even if an alternative succeeds before retrying", function()
@@ -539,6 +603,57 @@ describe("complete module", function()
     assert.equal(2, #srv.requests)
   end)
 
+  it("cmp edits insert only the untyped multiline remainder, including on prefix cache hits", function()
+    setup({ complete = { frontend = "cmp", multiline = true } })
+    local requests = capture_requests()
+    local src = require("slop.modules.complete.cmp").source.new()
+    local words = { "🌍", "变量", "é", "ä🚲文" }
+    open({ "" })
+    vim.bo[buf].expandtab = true
+    insert(function()
+      check(960221, 36, function(rand, i)
+        local before, after = "v" .. i .. " = use(", rand(2) == 1 and ")" or ");"
+        local word, ts = words[rand(#words)], rand(2, 6)
+        vim.bo[buf].tabstop = ts
+        api.nvim_buf_set_lines(buf, 0, -1, false, { "header", before .. after, "tail" })
+        api.nvim_win_set_cursor(0, { 2, #before })
+        local ctx = { bufnr = buf, option = { reason = "manual" } }
+        local replies = {}
+        local function receive(res)
+          replies[#replies + 1] = res.items
+        end
+        src:complete({ context = ctx }, receive)
+        assert.equal(i, #requests)
+        local raw = 'join(\r\n\t"' .. word .. '",\r\n\tother\r\n)'
+        requests[i].on_done({ raw, raw .. after })
+        local want = raw:gsub("\r\n", "\n"):gsub("\t", (" "):rep(ts))
+        assert.equal(1, #replies[1])
+        assert.equal(want, replies[1][1].insertText)
+        local typed = "join(\n" .. (" "):rep(ts) .. '"' .. word
+        if rand(2) == 1 then
+          typed = typed .. '",\n' .. (" "):rep(rand(0, ts))
+        end
+        type_text(typed)
+        if rand(2) == 1 then
+          engine.reset(buf) -- serve the new cursor from the prefix cache
+        end
+        local row, col = unpack(api.nvim_win_get_cursor(0))
+        ctx.cursor_line = api.nvim_get_current_line()
+        if rand(2) == 1 then
+          ctx.cursor = { row = row, col = col + 1 }
+        end
+        src:complete({ context = ctx }, receive)
+        assert.equal(i, #requests)
+        assert.equal(2, #replies)
+        local edit = replies[2][1].textEdit
+        assert.equal(want:sub(#typed + 1), edit.newText)
+        vim.lsp.util.apply_text_edits({ edit }, buf, src:get_position_encoding_kind())
+        assert.same(vim.split("header\n" .. before .. want .. after .. "\ntail", "\n"), lines())
+        engine.reset(buf)
+      end)
+    end, "i")
+  end)
+
   it("manual cmp completion in both only reads the ghost; a switch to virtualtext retires the source", function()
     responses = { { "once()", delay = 30 } }
     local src, removed
@@ -647,6 +762,41 @@ describe("complete module", function()
       type_text("z")
       assert.equal("idle", engine.status(buf).state)
       vim.wait(40)
+    end)
+    assert.same({ {} }, replies)
+  end)
+
+  it("rejects a cmp edit at the old cursor even if the reply arrives before TextChangedI", function()
+    setup({ complete = { frontend = "cmp" } })
+    local src = require("slop.modules.complete.cmp").source.new()
+    local requests, replies = capture_requests(), {}
+    open({ "f()" })
+    api.nvim_win_set_cursor(0, { 1, 2 })
+    insert(function()
+      src:complete({ context = { bufnr = buf, option = { reason = "manual" } } }, function(res)
+        replies[#replies + 1] = res.items
+      end)
+      api.nvim_set_current_line("f(x)")
+      api.nvim_win_set_cursor(0, { 1, 3 })
+      requests[1].on_done({ "xyz" })
+      engine.sync(buf)
+    end, "i")
+    assert.same({ {} }, replies)
+  end)
+
+  it("settles cmp with no edit if a RequestFinished handler moved the cursor", function()
+    setup({ complete = { frontend = "cmp" } })
+    local requests, replies = capture_requests(), {}
+    local src = require("slop.modules.complete.cmp").source.new()
+    open({ "a = ", "b = " })
+    require("slop.core.events").on("complete", "RequestFinished", function()
+      api.nvim_win_set_cursor(0, { 2, 4 })
+    end)
+    insert(function()
+      src:complete({ context = { bufnr = buf, option = { reason = "manual" } } }, function(res)
+        replies[#replies + 1] = res.items
+      end)
+      requests[1].on_done({ "value()" })
     end)
     assert.same({ {} }, replies)
   end)
@@ -1103,6 +1253,58 @@ describe("complete module", function()
     end)
     assert.are.same({}, seen)
     assert.are.same({ "local x = 1", "return x" }, lines())
+  end)
+
+  it("keeps typed-through text across a temporarily hidden preview of the next line", function()
+    setup({ ai = { providers = { mock = { kind = "chat" } } } })
+    local requests = capture_requests()
+    open({ "" })
+    insert(function()
+      check(704429, 30, function(rand, i)
+        local indent, word = (" "):rep(rand(1, 4)), "fetch" .. i
+        local echo = rand(2) == 1 and indent or ""
+        local next_line = indent .. word .. "()"
+        api.nvim_buf_set_lines(buf, 0, -1, false, { indent, next_line })
+        api.nvim_win_set_cursor(0, { 1, #indent })
+        assert(engine.trigger(buf, { manual = true }))
+        local req = requests[i]
+        req.on_chunk(echo .. word, echo .. word)
+        assert.equal(word, text())
+        if rand(2) == 1 then
+          assert(engine.accept_word())
+        else
+          type_text(word:sub(1, rand(#word)))
+        end
+        local typed = api.nvim_get_current_line():sub(#indent + 1)
+        req.on_chunk("()", echo .. word .. "()")
+        assert.is_nil(text())
+        assert.same({}, engine.items(buf))
+        assert.equal("loading", engine.status(buf).state)
+        local outcome = rand(4)
+        if outcome == 1 then
+          req.on_done({ echo .. word .. "()" }) -- duplicate stays hidden if it really was final
+          assert.equal("idle", engine.status(buf).state)
+          assert.is_nil(text())
+          return
+        end
+        local diverged = outcome == 2
+        if diverged then
+          type_text("!")
+          assert.is_true(req.is_cancelled())
+        end
+        local final = word .. "().value"
+        req.on_chunk(".value", echo .. final)
+        req.on_done({ echo .. final })
+        if diverged then
+          assert.is_nil(text())
+          assert.is_false(engine.accept())
+        else
+          assert.equal(final:sub(#typed + 1), text())
+          assert(engine.accept())
+          assert.same({ indent .. final, next_line }, lines())
+        end
+      end)
+    end, "i")
   end)
 
   it("nothing is suggested in Replace mode; <Insert> from Insert mode takes the suggestion away", function()

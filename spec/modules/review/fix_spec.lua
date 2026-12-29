@@ -126,6 +126,7 @@ return M
     api.nvim_win_set_cursor(0, { 5, 0 })
     vim.cmd("Slop review fix")
     reply(1, "-- new\nfunction M.first(x)\n  return x.value\nend")
+    review.list() -- refresh the comments while the preview replaces their lines
     h.feed("gR")
     assert.equal(two, lines(buf) .. "\n")
     assert.same({ "5 ● say why" }, shown())
@@ -137,6 +138,88 @@ return M
     slop.edit.cancel("all")
     assert.same({ "5 ● say why" }, shown())
     assert.equal(1, #review.list())
+  end)
+
+  it("tracks a pending comment through edits and a reload before cancellation", function()
+    local buf = open("a.txt", "a\nb\nc\nd\n")
+    vim.cmd("4Slop review comment pending")
+    vim.cmd("4Slop review fix")
+    api.nvim_buf_set_lines(buf, 0, 2, false, {})
+    vim.cmd("Slop review next")
+    assert.equal(2, api.nvim_win_get_cursor(0)[1])
+    assert.same({ "2 ⋯ pending" }, shown())
+    vim.cmd("edit!")
+    assert.same({ "4 ⋯ pending" }, shown())
+    slop.edit.cancel("all")
+    assert.same({ "4 ● pending" }, shown())
+
+    vim.cmd("let &undolevels = &undolevels")
+    vim.cmd("4Slop review fix")
+    vim.cmd("4delete")
+    slop.edit.cancel("all")
+    assert.same({}, review.list())
+    vim.cmd("silent undo")
+    api.nvim_exec_autocmds("TextChanged", { buffer = buf })
+    assert.same({ "4 ● pending" }, shown())
+  end)
+
+  it("keeps a comment when a reload discards the preview that hid it", function()
+    open("a.txt", "a\nb\nc\n")
+    vim.cmd("2Slop review comment middle")
+    vim.cmd("2Slop review fix")
+    reply(1, "a\nc")
+    assert.same({}, review.list())
+    vim.cmd("edit!")
+    assert.same({ "2 ● middle" }, shown())
+  end)
+
+  it("restores the full comment range when rejecting a hunk that removed some or all of it", function()
+    local buf = open("a.txt", "start\n")
+    require("fuzz").check(71129, 16, function(rand, i)
+      local lines = {}
+      for row = 1, rand(3, 14) do
+        lines[row] = "line " .. row
+      end
+      api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      local first = rand(2, #lines)
+      local last = rand(first, #lines)
+      review.comment("keep", { lines = { first, last } })
+      review.fix(true)
+      local lo, hi = first, last
+      if rand(2) == 1 then
+        lo = rand(first, last)
+      else
+        hi = rand(first, last)
+      end
+      local preview = vim.list_slice(lines, 1, lo - 1)
+      vim.list_extend(preview, lines, hi + 1)
+      reply(i, table.concat(preview, "\n"))
+      review.list()
+      local diff = require("slop.core.ui.diff").list(buf)[1]
+      if rand(2) == 1 then
+        api.nvim_buf_set_lines(buf, 0, 0, true, { "above" })
+        table.insert(lines, 1, "above")
+        first, last = first + 1, last + 1
+        assert.is_true(diff:reject_all())
+      else
+        assert.is_true(diff:reject(1))
+      end
+      assert.same(lines, api.nvim_buf_get_lines(buf, 0, -1, true))
+      local c = review.list()[1]
+      assert.same({ first, last }, c and { c.first, c.last, c.fixing })
+      review.delete(true)
+    end)
+  end)
+
+  it("keeps a user's deletion when an unrelated preview is rejected", function()
+    local buf = open("a.txt", "a\nb\nc\nd\nb\n")
+    review.comment("first b", { lines = { 2, 2 } })
+    review.fix(true)
+    api.nvim_buf_set_lines(buf, 1, 2, true, {})
+    assert.same({}, review.list())
+    reply(1, "a\nc\nD\nb")
+    assert.is_true(require("slop.core.ui.diff").list(buf)[1]:reject(1))
+    assert.same({}, review.list())
   end)
 
   it("resolves all comments with one request per piece of code, in files that are not open, too", function()

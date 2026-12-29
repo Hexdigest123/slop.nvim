@@ -29,13 +29,14 @@ local FIND_CHUNK = 500 -- rows a jump parses at once
 ---@field commentstring string
 ---@field comments string
 ---@field ok boolean                                  drawn at all (buftype / filetype / size)
+---@field parsed? boolean                             treesitter was used for a comment check this tick
 ---@field base table<integer, slop.todo.Hit[]|false>  comment-checked keyword hits per row
 ---@field cont table<integer, {hit: slop.todo.Hit, col: integer, stop: integer}|false>  multiline continuations
 ---@field items table<integer, slop.todo.DrawItem[]>
 ---@field signed table<integer, integer>              row -> changedtick its sign was reconciled at
 ---@field wins table<integer, string>                 window -> "top:bot" its signs were queued for (this tick)
 ---@field queued table<integer, boolean>              rows whose sign update was queued when they were drawn (this tick)
----@field open table<integer, boolean>                heuristic: a block comment is open at the start of the row
+---@field blocks table<integer, table<integer, boolean|"closed">>  block type -> row -> opened, closed or neither
 
 local S = {
   cfg = nil, ---@type table?
@@ -43,7 +44,7 @@ local S = {
   enabled = true,
   active = false,
   bufs = {}, ---@type table<integer, slop.todo.BufState>
-  attached = {}, ---@type table<integer, boolean>  multiline redraw callbacks
+  attached = {}, ---@type table<integer, boolean>  context redraw callbacks
   parsers = {}, ---@type table<integer, string>  buffer -> filetype without a treesitter parser
   leaders = {}, ---@type table<integer, slop.todo.Leaders>  buffer -> comment leaders of the heuristic
   pending = {}, ---@type table<integer, table<integer, {[1]: integer, [2]: integer}>>  buf -> win -> rows to sign
@@ -77,8 +78,8 @@ local function parser_of(buf)
   if S.parsers[buf] == ft then
     return false
   end
-  local ok, parser = pcall(vim.treesitter.get_parser, buf, nil, { error = false })
-  if ok and parser then
+  local parser = require("slop.core.ts").parser(buf)
+  if parser then
     return parser
   end
   S.parsers[buf] = ft
@@ -195,45 +196,37 @@ end
 
 local LOOKBACK = 100 -- rows above a row searched for the line that opens its block comment
 
---- Does a block comment opened at the start of a line above reach the start of `row`? (Only at the start of a
---- line: "src/**/*.js" in a string has a "/*" too.) Remembered per row for the buffer's changedtick.
+--- Which block comment opened at the start of a line above reaches `row`? Cache each line's delimiter
+--- because each row has a different look-back limit.
 ---@param buf integer
 ---@param blocks slop.todo.Block[]
 ---@param row integer
----@return boolean
+---@return slop.todo.Block?
 local function block_open(buf, blocks, row)
-  local memo = M.buf_state(buf).open
-  local first = math.max(row - LOOKBACK, 0)
-  local walked, res = {}, false
-  local r = row
-  while r > first do
-    local known = memo[r]
-    if known ~= nil then
-      res = known
-      break
-    end
-    walked[#walked + 1] = r
-    local prev = api.nvim_buf_get_lines(buf, r - 1, r, false)[1] or ""
-    local verdict ---@type boolean?  nil: this line neither opens nor closes a block
-    for _, b in ipairs(blocks) do
-      local after = prev:match(b.first)
-      if after then
-        verdict = prev:find(b[2], after, true) == nil
+  local cache = M.buf_state(buf).blocks
+  local first, nearest = math.max(row - LOOKBACK, 0), nil
+  -- Each closer ends only its own kind of block. Once an opener is found,
+  -- only a nearer one can change the result.
+  for i, b in ipairs(blocks) do
+    local memo = cache[i] or {}
+    cache[i] = memo
+    for r = row - 1, first, -1 do
+      local mark = memo[r]
+      if mark == nil then
+        local prev = api.nvim_buf_get_lines(buf, r, r + 1, false)[1] or ""
+        local after = prev:match(b.first)
+        mark = prev:find(b[2], after or 1, true) and "closed" or after ~= nil
+        memo[r] = mark
+      end
+      if mark then
+        if mark ~= "closed" then
+          nearest, first = b, r + 1
+        end
         break
-      elseif prev:find(b[2], 1, true) then
-        verdict = false
       end
     end
-    if verdict ~= nil then
-      res = verdict
-      break
-    end
-    r = r - 1
   end
-  for _, w in ipairs(walked) do
-    memo[w] = res
-  end
-  return res
+  return nearest
 end
 
 --- Heuristic for text no parser tells comments from: a block comment is open at `col` (started on this line, or
@@ -250,47 +243,53 @@ function M.heuristic(buf, line, col, row)
     return false
   end
   local before = line:sub(1, col)
-  local function clipped(b)
-    local e = line:find(b[2], col + 1, true)
-    return true, e and e - 1 or nil
-  end
-  for _, b in ipairs(L.blocks) do
-    local last, init = nil, 1
-    while true do
-      local s, e = before:find(b[1], init, true)
-      if not s then
+  local block = row and #L.blocks > 0 and block_open(buf, L.blocks, row) or nil
+  if not block then
+    for _, b in ipairs(L.blocks) do
+      if b.mid and before:match(b.mid) then
+        block = b
         break
       end
-      -- (not inside a word or a path: the glob "src/**/*.js" has a "/*" too)
-      if s == 1 or not before:sub(s - 1, s - 1):find("[%w_%*/\\%.%-]") then
-        last = e
+    end
+  end
+  -- Read delimiters in order. A line leader inside a block (e.g. https://)
+  -- cannot turn code after the block back into a comment.
+  local pos = 1
+  while true do
+    if block then
+      local s, e = line:find(block[2], pos, true)
+      if not s or s > col then
+        return true, s and s - 1 or nil
       end
-      init = e + 1
+      pos, block = e + 1, nil
     end
-    -- the last block opened before the keyword is not closed before it
-    if last and not before:find(b[2], last + 1, true) then
-      return clipped(b)
-    end
-  end
-  for _, l in ipairs(L.lines) do
-    if before:find(l, 1, true) then
-      return true
-    end
-  end
-  for _, b in ipairs(L.blocks) do
-    if b.mid and before:match(b.mid) then
-      return clipped(b)
-    end
-  end
-  if row and #L.blocks > 0 and block_open(buf, L.blocks, row) then
+    local start
     for _, b in ipairs(L.blocks) do
-      if before:find(b[2], 1, true) then
-        return false -- closed on this line, before the keyword
+      local init = pos
+      while true do
+        local s, e = before:find(b[1], init, true)
+        if not s or (start and s >= start) then
+          break
+        end
+        -- Ignore an opener inside a word or path (the glob "src/**/*.js" contains "/*").
+        if s == pos or not before:sub(s - 1, s - 1):find("[%w_%*/\\%.%-]") then
+          start, block = s, b
+          break
+        end
+        init = e + 1
       end
     end
-    return clipped(L.blocks[1])
+    for _, l in ipairs(L.lines) do
+      local s = before:find(l, pos, true)
+      if s and (not start or s < start) then
+        return true
+      end
+    end
+    if not block then
+      return false
+    end
+    pos = start + #block[1]
   end
-  return false
 end
 
 local commented = {} ---@type table<string, boolean>  language -> its grammar has comment nodes
@@ -419,7 +418,8 @@ function M.buf_state(buf)
   if st and st.tick == tick and not changed then
     return st
   end
-  if changed then
+  local ok = attachable(buf, bt, ft)
+  if changed or (st and st.ok ~= ok) then
     S.parsers[buf], S.leaders[buf] = nil, nil
     -- This may run during a partial redraw. Refresh untouched rows outside the decoration provider.
     vim.schedule(function()
@@ -428,7 +428,6 @@ function M.buf_state(buf)
       end
     end)
   end
-  local ok = attachable(buf, bt, ft)
   st = {
     tick = tick,
     buftype = bt,
@@ -443,7 +442,7 @@ function M.buf_state(buf)
     signed = st and (not changed or not ok) and st.signed or {},
     wins = {},
     queued = {},
-    open = {},
+    blocks = {},
   }
   S.bufs[buf] = st
   return st
@@ -462,15 +461,16 @@ local function base(st, ctx, row, line)
   end
   b = false
   if #line <= (hlcfg().max_line_len or 400) then
-    local hits = {}
-    for _, m in ipairs(require("slop.modules.todo.keywords").match(line, S.kw.by_word)) do
+    local hits = require("slop.modules.todo.keywords").match(line, S.kw.by_word, function(m)
       local ok, stop = comment_at(ctx, row, m.col, line)
-      if ok then
-        ---@cast m slop.todo.Hit
-        m.stop = math.max(stop or #line, m.end_col)
-        hits[#hits + 1] = m
+      if not ok or (stop and m.end_col > stop) then
+        return false -- a call in code can enclose a real todo, or supply a missing ")" across a block end
       end
-    end
+      ---@cast m slop.todo.Hit
+      m.stop = stop or #line
+      return true
+    end)
+    st.parsed = st.parsed or ctx.parsed
     b = #hits > 0 and hits or false
   end
   if ctx.parsed ~= false and ctx.expanded ~= false then
@@ -483,13 +483,37 @@ end
 --- blanks before `col`, and text indented past it.
 ---@param line string
 ---@param col integer
+---@param L? slop.todo.Leaders
+---@param fallback? string
 ---@return integer?  0-based start of the text
-local function continues(line, col)
-  if #line <= col or line:sub(1, col):find("%w") then
+local function continues(line, col, L, fallback)
+  local first = line:find("%S")
+  if #line <= col or not first then
     return nil
   end
-  local s = line:find("%S", col + 1)
-  if not s or s == col + 1 then
+  -- Strip the actual leader, including alphabetic ones like REM. It can start past
+  -- the keyword's column, and punctuation immediately after it is already text.
+  local after = first
+  if L then
+    for _, l in ipairs(L.lines) do
+      if line:sub(first, first + #l - 1) == l then
+        after = math.max(after, first + #l)
+      end
+    end
+    for _, b in ipairs(L.blocks) do
+      if line:sub(first, first + #b[2] - 1) == b[2] then
+        return nil
+      end
+      -- A middle leader alone (" *") also counts as a blank comment line.
+      local start = line:match(b.first) or (b.mid and (line .. " "):match(b.mid .. "()"))
+      after = math.max(after, start or 0)
+    end
+  end
+  if after == first and fallback and line:sub(first, first + #fallback - 1) == fallback then
+    after = first + #fallback
+  end
+  local s = line:find("%S", after)
+  if not s or s <= col + 1 then
     return nil
   end
   return s - 1
@@ -519,9 +543,13 @@ local function continuation(st, ctx, row, get)
         local hit = b[#b]
         if hit.stop >= #l then
           c = { hit = hit }
+          -- Injected languages and buffers without 'commentstring' can repeat
+          -- the keyword line's punctuation leader (e.g. a Vim comment in Lua).
+          local L = leaders(ctx.buf)
+          local fallback = l:sub(1, hit.col):match("^%s*(%p+)%s*$")
           for rr = r + 1, row do
             local line = get(rr)
-            local s = continues(line, hit.col)
+            local s = continues(line, hit.col, L, fallback)
             local ok, stop = false, nil
             if s then
               ok, stop = comment_at(ctx, rr, s, line)
@@ -543,25 +571,18 @@ local function continuation(st, ctx, row, get)
   return c
 end
 
---- The "wide" badge: one character more on each side of s..e (0-based, end exclusive). A whole character (a
---- highlight that starts inside a multibyte one is drawn from the next), and never a tab: it is drawn up to 'tabstop'
---- cells wide.
+--- Start of a "wide" badge: include the previous whole character, except for a tab.
 ---@param line string
 ---@param s integer
----@param e integer
----@param limit integer  the badge ends here at the latest
----@return integer, integer
-local function widen(line, s, e, limit)
+---@return integer
+local function wide_start(line, s)
   if s > 0 then
     local from = s - 1 + vim.str_utf_start(line, s) -- first byte of the character before the keyword
     if line:sub(from + 1, s) ~= "\t" then
-      s = from
+      return from
     end
   end
-  if e < #line and line:sub(e + 1, e + 1) ~= "\t" then
-    e = math.min(e + 1 + vim.str_utf_end(line, e + 1), limit)
-  end
-  return s, e
+  return s
 end
 
 --- Draw items of a row (keyword badges, comment text, continuation text).
@@ -580,20 +601,27 @@ local function row_items(st, ctx, row, get)
   local hc = hlcfg()
   local b = base(st, ctx, row, line)
   if b then
+    local wide = hc.keyword == "wide"
+    local kstart = wide and wide_start(line, b[1].col) or b[1].col
     for i, hit in ipairs(b) do
       local g = hit.group
-      local limit = b[i + 1] and math.min(b[i + 1].col, hit.stop) or hit.stop
-      local kstart, kend = hit.col, hit.end_col
-      if hc.keyword == "wide" then
-        kstart, kend = widen(line, kstart, kend, limit)
+      local next_start = b[i + 1] and b[i + 1].col or #line
+      if wide and b[i + 1] then
+        -- Give a shared separator to the next badge, but never the ":" or ")" of this one.
+        next_start = math.max(hit.end_col, wide_start(line, next_start))
+      end
+      local limit, kend = math.min(next_start, hit.stop), hit.end_col
+      if wide and kend < limit and line:sub(kend + 1, kend + 1) ~= "\t" then
+        kend = math.min(kend + 1 + vim.str_utf_end(line, kend + 1), limit)
       end
       if hc.keyword then
-        local badge = hc.keyword == "wide" or hc.keyword == "bg"
+        local badge = wide or hc.keyword == "bg"
         items[#items + 1] = { col = kstart, end_col = kend, hl = g.hl, badge = badge }
       end
       if hc.after == "fg" and limit > kend then
         items[#items + 1] = { col = kend, end_col = limit, hl = g.hl_text, badge = false }
       end
+      kstart = next_start
     end
   else
     local c = continuation(st, ctx, row, get)
@@ -768,20 +796,31 @@ end
 ---@type table<integer, {st: slop.todo.BufState, ctx: slop.todo.Ctx, get: fun(row: integer): string, signs: boolean}>
 local drawing = {} -- window -> what on_line draws from, for the current redraw
 
---- Changing a keyword or breaking the continuation chain only dirties the edited row in Neovim.
+--- Changing a keyword, a block delimiter or a continuation only dirties the edited row in Neovim.
 --- Include the following context in the same redraw, even when signs and syntax highlighting are off.
-local function watch_continuations(buf)
+local function watch_context(buf)
   if S.attached[buf] then
     return
   end
   S.attached[buf] = api.nvim_buf_attach(buf, false, {
     on_lines = function(_, _, _, _, _, last)
-      local hc = hlcfg()
-      if not S.active or not S.enabled or not hc.multiline or not hc.after or not (S.bufs[buf] or {}).ok then
+      local st = S.bufs[buf]
+      if not S.active or not S.enabled or not st or not st.ok then
         S.attached[buf] = nil
         return true
       end
-      local stop = math.min(api.nvim_buf_line_count(buf), last + hc.multiline_context)
+      if st.parsed and not vim.treesitter.highlighter.active[buf] then
+        -- A parser edit can change distant comments. Normally the treesitter highlighter redraws those rows.
+        api.nvim__redraw({ buf = buf, valid = false, flush = false })
+        return
+      end
+      local hc = hlcfg()
+      local context = hc.multiline and hc.after and hc.multiline_context or 0
+      local L = S.leaders[buf]
+      if hc.comments_only and L and #L.blocks > 0 then
+        context = context + LOOKBACK
+      end
+      local stop = math.min(api.nvim_buf_line_count(buf), last + context)
       if stop > last then
         api.nvim__redraw({ buf = buf, range = { last, stop }, flush = false })
       end
@@ -817,8 +856,8 @@ local function on_win(_, win, buf, top, bot)
   if S.cfg.signs then
     schedule_signs(win, buf, st, top, bot)
   end
-  if hlcfg().multiline and hlcfg().after then
-    watch_continuations(buf)
+  if hlcfg().comments_only or (hlcfg().multiline and hlcfg().after) then
+    watch_context(buf)
   end
   -- on_line: only the rows Neovim draws (top..bot spans closed folds, e.g. 100k rows after `zM`)
   return true

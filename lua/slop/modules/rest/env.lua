@@ -16,8 +16,8 @@ function M.decode(path)
   if not text then
     return nil, err
   end
-  local ok, data =
-    pcall(require("slop.modules.rest.vars").json_decode, text, { luanil = { object = true, array = true } })
+  -- Keep JSON nulls, including trailing array elements, for interpolation.
+  local ok, data = pcall(require("slop.modules.rest.vars").json_decode, text)
   if not ok then
     return nil, "invalid json in " .. path .. ": " .. tostring(data)
   end
@@ -46,8 +46,9 @@ end
 ---@return string[]
 local function chain(dir, root)
   local out = {}
-  local cur = vim.fs.normalize(dir)
-  root = vim.fs.normalize(root)
+  dir = vim.fs.normalize(dir, { expand_env = false })
+  local cur = dir
+  root = vim.fs.normalize(root, { expand_env = false })
   while true do
     table.insert(out, 1, cur)
     if cur == root then
@@ -55,7 +56,7 @@ local function chain(dir, root)
     end
     local parent = vim.fs.dirname(cur)
     if parent == cur or not vim.startswith(cur, root) then
-      return { vim.fs.normalize(dir) }
+      return { dir }
     end
     cur = parent
   end

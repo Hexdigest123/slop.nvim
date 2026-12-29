@@ -68,6 +68,19 @@ describe("core.git", function()
       assert.equal(dir, git.root(dir .. "/src"))
     end)
 
+    it("keeps literal directory names in Git paths and pending commit indexes", function()
+      local dir = h.tmpdir("git") .. "/$HOME"
+      vim.fn.mkdir(dir, "p")
+      sh(dir, { "init", "-q" })
+      local gd = dir .. "/.git"
+      local msg = gd .. "/COMMIT_EDITMSG"
+      h.write(msg, "example\n")
+      h.write(gd .. "/next-index-12.lock", "placeholder")
+      assert.equal(dir, git.root(msg))
+      assert.equal(gd, git.git_dir(msg))
+      assert.equal(gd .. "/next-index-12.lock", git.commit_index(dir))
+    end)
+
     it("handles buffers, b:git_dir (fugitive) and fugitive:// names", function()
       local dir = repo()
       local other = h.tmpdir("plain")
@@ -186,6 +199,16 @@ describe("core.git", function()
       assert.matches("diff %-%-git a/a%.txt b/a%.txt", diff)
       assert.matches("\n%+two\n", diff)
       assert.falsy(diff:find("b.txt", 1, true))
+    end)
+
+    it("preserves the context sign on blank lines regardless of diff.suppressBlankEmpty", function()
+      commit(dir, "a.txt", "one\n\nthree\n", "feat: blank line")
+      sh(dir, { "config", "diff.suppressBlankEmpty", "true" })
+      h.write(dir .. "/a.txt", "one\n\nnew\n")
+      sh(dir, { "add", "a.txt" })
+      local diff, err = await(git.staged_diff, { cwd = dir })
+      assert.is_nil(err)
+      assert.matches("\n one\n \n%-three\n%+new\n", diff)
     end)
 
     it("overrides custom source and destination prefixes that look like subdirectories", function()

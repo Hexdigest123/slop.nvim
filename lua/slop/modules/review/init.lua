@@ -28,8 +28,12 @@ local function lines(cmd)
   if cmd and cmd.range and cmd.range > 0 then
     return cmd.line1, cmd.line2, true
   end
+  local exclusive = vim.fn.mode() == "v" and vim.o.selection == "exclusive"
   local range = require("slop.core.util").take_visual_region(api.nvim_get_current_buf())
   if range then
+    if exclusive and range[4] == 0 and range[3] > range[1] then
+      return range[1] + 1, range[3], true -- ends at the start of the next line
+    end
     return range[1] + 1, range[3] + 1, true
   end
   local row = api.nvim_win_get_cursor(0)[1]
@@ -51,7 +55,7 @@ function M.comment(text, opts, cmd)
     return
   end
   opts = opts or {}
-  local buf = opts.buf or api.nvim_get_current_buf()
+  local buf = opts.buf and opts.buf ~= 0 and opts.buf or api.nvim_get_current_buf()
   local path = comments().path(buf)
   if not path then
     return notify("comments go on files: open the file itself (in a diff, its current version)")
@@ -69,18 +73,11 @@ function M.comment(text, opts, cmd)
   if text and text:find("%S") then
     return comments().add({ path = path, first = first, last = last, text = vim.trim(text) }).id
   end
-  local util, ns = require("slop.core.util"), require("slop.core.util").ns("review.prompt")
   local old = not chosen and comments().list(buf, first, last)[1] or nil
   if old then
     first, last = old.first, old.last
   end
-  -- the lines can move while the prompt is open: an edit comes in, a formatter runs
-  local mark = util.region_mark(buf, ns, { first - 1, 0, last - 1, 0 })
-  local function take()
-    local range = util.mark_range(buf, ns, mark)
-    pcall(api.nvim_buf_del_extmark, buf, ns, mark)
-    return range
-  end
+  local take = not old and comments().track(buf, first, last) or nil
   require("slop.core.ui.input").open({
     title = old and "Slop Review · Edit comment" or "Slop Review · Comment",
     default = old and old.text or nil,
@@ -88,12 +85,14 @@ function M.comment(text, opts, cmd)
     footer = "<Enter> save · <C-c> cancel",
     submit_on_enter = true,
     on_submit = function(new)
-      local range = take()
       if old then
-        comments().update(old, new)
-      elseif range then
-        comments().add({ path = path, first = range[1] + 1, last = range[3] + 1, text = new })
+        return comments().update(old, new)
       end
+      local selected = take and take()
+      if not selected then
+        return notify("the lines to comment on were removed while the prompt was open")
+      end
+      M.comment(new, { buf = buf, lines = selected })
     end,
     on_cancel = take,
   })

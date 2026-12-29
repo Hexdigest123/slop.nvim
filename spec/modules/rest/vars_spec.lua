@@ -249,6 +249,8 @@ describe("rest vars", function()
       "D='single'",
       "E=value # trailing comment",
       'F="multi\\nline"',
+      "G=  # empty",
+      "H=#literal",
       "",
       "garbage line",
     }, "\n"))
@@ -259,6 +261,8 @@ describe("rest vars", function()
       D = "single",
       E = "value",
       F = "multi\nline",
+      G = "",
+      H = "#literal",
     }, env)
   end)
 end)
@@ -382,6 +386,15 @@ describe("rest env files", function()
     local url = vars.expand("/orders/{{id}}:{{port}}", { env = v, process = false })
     assert.equal("/orders/1234567890123456789:8080", url)
     assert.are.same({ key = true, host = true }, private)
+  end)
+
+  it("interpolates JSON null in env variables, objects and trailing array elements", function()
+    local root = h.tmpdir("nullenv")
+    h.write(root .. "/http-client.env.json", '{"dev":{"n":null,"list":[1,null],"obj":{"id":null}}}')
+    local values = env.load(root .. "/a.http", root, "dev")
+    local text, missing = vars.expand("{{n}}|{{list}}|{{obj}}", { env = values, process = false })
+    assert.same({}, missing)
+    assert.equal('null|[1,null]|{"id":null}', text)
   end)
 
   it("nearest .env upward to the root", function()

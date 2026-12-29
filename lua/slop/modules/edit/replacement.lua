@@ -15,15 +15,40 @@ local function strip_edges(s)
   return s
 end
 
+-- Pair fence lines even when the body is empty. Exclude the whole line ending before the close:
+-- a leftover CR would become an extra newline during characterwise validation.
+local function fenced(s, single)
+  if single and not s:find("^%s*```") then
+    return nil
+  end
+  local first, width, last
+  for pos, line, after in (s .. "\n"):gmatch("()([^\n]*)\n()") do
+    local ticks, info = line:match("^[ \t]*(```+)(.*)$")
+    if ticks and not first then
+      first, width = after, #ticks
+    elseif ticks and #ticks >= width and not info:find("%S") then
+      if single and s:find("%S", after) then
+        return nil
+      end
+      last = s:sub(first, pos - 1):gsub("\r?\n$", "")
+      first = nil
+    end
+  end
+  if single and first then
+    -- Some replies put the final ticks directly after the replacement.
+    local stop = s:find(("`"):rep(width) .. "%s*$", first)
+    if stop then
+      return s:sub(first, stop - 1)
+    end
+  end
+  return last
+end
+
 --- Unwrap content that is entirely one fenced code block.
 ---@param s string
 ---@return string
 function M.unfence(s)
-  local inner = s:match("^%s*```[^\n]*\n(.-)\n?```%s*$")
-  if inner and not inner:find("\n```", 1, true) then
-    return inner
-  end
-  return s
+  return fenced(s, true) or s
 end
 
 --- Some agents drop "slop:" from the close. Accept that at the end of the block
@@ -90,11 +115,7 @@ end
 ---@param text string
 ---@return string?
 function M.from_fence(text)
-  local last
-  for body in ("\n" .. text):gmatch("\n[ \t]*```[^\n]*\n(.-)\n[ \t]*```") do
-    last = body
-  end
-  return last
+  return fenced(text, false)
 end
 
 ---@class slop.edit.ReplaceCtx
@@ -166,16 +187,18 @@ function M.from_diffs(diffs, ctx)
       and type(d.newText) == "string"
       and (not ctx.path or not d.path or vim.fs.normalize(d.path, { expand_env = false }) == ctx.path)
     then
-      local old = type(d.oldText) == "string" and d.oldText ~= "" and d.oldText or nil
-      local key = (old or "") .. "\0" .. d.newText
+      -- Neovim snapshots use LF, even for files the agent reads with CRLF.
+      local old = type(d.oldText) == "string" and d.oldText ~= "" and d.oldText:gsub("\r\n", "\n") or nil
+      local new = d.newText:gsub("\r\n", "\n")
+      local key = (old or "") .. "\0" .. new
       if not seen[key] then
         seen[key] = true
         if old and count(region, old) == 1 then
           local s, e = region:find(old, 1, true)
-          region = region:sub(1, s - 1) .. d.newText .. region:sub(e + 1)
+          region = region:sub(1, s - 1) .. new .. region:sub(e + 1)
           applied = true
         else
-          local cut = whole_file(old, d.newText, ctx)
+          local cut = whole_file(old, new, ctx)
           if cut then
             region = cut
             applied = true
@@ -194,7 +217,7 @@ end
 ---@return string? text, string source_or_err  source = "tag"|"diff"|"fence"
 function M.extract(message, ctx, diffs)
   -- a region that is itself one fenced block (Markdown) keeps its fences
-  local tag, terr = M.from_tag(message or "", (ctx and ctx.old_text or ""):match("^%s*```") ~= nil)
+  local tag, terr = M.from_tag(message or "", fenced(ctx and ctx.old_text or "", true) ~= nil)
   if tag then
     return tag, "tag"
   end

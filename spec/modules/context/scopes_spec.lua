@@ -272,6 +272,13 @@ describe("context scopes", function()
     g, ht = S.pick(sig, 19, 6, cfg())
     assert.are.same({ 19 }, rows_of(g))
     assert.equal(1, ht)
+    -- Once the long signature is trimmed, a visible multiline child can't evict either remaining parent.
+    local parents = { sig[1], { row = 5, col = 2, last = 5 }, { row = 6, col = 4, last = 6 } }
+    local opts = cfg({ max_lines = 4 })
+    local before = S.pick(parents, 7, 8, opts)
+    assert.same({ 5, 6 }, rows_of(before))
+    parents[4] = { row = 10, col = 6, last = 12 }
+    assert.same(before, (S.pick(parents, 7, 8, opts)))
   end)
 
   it("pick: positions are screen rows (a closed fold over rows 20-39 is one row)", function()

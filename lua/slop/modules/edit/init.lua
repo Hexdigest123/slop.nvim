@@ -429,7 +429,11 @@ function api_tbl.cancel(target)
       rg
       and row >= rg[1]
       and row <= rg[3]
-      and (r.linewise or ((row > rg[1] or col >= rg[2]) and (row < rg[3] or col < rg[4])))
+      and (
+        r.linewise
+        or (rg[1] == rg[3] and rg[2] == rg[4] and col == rg[2])
+        or ((row > rg[1] or col >= rg[2]) and (row < rg[3] or col < rg[4]))
+      )
     then
       return r:cancel()
     end

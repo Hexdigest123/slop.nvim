@@ -419,6 +419,17 @@ Run the Hello and custom `wave` examples from the checkout root: >
 The helper lives in `spec/module_contract.lua` and needs no plugin setup
 in your own Neovim configuration.
 
+Randomized tests use `spec/fuzz.lua` and run with fixed seeds as part of
+`./scripts/test`. Run the dedicated fuzz specs, or try a longer sequence
+across the whole suite (including randomized integration tests): >
+    ./scripts/test fuzz_spec.lua
+    SLOP_FUZZ_SEED=123 SLOP_FUZZ_SCALE=10 ./scripts/test
+<
+`SLOP_FUZZ_SEED` (1..2147483646) overrides each test's seed.
+`SLOP_FUZZ_SCALE` (1..1000, default 1) multiplies the number of cases.
+On failure, rerun the reported spec file with the printed settings. Replay
+starts at case 1 because some tests model a sequence of editor actions.
+
 ==============================================================================
 12. MODULES
 

@@ -33,10 +33,11 @@ function api.greet(target)
   end
   local text = ("%s, %s!"):format(cfg.greeting, target or cfg.target)
   state.count = state.count + 1
+  local data = { text = text, count = state.count } -- vim.notify can call back into slop
   if not cfg.silent then
     require("slop.core.log").notify(text, vim.log.levels.INFO, { scope = "hello" })
   end
-  events.emit("hello", "Greet", { text = text, count = state.count })
+  events.emit("hello", "Greet", data)
   return text
 end
 
@@ -83,7 +84,10 @@ return {
       impl = function(args)
         api.greet(args[1])
       end,
-      complete = function(lead)
+      complete = function(lead, args)
+        if args and #args > 1 then
+          return {}
+        end
         return require("slop.core.util").complete_prefix({ "world", "neovim", "slop" }, lead)
       end,
     },

@@ -48,16 +48,21 @@ end
 ---@param switching? boolean  switching away is possible even if the old set cannot be read
 ---@return slop.marks.List? list, string[]? paths
 local function list_for_action(switching)
-  local list, paths = focused_list(), nil
-  if list then
+  local list, paths
+  local menu = package.loaded["slop.modules.marks.menu"]
+  -- WinLeave schedules the close. A command in the newly focused window may run before it.
+  if menu and menu.is_open() then
+    list = menu.focused_list()
     local ok
-    ok, paths = require("slop.modules.marks.menu").close()
+    ok, paths = menu.close()
     if not ok then
       return nil
     end
+  end
+  if list then
     store.sync(list)
   else
-    list = store.current()
+    list, paths = store.current(), nil
   end
   if list.read_error and not switching then
     log.notify("cannot read marks: " .. list.read_error, vim.log.levels.ERROR)
@@ -171,7 +176,6 @@ function M.remove(path)
     return false
   end
   table.remove(list.items, i)
-  list.touched[rel] = nil
   if not store.save(list) then
     return false
   end
@@ -186,7 +190,7 @@ function M.clear()
     return
   end
   local n = #list.items
-  list.items, list.touched = {}, {}
+  list.items = {}
   if store.save(list) then
     info(("cleared %d mark(s)"):format(n))
     M.changed(list, "clear")
@@ -347,8 +351,13 @@ function M.open(file, row, col, cmd, skip_missing)
     return false
   end
   row = math.min(math.max(row, 1), api.nvim_buf_line_count(0))
-  local len = #(api.nvim_buf_get_lines(0, row - 1, row, false)[1] or "")
-  pcall(api.nvim_win_set_cursor, 0, { row, math.min(math.max(col, 0), len) })
+  local line = api.nvim_buf_get_lines(0, row - 1, row, false)[1] or ""
+  col = math.min(math.max(col, 0), #line)
+  if col < #line then
+    -- The file may have changed since this byte offset was saved.
+    col = col + vim.str_utf_start(line, col + 1)
+  end
+  pcall(api.nvim_win_set_cursor, 0, { row, col })
   return true
 end
 
@@ -478,11 +487,15 @@ end
 
 function M.setup()
   local group = require("slop.core.util").augroup("marks")
-  api.nvim_create_autocmd("BufLeave", {
+  api.nvim_create_autocmd({ "BufLeave", "DirChangedPre" }, {
     group = group,
     desc = "slop: remember the cursor of marked files",
     callback = function(ev)
-      guarded("record", M.record, ev.buf)
+      -- After :cd even buffer scope can use a new cwd for files without a project.
+      -- Window changes and 'autochdir' already have the incoming buffer here.
+      if ev.event == "BufLeave" or (ev.match ~= "auto" and not vim.v.event.changed_window) then
+        guarded("record", M.record, ev.buf)
+      end
     end,
   })
   api.nvim_create_autocmd("VimLeavePre", {

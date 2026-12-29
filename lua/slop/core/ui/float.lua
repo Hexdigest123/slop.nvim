@@ -44,20 +44,26 @@ local api = vim.api
 ---@field responsive? boolean            recompute size on VimResized (default true)
 ---@field on_close? fun()                called once, however the window gets closed
 
+---@class slop.float.CloseKey
+---@field key string
+---@field fn function
+---@field saved? table
+---@field owners table<slop.float.Handle, boolean>
+
 ---@class slop.float.Handle
 ---@field buf integer
 ---@field win integer
 ---@field opts slop.float.Opts
----@field private _own boolean           buffer created by open()
 ---@field private _au integer[]
 ---@field private _closed boolean
----@field private _keys {key: string, fn: function, saved: table?}[]  close_keys mapped on a caller's buffer
+---@field private _keys slop.float.CloseKey[]
 local Handle = {}
 Handle.__index = Handle
 
 local DEFAULT_WINHL = "NormalFloat:SlopNormal,FloatBorder:SlopBorder,FloatTitle:SlopTitle,FloatFooter:SlopFooter"
 
 local handles = {} ---@type table<integer, slop.float.Handle>
+local close_keys = {} ---@type table<function, slop.float.CloseKey>
 local group ---@type integer?
 
 local function augroup()
@@ -243,19 +249,21 @@ function Handle:_finish()
   for _, id in ipairs(self._au) do
     pcall(api.nvim_del_autocmd, id)
   end
-  if not self._own and api.nvim_buf_is_valid(self.buf) then
-    -- a caller's buffer: remove our close keys (unless mapped anew since) and give back the buffer's own mappings
-    for _, k in ipairs(self._keys) do
-      local cur = api.nvim_buf_call(self.buf, function()
-        return vim.fn.maparg(k.key, "n", false, true)
-      end)
-      if type(cur) == "table" and cur.callback == k.fn then
-        pcall(vim.keymap.del, "n", k.key, { buf = self.buf })
-        if k.saved then
-          pcall(api.nvim_buf_call, self.buf, function()
-            vim.fn.mapset("n", false, k.saved)
-          end)
-        end
+  -- The mapping is buffer-local: restore it only after the last float using it closes.
+  for _, k in ipairs(self._keys) do
+    k.owners[self] = nil
+    if not next(k.owners) then
+      close_keys[k.fn] = nil
+      if api.nvim_buf_is_loaded(self.buf) then
+        api.nvim_buf_call(self.buf, function()
+          local cur = vim.fn.maparg(k.key, "n", false, true)
+          if cur.callback == k.fn then
+            pcall(vim.keymap.del, "n", k.key, { buf = self.buf })
+            if k.saved then
+              pcall(vim.fn.mapset, "n", false, k.saved)
+            end
+          end
+        end)
       end
     end
   end
@@ -297,16 +305,15 @@ end
 ---@return slop.float.Handle
 function M.open(opts)
   opts = vim.tbl_extend("force", {}, opts or {})
-  if (opts.relative == "win" or opts.relative == "region") and not opts.win then
+  if (opts.relative == "win" or opts.relative == "region") and (not opts.win or opts.win == 0) then
     -- pin the default "current window" now: update() would re-resolve it to whatever is current then (the
     -- float itself once focused -> "floating window cannot be relative to itself")
     opts.win = api.nvim_get_current_win()
   end
-  local buf, own = opts.buf, false
+  local buf = opts.buf == 0 and api.nvim_get_current_buf() or opts.buf
   if not (buf and api.nvim_buf_is_valid(buf)) then
     buf = api.nvim_create_buf(false, true)
     vim.bo[buf].bufhidden = "wipe"
-    own = true
   end
   for k, v in pairs(opts.bo or {}) do
     vim.bo[buf][k] = v
@@ -317,8 +324,7 @@ function M.open(opts)
     api.nvim_set_option_value(k, v, { win = win, scope = "local" })
   end
 
-  local h =
-    setmetatable({ buf = buf, win = win, opts = opts, _own = own, _au = {}, _closed = false, _keys = {} }, Handle)
+  local h = setmetatable({ buf = buf, win = win, opts = opts, _au = {}, _closed = false, _keys = {} }, Handle)
   handles[win] = h
 
   h._au[#h._au + 1] = api.nvim_create_autocmd("WinClosed", {
@@ -344,20 +350,26 @@ function M.open(opts)
     })
   end
   for _, key in ipairs(opts.close_keys or {}) do
-    local saved
-    if not own then
-      saved = api.nvim_buf_call(buf, function()
-        return vim.fn.maparg(key, "n", false, true)
-      end)
-      if not (type(saved) == "table" and (saved.buf or saved.buffer) == 1) then
-        saved = nil -- (not buffer-local)
+    local saved = api.nvim_buf_call(buf, function()
+      return vim.fn.maparg(key, "n", false, true)
+    end)
+    local binding = close_keys[saved.callback]
+    if not binding then
+      local owners = {}
+      local function close()
+        local focused = M.get(0)
+        if focused and owners[focused] then
+          focused:close()
+        end
       end
+      require("slop.core.keymaps").set_buf(buf, "n", key, close, { desc = "close float", nowait = true })
+      binding = { key = key, fn = close, owners = owners, saved = saved.buffer == 1 and saved or nil }
+      close_keys[close] = binding
     end
-    local function close()
-      h:close()
+    if not binding.owners[h] then
+      binding.owners[h] = true
+      h._keys[#h._keys + 1] = binding
     end
-    require("slop.core.keymaps").set_buf(buf, "n", key, close, { desc = "close float", nowait = true })
-    h._keys[#h._keys + 1] = { key = key, fn = close, saved = saved }
   end
   ensure_resize()
   return h

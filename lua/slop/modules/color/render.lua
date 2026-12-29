@@ -63,6 +63,7 @@ local function on_start()
   if not enabled then
     return false
   end
+  lsp.prune()
   local normal = api.nvim_get_hl(0, { name = "Normal", link = false })
   base = normal.bg or (vim.o.background == "light" and 0xffffff or 0)
   resolved, checked = {}, {}

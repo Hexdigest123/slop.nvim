@@ -1045,6 +1045,38 @@ describe("cloak render", function()
     assert.are.same({ "a SECRETabc b TOKENxyz" }, screen(1))
   end)
 
+  it("removes inline masks and restores both splits when the last display provider leaves", function()
+    local _, buf = open("drawing.txt", "drawing@tile|ok\n", { cloak = { render = "conceal" } })
+    vim.cmd("vsplit")
+    vim.cmd("redraw")
+    local secrets = require("slop.core.secrets")
+    secrets.register({
+      name = "tiles",
+      display = true,
+      spans = function()
+        return { { row = 0, col = 8, end_col = 12 } }
+      end,
+    })
+    vim.cmd("redraw")
+    assert.equal("drawing@****|ok", screen(1)[1])
+    assert(vim.wait(200, function()
+      return vim.wo.conceallevel == 2
+    end, 2))
+    vim.cmd("redraw")
+    assert.equal("drawing@****|ok", screen(1)[1])
+    assert.equal(false, vim.b[buf].completion)
+    secrets.unregister("tiles")
+    vim.cmd("redraw")
+    assert.equal("drawing@tile|ok", screen(1)[1])
+    assert(vim.wait(200, function()
+      return vim.b[buf].completion == nil
+    end, 2))
+    for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+      assert.equal(0, vim.wo[win].conceallevel)
+      assert.equal("foldtext()", vim.wo[win].foldtext)
+    end
+  end)
+
   for _, mode in ipairs({ "overlay", "conceal" }) do
     it(("first frame of a noautocmd float: the wrapped rows of a long value are masked (%s)"):format(mode), function()
       open("main.lua", "x\n", { cloak = { render = mode } })

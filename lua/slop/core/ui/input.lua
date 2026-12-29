@@ -59,12 +59,18 @@ function Handle:text()
   return table.concat(api.nvim_buf_get_lines(self.buf, 0, -1, false), "\n")
 end
 
+-- Even an empty buffer has one line. Keep cursor placement consistent for
+-- string and list inputs, including an empty list or embedded line breaks.
+local function prompt_lines(text)
+  return util.lines(type(text) == "table" and table.concat(text, "\n") or text)
+end
+
 ---@param text string|string[]
 function Handle:set_text(text)
   if not api.nvim_buf_is_valid(self.buf) then
     return
   end
-  local lines = type(text) == "table" and text or util.lines(text --[[@as string]])
+  local lines = prompt_lines(text)
   api.nvim_buf_set_lines(self.buf, 0, -1, false, lines)
   if api.nvim_win_is_valid(self.win) then
     local last = #lines
@@ -159,17 +165,20 @@ end
 
 local active = {} ---@type table<integer, slop.input.Opts>  buf -> opts
 
+local function triggered(tok, triggers, require_text)
+  for _, trigger in ipairs(triggers) do
+    if trigger ~= "" and vim.startswith(tok, trigger) and (not require_text or #tok > #trigger) then
+      return true
+    end
+  end
+  return false
+end
+
 local function token_before(line, col, triggers)
   local before = line:sub(1, col)
   local start, tok = before:match("()(%S+)$")
-  if not tok then
-    return nil
-  end
-  local first = tok:sub(1, 1)
-  for _, t in ipairs(triggers) do
-    if first == t then
-      return start, tok
-    end
+  if tok and triggered(tok, triggers, false) then
+    return start, tok
   end
 end
 
@@ -228,8 +237,7 @@ local function highlight_tokens(buf, triggers)
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   for row, line in ipairs(api.nvim_buf_get_lines(buf, 0, -1, false)) do
     for s, tok in line:gmatch("()(%S+)") do
-      local first = tok:sub(1, 1)
-      if #tok > 1 and vim.tbl_contains(triggers, first) and (s == 1 or line:sub(s - 1, s - 1):match("%s")) then
+      if triggered(tok, triggers, true) then
         api.nvim_buf_set_extmark(buf, ns, row - 1, s - 1, { end_col = s - 1 + #tok, hl_group = "SlopInputToken" })
       end
     end
@@ -285,8 +293,7 @@ function M.open(opts)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].swapfile = false
-  local default = opts.default or ""
-  local lines = type(default) == "table" and default or util.lines(default --[[@as string]])
+  local lines = prompt_lines(opts.default or "")
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   active[buf] = opts
 

@@ -116,19 +116,35 @@ function M.classify(t, lang)
   return nil
 end
 
---- Parser language of a buffer, if a parser is available.
+-- Some parser installers register these aliases; a plain runtime with
+-- the same parsers on 'runtimepath' may have no registration.
+local aliases = { sh = "bash", zsh = "bash", javascriptreact = "javascript", typescriptreact = "tsx" }
+
+--- Prefer the user's parser and any registered aliases before trying a fallback.
 ---@param buf integer
----@return string? lang
-function M.lang(buf)
+---@return vim.treesitter.LanguageTree?
+function M.parser(buf)
   buf = bufnr(buf)
   if not api.nvim_buf_is_valid(buf) then
     return nil
   end
   local ok, parser = pcall(vim.treesitter.get_parser, buf, nil, { error = false })
-  if ok and parser then
-    return parser:lang()
+  if not ok or not parser then
+    local lang = aliases[vim.bo[buf].filetype]
+    if not lang then
+      return nil
+    end
+    ok, parser = pcall(vim.treesitter.get_parser, buf, lang, { error = false })
   end
-  return nil
+  return ok and parser or nil
+end
+
+--- Parser language of a buffer, if a parser is available.
+---@param buf integer
+---@return string? lang
+function M.lang(buf)
+  local parser = M.parser(buf)
+  return parser and parser:lang() or nil
 end
 
 ---@param buf integer
@@ -169,8 +185,8 @@ end
 ---@param row integer
 ---@return vim.treesitter.LanguageTree?
 local function parse(buf, row)
-  local ok, parser = pcall(vim.treesitter.get_parser, buf, nil, { error = false })
-  if not ok or not parser then
+  local parser = M.parser(buf)
+  if not parser then
     return nil
   end
   local pok = pcall(parser.parse, parser, M.parse_ranges(buf, row))

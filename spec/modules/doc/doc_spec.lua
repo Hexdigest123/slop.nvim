@@ -545,6 +545,21 @@ describe("doc health", function()
     return table.concat(out, "\n")
   end
 
+  it("reports the same fallback parser as Doc for a React buffer", function()
+    vim.opt.rtp:append(vim.fn.expand("~/.local/share/nvim/site"))
+    local ok, added = pcall(vim.treesitter.language.add, "tsx")
+    if not (ok and added) then
+      return pending("no tsx parser installed")
+    end
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[buf].filetype = "typescriptreact"
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "const view = () => <div/>;" })
+    vim.api.nvim_set_current_buf(buf)
+    assert.equal("tsx", assert(require("slop").doc.find()).lang)
+    assert.matches("typescriptreact%): treesitter parser `tsx`", run())
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
   it("reports the key variable name, never its value", function()
     require("slop").setup({
       ai = { providers = { chat = { kind = "chat", service = "mistral", url = "http://127.0.0.1:9", model = "m" } } },

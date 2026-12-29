@@ -99,11 +99,14 @@ function M.messages(p, req)
   return msgs
 end
 
---- Strip a surrounding ``` fence (first fenced block wins).
+-- Markdown info strings can include spaces and punctuation, e.g. "c#".
+local fence = "^%s*```[^`\n]*"
+
+--- Strip a surrounding ``` fence.
 ---@param s string
 ---@return string
 function M.strip_fence(s)
-  local body = s:match("^%s*```[%w_+%-]*\n(.-)\n?```%s*$")
+  local body = s:match(fence .. "\n(.-)\n?```%s*$")
   return body or s
 end
 
@@ -128,6 +131,15 @@ local function rtrim(s)
   return s:match("^(.*%S)") or ""
 end
 
+-- One line break terminates the <END> line. Any further break, and
+-- any leading break in the first answer, belongs at the cursor.
+local function candidate(text, init)
+  local s, e = text:find(M.separator, init, true)
+  local part = rtrim(text:sub(init, (s or #text + 1) - 1))
+  local next_start = e and e + (text:sub(e + 1, e + 1) == "\n" and 2 or 1)
+  return rtrim(M.strip_fence(part)), next_start
+end
+
 --- Split a chat reply into candidates.
 ---@param text string
 ---@return string[]
@@ -135,20 +147,12 @@ function M.parse(text)
   local out = {}
   text = strip_think(((text or ""):gsub("\r\n", "\n")))
   local init = 1
-  while init <= #text + 1 do
-    local s, e = text:find(M.separator, init, true)
-    -- (the white space in front of a separator, its line break included, is no part of the candidate)
-    local part = rtrim(text:sub(init, (s or #text + 1) - 1))
-    part = rtrim(M.strip_fence(part))
+  while init do
+    local part
+    part, init = candidate(text, init)
     if part ~= "" then
       out[#out + 1] = part
     end
-    if not s then
-      break
-    end
-    -- One line break terminates the <END> line. Any further break, and
-    -- any leading break in the first answer, belongs at the cursor.
-    init = e + (text:sub(e + 1, e + 1) == "\n" and 2 or 1)
   end
   return out
 end
@@ -159,31 +163,47 @@ end
 function M.first_partial(text)
   -- like parse(): a reply with CRLF line ends must not show its "\r" (alone at the end: its "\n" comes next)
   text = strip_think((text:gsub("\r\n", "\n"):gsub("\r$", "")))
+  -- Like parse(), skip empty alternatives before the first actual answer.
+  local init = 1
+  while text:find(M.separator, init, true) do
+    local part
+    part, init = candidate(text, init)
+    if part ~= "" then
+      return part
+    end
+  end
+  text = text:sub(init)
   -- The transports only append to their preview. Wait out a split opening
   -- tag or leading whitespace that could still introduce a fenced block.
   local start = text:match("^%s*()")
   if start > #text or (#text - start < 6 and vim.startswith("<think>", text:sub(start))) then
     return ""
   end
-  local at = text:find(M.separator, 1, true)
-  local first = at and text:sub(1, at - 1) or text
-  -- hide a partially streamed separator ("<EN") and the line break before a separator
-  local cut
-  first, cut = first:gsub("<[%u]*$", "")
-  if at or cut > 0 then
-    -- from the first line break of the white space at the end (linear, see rtrim)
-    local body = rtrim(first)
-    local nl = first:find("\n", #body + 1, true)
-    first = nl and first:sub(1, nl - 1) or first
+  local first = text
+  -- Hide only a possible split separator ("<EN"), not code such as "Vec<T".
+  local tail = first:match("(<%u*)$")
+  if tail and vim.startswith(M.separator, tail) then
+    first = first:sub(1, #first - #tail)
   end
-  first = first:gsub("^%s*```[%w_+%-]*\n", "")
+  local opened
+  first, opened = first:gsub(fence .. "\n", "")
   -- an opening fence still streaming ("``", "```lu") would become the shown prefix and freeze the preview;
   -- a closing fence starting to stream is not part of the answer either
-  if first:match("^%s*`+[%w_+%-]*$") then
+  if opened == 0 and (first:match("^%s*``?$") or first:match(fence .. "$")) then
     return ""
   end
-  first = first:gsub("\n`+$", "")
-  return first
+  if opened > 0 then
+    -- Like strip_fence(), allow the closing ticks directly after the body.
+    -- Withhold a split closing fence until we know it is literal code.
+    local trimmed = rtrim(first)
+    if trimmed:sub(-1) == "`" then
+      first = trimmed:gsub("`?`?`$", "")
+    end
+  end
+  -- A trailing line break may introduce a fence or separator. The transport
+  -- can only append, so wait for content before showing the next line.
+  local nl = first:find("\n", #rtrim(first) + 1, true)
+  return nl and first:sub(1, nl - 1) or first
 end
 
 return M

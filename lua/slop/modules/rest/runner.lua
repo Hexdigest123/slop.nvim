@@ -93,14 +93,15 @@ function M.resolve(req, opts)
     for _, line in ipairs(vim.split(req.body, "\n", { plain = true })) do
       local inc = line:match("^<%s+(%S.-)%s*$")
       if inc then
-        local path = inc:sub(1, 1) == "/" and inc or vim.fs.normalize(vim.fs.joinpath(base, inc))
+        local path = inc:sub(1, 1) == "/" and inc
+          or vim.fs.normalize(vim.fs.joinpath(base, inc), { expand_env = false })
         local read = opts.read_file or require("slop.core.project").read_file
         local text = read(path)
         if not text then
           return nil, "body include not found: " .. inc
         end
         -- (a multipart part is the file byte for byte: a binary file may end with a newline byte of its own)
-        parts[#parts + 1] = multipart and text or (text:gsub("\n$", ""))
+        parts[#parts + 1] = multipart and text or (text:gsub("\r?\n$", ""))
       else
         parts[#parts + 1] = exp(line)
       end
@@ -206,7 +207,11 @@ function M.build_args(r, files, opts)
     vim.list_extend(args, { custom and opts and opts.follow or "-L", "--max-redirs", "10" })
   end
   if r.timeout and r.timeout > 0 then
-    vim.list_extend(args, { "--max-time", ("%g"):format(r.timeout / 1000) })
+    -- %g drops milliseconds past 999 seconds and can switch to exponent notation.
+    local ms = r.timeout
+    local seconds = ms % 1 == 0 and ("%d.%03d"):format(math.floor(ms / 1000), ms % 1000):gsub("%.?0+$", "")
+      or ("%g"):format(ms / 1000) -- fractional milliseconds from the Lua config
+    vim.list_extend(args, { "--max-time", seconds })
   end
   local jar = opts and opts.jar or r.cookie_jar
   if jar and not has_cookie then

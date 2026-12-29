@@ -58,10 +58,13 @@ function M.read(obj)
   local prompt, answer = num(u.prompt_tokens), num(u.completion_tokens)
   if prompt or answer then -- openai and compatible servers
     -- some leave the thinking out of completion_tokens, but never out of the total
-    local rest = prompt and num(u.total_tokens) and u.total_tokens - prompt or 0
+    local total = num(u.total_tokens)
+    if prompt and total and total >= prompt then
+      answer = math.max(answer or 0, total - prompt)
+    end
     return usage(
       prompt,
-      math.max(answer or 0, rest),
+      answer,
       num(tbl(u.prompt_tokens_details).cached_tokens) or num(u.prompt_cache_hit_tokens),
       num(u.cost), -- openrouter, in dollars
       "USD"

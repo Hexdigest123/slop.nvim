@@ -59,7 +59,7 @@ describe("ask history", function()
   local function collect(first, last)
     local text, err, done
     local buf = api.nvim_get_current_buf()
-    local job = { buf = buf, path = api.nvim_buf_get_name(buf) }
+    local job = { buf = buf, path = api.nvim_buf_get_name(buf), linewise = true }
     job.effective = require("slop.core.secrets").effective_path(buf)
     changes.collect(job, { first - 1, 0, last - 1, 0 }, function(t, e)
       text, err, done = t, e, true
@@ -216,6 +216,40 @@ describe("ask history", function()
       require("slop").ask.history(nil, { 2, 2 })
     end)
     has(prompt, "Selection: a.lua:2:1\n2")
+  end)
+
+  it("stops an exclusive selection at the line break and preserves trailing whitespace changes", function()
+    version("a.txt", { "one", "two" }, "First")
+    version("a.txt", { "one  ", "two" }, "Add spaces")
+    version("a.txt", { "one  ", "three" }, "Change next line")
+    vim.cmd.edit("a.txt")
+    local prompt = ask(function()
+      local old = vim.o.selection
+      vim.o.selection = "exclusive"
+      h.feed("gg0vj0<leader>ah")
+      vim.o.selection = old
+    end)
+    lacks(prompt, "Change next line")
+    has(prompt, "-one\n+one  \n")
+  end)
+
+  it("treats text added to an empty committed file as new lines", function()
+    h.write(root .. "/a.txt", "")
+    commit("Empty file")
+    vim.cmd.edit("a.txt")
+    api.nvim_buf_set_lines(0, 0, -1, false, { "new" })
+    local text, err = collect(1, 1)
+    assert.is_nil(text)
+    has(err, "not committed yet")
+  end)
+
+  it("uses the literal filename for history even when it contains an environment variable", function()
+    version("$HOME.txt", { "literal" }, "Add literal")
+    vim.cmd.edit({ args = { root .. "/$HOME.txt" }, magic = { file = false } })
+    local text, err = collect(1, 1)
+    assert.is_nil(err)
+    has(text, "Uncommitted changes: none")
+    has(text, "+literal")
   end)
 
   it("reads the history again for a follow-up and searches the project then", function()
@@ -447,6 +481,18 @@ describe("ask history", function()
     finish({ code = 0, stdout = "false\n1234567\n", stderr = "" })
     core.run = run
     has(displayed(), "Question cancelled.")
+    assert.equal(0, #srv.requests)
+  end)
+
+  it("stops when the source is wiped while Git is reading it", function()
+    version("a.lua", { "a = 1" }, "One")
+    vim.cmd.edit("a.lua")
+    local src = api.nvim_get_current_buf()
+    vim.cmd("Slop ask history")
+    api.nvim_buf_delete(src, { force = true })
+    wait(function()
+      return displayed():find("original buffer is gone", 1, true)
+    end)
     assert.equal(0, #srv.requests)
   end)
 end)

@@ -108,6 +108,26 @@ describe("todo keywords", function()
     assert.equal(kw.by_word, (K.select(kw, {})))
   end)
 
+  it("keeps a word's group when filters select overlapping aliases in either order", function()
+    local k = K.compile({
+      keywords = {
+        FIX = { alt = { "BUG", "FIXME", "SHARED" } },
+        BUG = {},
+        FIXME = { alt = { "PATCH" } },
+        NOTE = { alt = { "SHARED" } },
+      },
+    })
+    assert.equal(k.groups.FIXME, k.by_word.FIXME)
+    assert.equal(k.groups.BUG, k.by_word.BUG)
+    assert.equal(k.groups.FIX, k.by_word.SHARED)
+    for _, filter in ipairs({ { "FIX" }, { "NOTE", "FIX" }, { "FIX", "NOTE" }, { "FIXME", "FIX" } }) do
+      local selected = K.select(k, filter)
+      for word, group in pairs(selected) do
+        assert.equal(k.by_word[word], group, word)
+      end
+    end
+  end)
+
   it("search regexes match exactly what the Lua matcher matches", function()
     local rg, ere = K.patterns({ TODO = true, FIX = true, FIXME = true })
     -- ASCII word boundary like the Lua matcher's [%w_] (rg's plain \b is Unicode-aware)

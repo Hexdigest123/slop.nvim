@@ -125,9 +125,30 @@ describe("commit.prompt", function()
       assert.same({ "feat: add x", "", "Why it matters." }, lines)
     end)
 
+    it("does not end a fenced reply at backticks inside the message", function()
+      local lines = prompt.parse_reply("````text\nFix ```lua blocks\n\nKeep the code intact.\n````")
+      assert.same({ "Fix ```lua blocks", "", "Keep the code intact." }, lines)
+    end)
+
+    it("keeps literal fences inside a longer block and inline backticks at the end of a body line", function()
+      local body = { "Document fences", "", "```lua", "example()", "```" }
+      assert.same(body, prompt.parse_reply("````text\n" .. table.concat(body, "\n") .. "\n````"))
+      local raw = "Document fences\n\nKeep ```text\nvisible.\n````\n"
+      assert.same({ "Document fences", "", "Keep ```text", "visible." }, prompt.parse_reply(raw))
+    end)
+
     it("falls back to any fenced block, then the raw reply", function()
       assert.same({ "fix: y" }, prompt.parse_reply("```\nfix: y\n```"))
+      assert.same({ "fix: y" }, prompt.parse_reply("Here: ```text\nfix: y\n```"))
+      assert.same({ "fix: y" }, prompt.parse_reply("Here you go ```text\nfix: y\n```\nThanks!"))
+      assert.same({ "fix: raw" }, prompt.parse_reply("fix: raw\n```"))
+      assert.same({ "fix: raw" }, prompt.parse_reply("fix: raw\r\n```\r\n"))
       assert.same({ "fix: raw", "", "body" }, prompt.parse_reply("\nfix: raw\n\n\n\nbody\n"))
+    end)
+
+    it("keeps line boundaries when a reply mixes CR, LF and CRLF", function()
+      local reply = "```text\rfix: subject\r\n\r\n# ignored\rBody.\n```\r"
+      assert.same({ "fix: subject", "", "Body." }, prompt.parse_reply(reply))
     end)
 
     it("drops comment lines (git would strip them) with the given comment char", function()
@@ -160,6 +181,20 @@ describe("commit.prompt", function()
       end
       assert.matches("^  word", lines[bullet + 1])
       assert.matches("^Signed%-off%-by: ", lines[#lines])
+    end)
+
+    it("wraps a single body line when the model omitted the blank separator", function()
+      local lines = prompt.parse_reply("A long subject\nOne two three four", { wrap = true, textwidth = 10 })
+      assert.same({ "A long subject", "One two", "three four" }, lines)
+    end)
+
+    it("does not turn a hanging bullet continuation into a Git comment", function()
+      local lines = prompt.parse_reply("Subject\n\n- Update #123 in this change", {
+        wrap = true,
+        textwidth = 10,
+        comment_char = "  #",
+      })
+      assert.same({ "Subject", "", "- Update", "   #123 in", "  this", "  change" }, lines)
     end)
   end)
 end)

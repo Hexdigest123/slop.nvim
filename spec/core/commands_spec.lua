@@ -144,6 +144,19 @@ describe(":Slop", function()
     assert.truthy(vim.tbl_contains(complete("Slop modules disable "), "term"))
   end)
 
+  it("only offers core arguments in the positions where they are used", function()
+    assert.same({ "clear" }, complete("Slop log cl"))
+    for _, line in ipairs({
+      "Slop log clear ",
+      "Slop log other c",
+      "Slop modules unknown ",
+      "Slop modules enable hello ",
+      "Slop modules disable term c",
+    }) do
+      assert.same({}, complete(line), line)
+    end
+  end)
+
   it("dispatches subcommands, default subcommands and args", function()
     require("slop").setup({ hello = { enabled = true, silent = true } })
     local got = {}

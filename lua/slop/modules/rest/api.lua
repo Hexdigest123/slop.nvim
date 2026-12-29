@@ -253,7 +253,7 @@ local function buf_of(file)
   if not file then
     return nil
   end
-  return discover().loaded_buf(vim.fs.normalize(file))
+  return discover().loaded_buf(file)
 end
 
 --- Parser warnings (+ `extra` errors) as diagnostics in an http buffer.
@@ -354,7 +354,8 @@ end
 local function parse_buf(buf)
   local name = api.nvim_buf_get_name(buf)
   local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
-  local parsed = require("slop.modules.rest.parser").parse(lines, name ~= "" and vim.fs.normalize(name) or nil)
+  local path = name ~= "" and vim.fs.normalize(name, { expand_env = false }) or nil
+  local parsed = require("slop.modules.rest.parser").parse(lines, path)
   if name == "" then
     -- no file to re-read later: the buffer's variables and requests (dependencies) travel with each request
     for _, r in ipairs(parsed.requests) do
@@ -382,19 +383,20 @@ function M.relocate(req, fp)
   return history().locate(parsed.requests, fp or history().fingerprint(req))
 end
 
---- Do two finished entries belong to the same request?
----@param a table
----@param b table
+--- Does this step retry the failed request? Compare against the source at dispatch;
+--- lines can move while the response is in flight.
+---@param failed table
+---@param step table
+---@param requests slop.rest.Request[]
 ---@return boolean
-local function same_request(a, b)
-  local ra, rb = a.req, b.req
-  if ra.file ~= rb.file or ra._buf ~= rb._buf or a.env ~= b.env then
+local function retries(failed, step, requests)
+  local ra, rb = failed.req, step.req
+  if ra.file ~= rb.file or ra._buf ~= rb._buf or failed.env ~= (step.env or nil) then
     return false
   end
-  if ra.name or rb.name then
-    return ra.name == rb.name
-  end
-  return ra.line == rb.line or (a.fp ~= nil and b.fp ~= nil and a.fp.sig == b.fp.sig)
+  -- Two requests can share a name or URL, or occupy the same line after an edit.
+  local found = history().locate(requests, failed.fp or history().fingerprint(ra))
+  return found ~= nil and found.line == rb.line
 end
 
 --- Build a run-local snapshot. Neither building nor previewing it creates state or alters cached responses.
@@ -486,12 +488,13 @@ function M.run(req, opts)
 
   -- what identifies each request later (rerun, last, fix), taken from the files as they are now
   local fps = {} ---@type table<slop.rest.Request, slop.rest.Fingerprint>
-  local function fingerprint(r)
-    fps[r] = fps[r] or history().fingerprint(r, parsed_of(r).requests)
-    return fps[r]
-  end
+  local retry
   for _, step in ipairs(plan or {}) do
-    fingerprint(step.req)
+    local requests = parsed_of(step.req).requests
+    fps[step.req] = history().fingerprint(step.req, requests)
+    if S.failed[root] and retries(S.failed[root], step, requests) then
+      retry = step.req
+    end
   end
 
   local function finish(entry)
@@ -499,7 +502,7 @@ function M.run(req, opts)
       return
     end
     S.handle, S.running = nil, false
-    entry.env, entry.root, entry.fp = env_of(entry.req) or nil, root, fingerprint(entry.req)
+    entry.env, entry.root, entry.fp = env_of(entry.req) or nil, root, fps[entry.req]
     if entry.err and not entry.res and entry.req.name then
       local record = responses(root)[rkey(entry.req, entry.env or false)]
       if record then
@@ -509,7 +512,7 @@ function M.run(req, opts)
     S.results[root] = entry
     if entry.err or (entry.res and entry.res.status >= 400) then
       S.failed[root] = entry
-    elseif S.failed[root] and same_request(S.failed[root], entry) then
+    elseif entry.req == retry then
       S.failed[root] = nil -- it works now: `fix` must not bring up the old failure
     end
     if show then
@@ -520,17 +523,20 @@ function M.run(req, opts)
     end
   end
 
-  if not plan then
-    log().notify(perr --[[@as string]], vim.log.levels.ERROR)
-    return finish({ req = req, err = perr })
-  end
   local remembered = false
   local function remember()
     if not remembered then
       remembered = true
-      S.last[root] = { req = req, fp = fingerprint(req) }
-      history().touch(root, req, fingerprint(req))
+      S.last[root] = { req = req, fp = fps[req] }
+      history().touch(root, req, fps[req])
     end
+  end
+
+  if not plan then
+    fps[req] = history().fingerprint(req, parsed_of(req).requests)
+    remember()
+    log().notify(perr --[[@as string]], vim.log.levels.ERROR)
+    return finish({ req = req, err = perr })
   end
 
   local function invalid(r, err)
@@ -580,6 +586,7 @@ function M.run(req, opts)
     if show then
       view.running({
         req = r,
+        fp = fps[r],
         resolved = resolved,
         hide = hide,
         env = env or nil,
@@ -624,7 +631,7 @@ function M.run(req, opts)
       if is_target or msg then
         return finish(entry)
       end
-      if S.failed[root] and same_request(S.failed[root], entry) then
+      if r == retry then
         S.failed[root] = nil
       end
       send(i + 1)
@@ -648,12 +655,12 @@ function M.run(req, opts)
       -- A UI may be asynchronous. Approval belongs to the source the user was shown.
       for _, step in ipairs(plan) do
         local r, ctx = step.req, step.opts.ctx
-        local now = M.relocate(r, fingerprint(r))
+        local now = M.relocate(r, fps[r])
         local fresh = now and M.ctx(now, root, {}, nil, env_of)
         if
           not now
           or now.name ~= r.name
-          or history().fingerprint(now).text ~= fingerprint(r).text
+          or history().fingerprint(now).text ~= fps[r].text
           or not vim.deep_equal(now.meta, r.meta)
           or not vim.deep_equal(fresh.file, ctx.file)
           or not vim.deep_equal(fresh.env, ctx.env)
@@ -904,11 +911,13 @@ function M.pick(planning)
   end
   local project = require("slop.core.project")
   local ranks = history().ranks(root)
-  local items = {}
+  local items, by_file = {}, {}
   local wfile, wtitle = 0, 0
   for i, r in ipairs(reqs) do
     local rel = project.relpath(r.file, root)
     local title = r.title or r.name or "(untitled)"
+    by_file[r.file] = by_file[r.file] or {}
+    table.insert(by_file[r.file], r)
     items[i] = { req = r, rel = rel, title = title, rank = ranks[history().id(r, root)], order = i }
     wfile = math.max(wfile, vim.fn.strdisplaywidth(rel))
     wtitle = math.max(wtitle, math.min(48, vim.fn.strdisplaywidth(title)))
@@ -921,6 +930,16 @@ function M.pick(planning)
     end
     return a.order < b.order
   end)
+  -- The picker can outlive an edit. Resolve the selection against the same source
+  -- as its variables and dependencies, using the original file order for disambiguation.
+  local function selected(it, preview)
+    it.fp = it.fp or history().fingerprint(it.req, by_file[it.req.file])
+    local req = M.relocate(it.req, it.fp)
+    if not req and not preview then
+      log().notify("request no longer found in " .. it.rel .. "; reopen the picker", vim.log.levels.WARN)
+    end
+    return req
+  end
   local function pad(s, w)
     local d = vim.fn.strdisplaywidth(s)
     if d > w then
@@ -950,8 +969,9 @@ function M.pick(planning)
         return it.label
       end,
       on_select = function(it)
-        if it then
-          show_plan(preview_lines(items[it.index].req, root))
+        local req = it and selected(items[it.index])
+        if req then
+          show_plan(preview_lines(req, root))
         end
       end,
     })
@@ -970,8 +990,12 @@ function M.pick(planning)
       }
     end,
     preview = function(it)
-      local lines = M.block_lines(it.req)
-      local res = M.response(it.req, root)
+      local req = selected(it, true)
+      if not req then
+        return
+      end
+      local lines = M.block_lines(req)
+      local res = M.response(req, root)
       if res then
         table.insert(
           lines,
@@ -984,19 +1008,25 @@ function M.pick(planning)
         )
       end
       -- path: cloak masks the preview like the file the lines come from (Authorization:/Cookie: values)
-      return { lines = lines, filetype = "http", path = it.req.file }
+      return { lines = lines, filetype = "http", path = req.file }
     end,
     actions = { ["<C-e>"] = "edit", ["<C-v>"] = "vsplit" },
     on_select = function(it, action)
-      if not it then
+      local req = it and selected(it)
+      if not req then
         return
       end
       if action == "edit" or action == "vsplit" then
-        vim.cmd[action == "edit" and "edit" or "vsplit"](vim.fn.fnameescape(it.req.file))
-        pcall(api.nvim_win_set_cursor, 0, { it.req.line, 0 })
+        local buf = action == "edit" and buf_of(req.file)
+        if buf then
+          api.nvim_win_set_buf(0, buf) -- :edit would try to reload the modified source
+        else
+          vim.cmd[action](vim.fn.fnameescape(req.file))
+        end
+        pcall(api.nvim_win_set_cursor, 0, { req.line, 0 })
         return
       end
-      M.run(it.req, { root = root })
+      M.run(req, { root = root })
     end,
   })
 end

@@ -42,6 +42,7 @@ M.FILETYPES = {
   javascriptreact = "jsdoc",
   typescript = "jsdoc",
   typescriptreact = "jsdoc",
+  tsx = "jsdoc",
   vue = "jsdoc",
   svelte = "jsdoc",
   python = "docstring",
@@ -332,49 +333,50 @@ local function comment_prefix(lines, syntax)
     end
     return nil
   end
-  local doc, i, n = {}, 1, 0
+  local doc, i = {}, 1
   local bare ---@type string?  indentation + leader of the line comment before (nil after a block comment)
+  local gap ---@type string?  pending paragraph break, only emitted before another line comment
   while i <= #lines do
     local t = vim.trim(lines[i])
     local opening, closing = block(t)
+    -- An echoed directive stays with the item. Lines inside a block are literal examples.
+    local directive = matches(t, syntax.directives)
     if t == "" then
-      local j = i
-      while j <= #lines and vim.trim(lines[j]) == "" do
-        j = j + 1
-      end
-      local nt = vim.trim(lines[j] or "")
-      local line_next = leader_of(nt) ~= nil and not block(nt)
-      if n == 0 or not (line_next or block(nt)) then
-        break
-      end
-      if bare and line_next then
-        doc[#doc + 1] = bare
-      end
-      i = j
+      gap = bare
     elseif matches(t, syntax.skip) then
       return {}, 0, "the proposed comment starts with a file directive, inner doc or attribute"
     elseif opening then
-      local rest = t:sub(#opening + 1)
-      local j = i
+      local j, rest, pos, depth = i, t, #opening + 1, 1
       while true do
-        local cpos = rest:find(closing, 1, true)
-        if cpos then
-          if vim.trim(rest:sub(cpos + #closing)) ~= "" then
-            return {}, 0
+        local cpos = rest:find(closing, pos, true)
+        local nested = syntax.nested and rest:find(opening, pos, true)
+        if nested and (not cpos or nested < cpos) then
+          depth, pos = depth + 1, nested + #opening
+        elseif cpos then
+          depth, pos = depth - 1, cpos + #closing
+          if depth == 0 then
+            if vim.trim(rest:sub(pos)) ~= "" then
+              return {}, 0
+            end
+            break
           end
-          break
+        else
+          j = j + 1
+          if j > #lines then
+            return {}, 0 -- unterminated block
+          end
+          rest, pos = lines[j], 1
         end
-        j = j + 1
-        if j > #lines then
-          return {}, 0 -- unterminated block
-        end
-        rest = lines[j]
       end
-      vim.list_extend(doc, lines, i, j)
-      bare = nil
-      i = j + 1
-      n = i - 1
-    else
+      if not directive then
+        if syntax.detached and syntax.detached(vim.list_slice(lines, i, j)) then
+          return {}, 0, "the proposed comment documents a separate declaration or file"
+        end
+        vim.list_extend(doc, lines, i, j)
+        bare, gap = nil, nil
+      end
+      i = j
+    elseif not directive then
       local leader = leader_of(t)
       if not leader then
         break
@@ -382,13 +384,16 @@ local function comment_prefix(lines, syntax)
       if matches(t, syntax.unsafe_line) then
         return {}, 0, "the proposed line comment could change the following code"
       end
+      if gap then
+        doc[#doc + 1] = gap
+        gap = nil
+      end
       doc[#doc + 1] = lines[i]
       bare = lines[i]:match("^%s*") .. leader
-      i = i + 1
-      n = i - 1
     end
+    i = i + 1
   end
-  return doc, n
+  return doc, #doc > 0 and i - 1 or 0
 end
 
 local DELIMS = { '"""', "'''" }
@@ -472,8 +477,8 @@ local function min_indent(lines)
   return m or 0
 end
 
---- Re-indent `lines` (common indentation removed) to `indent`. Python docstrings whose continuation lines are
---- indented deeper than the opening line (pasted from inside a body) are aligned on their own base.
+--- Re-indent `lines` (common indentation removed) to `indent`. The opening quotes of a Python docstring
+--- must align with the body even when the model indented the rest of the text less.
 ---@param lines string[]
 ---@param indent string
 ---@param docstring? boolean
@@ -482,11 +487,10 @@ function M.reindent(lines, indent, docstring)
   local base_first = min_indent(lines)
   local base_rest = base_first
   if docstring and #lines > 1 then
-    local first = #(lines[1]:match("^%s*"))
-    local rest = min_indent(vim.list_slice(lines, 2))
+    base_first = #(lines[1]:match("^%s*"))
     local last = vim.trim(lines[#lines])
-    if rest > first and (last == '"""' or last == "'''") then
-      base_first, base_rest = first, rest
+    if last == '"""' or last == "'''" then
+      base_rest = min_indent(vim.list_slice(lines, 2))
     end
   end
   local out = {}
@@ -551,7 +555,7 @@ function M.parse(text, target, code, syntax)
         target.filetype or vim.bo[target.buf].filetype
       )
   end
-  local choices, problem = candidates(text, function(l)
+  local function begins(l)
     if target.docstring then
       return docstring_open(l) ~= nil
     end
@@ -561,7 +565,8 @@ function M.parse(text, target, code, syntax)
       end
     end
     return syntax.block ~= nil and starts(l, syntax.block[1])
-  end)
+  end
+  local choices, problem = candidates(text, begins)
   if problem then
     return nil, problem
   end
@@ -574,10 +579,13 @@ function M.parse(text, target, code, syntax)
     end
   end
 
+  local function is_echo(line)
+    return line == "" or exact[line] or echoed(line, known)
+  end
+
   local function echoes_only(lines, first)
     for i = first, #lines do
-      local line = vim.trim(lines[i])
-      if line ~= "" and not exact[line] and not echoed(line, known) then
+      if not is_echo(vim.trim(lines[i])) then
         return false
       end
     end
@@ -587,13 +595,6 @@ function M.parse(text, target, code, syntax)
   ---@param lines string[]
   ---@return string[]? doc, string? err
   local function docstring(lines)
-    -- An echoed `def ...:` header (and decorators) before the docstring. Never the docstring's opening line: the
-    -- model is told to keep what is still right, and a summary line it kept is a line of the item (of its old
-    -- docstring) as well. Every update that kept it was refused as "not a docstring".
-    while #lines > 0 and not docstring_open(lines[1]) and echoed(lines[1], known) do
-      table.remove(lines, 1)
-    end
-    lines = trim_blank(lines)
     local n = docstring_prefix(lines)
     if n == 0 then
       return nil, "the AI answer is not a docstring"
@@ -608,10 +609,6 @@ function M.parse(text, target, code, syntax)
   ---@return string[]? doc, string? err
   local function comment(lines)
     ---@cast syntax slop.doc.Syntax
-    -- tool directives (`// eslint-disable-next-line`) stay above the item in the buffer: drop an echoed copy
-    lines = trim_blank(vim.tbl_filter(function(l)
-      return not matches(vim.trim(l), syntax.directives)
-    end, lines))
     local doc, n, err = comment_prefix(lines, syntax)
     if n == 0 then
       return nil, err or "the AI answer is not a comment or has an invalid block delimiter"
@@ -637,6 +634,15 @@ function M.parse(text, target, code, syntax)
   -- the first reading of the answer that is a doc; else what was wrong with the likeliest one
   local first_err
   for _, lines in ipairs(choices) do
+    -- Drop an echoed header, including short lines of a split signature. Stop at the doc even
+    -- if its summary also occurs in the source (an update to an existing Python docstring).
+    local first = 1
+    while lines[first] and not begins(vim.trim(lines[first])) and is_echo(vim.trim(lines[first])) do
+      first = first + 1
+    end
+    if first > 1 then
+      lines = vim.list_slice(lines, first)
+    end
     local doc, err
     if target.docstring then
       doc, err = docstring(lines)

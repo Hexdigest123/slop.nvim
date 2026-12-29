@@ -228,50 +228,53 @@ function M.snip_closers(text, next_lines, tabstop)
     if l:match("%S") then
       doc[#doc + 1] = l
     end
-    if #doc >= 8 then
+    if #doc >= #lines - 1 then
       break
     end
   end
   if #doc == 0 then
     return text
   end
-  -- trailing closer-only block of the completion
-  local first_closer = #lines + 1
-  for i = #lines, 2, -1 do
-    if M.is_closer(lines[i]) or not lines[i]:match("%S") then
-      first_closer = i
-    else
-      break
-    end
-  end
-  if first_closer > #lines then
-    return text
-  end
+  -- Only a suffix of the trailing closers may be redundant: an inner
+  -- `end` can be new even when the document supplies the outer `end`.
   local closers = {}
-  for i = first_closer, #lines do
+  for i = #lines, 2, -1 do
     if lines[i]:match("%S") then
-      closers[#closers + 1] = lines[i]
+      if #closers == #doc or not M.is_closer(lines[i]) then
+        break
+      end
+      table.insert(closers, 1, i)
     end
   end
-  -- does the document continue with the same closers?
-  local matched = 0
-  for i, line in ipairs(closers) do
-    local c, d = vim.trim(line), doc[i] and vim.trim(doc[i])
-    if d and repeated_closer(c, d) and indent_width(line, ts) == indent_width(doc[i], ts) then
-      matched = i
-    else
-      break
+  for start, first in ipairs(closers) do
+    for i = start, #closers do
+      local line, following = lines[closers[i]], doc[i - start + 1]
+      if
+        indent_width(line, ts) ~= indent_width(following, ts)
+        or not repeated_closer(vim.trim(line), vim.trim(following))
+      then
+        break
+      end
+      if i == #closers then
+        return (table.concat(lines, "\n", 1, first - 1):gsub("%s+$", ""))
+      end
     end
-  end
-  if matched == #closers and matched > 0 then
-    local kept = vim.list_slice(lines, 1, first_closer - 1)
-    return (table.concat(kept, "\n"):gsub("%s+$", ""))
   end
   return text
 end
 
 local OPENS = { ["("] = true, ["["] = true, ["{"] = true, ["<"] = true }
 local OPENER_OF = { [")"] = "(", ["]"] = "[", ["}"] = "{", [">"] = "<" }
+
+local function angle_bracket(s, i)
+  local left = s:sub(i - 1, i - 1)
+  if s:sub(i + 1, i + 1) == "=" or (s:sub(i, i) == ">" and left:match("[=-]")) then
+    return false -- comparisons and arrows
+  end
+  -- Space inside a generic is legal, including `List< Map< K, V > > ;`.
+  -- A spaced comparison (`x < y`) has an operand on the right.
+  return not (left:match("%s") and s:find("^[ \t]+[^%s%)%]}>:;,{]", i + 1))
+end
 
 --- Bracket closers in `s` without an opener before them, and the quote `s` ends inside of (if any). Brackets inside
 --- strings do not count. `quotes`: the characters that delimit strings; `angle`: `<` `>` are brackets too (but not
@@ -297,10 +300,10 @@ local function scan(s, quotes, angle)
     elseif quotes[c] then
       quote = c
     elseif OPENS[c] then
-      if c ~= "<" or (angle and not s:sub(i + 1, i + 1):match("[%s=]")) then
+      if c ~= "<" or (angle and angle_bracket(s, i)) then
         depth[c] = depth[c] + 1
       end
-    elseif OPENER_OF[c] and (c ~= ">" or (angle and not s:sub(i - 1, i - 1):match("[%s=-]"))) then
+    elseif OPENER_OF[c] and (c ~= ">" or (angle and angle_bracket(s, i))) then
       local o = OPENER_OF[c]
       if depth[o] > 0 then
         depth[o] = depth[o] - 1
@@ -313,17 +316,40 @@ local function scan(s, quotes, angle)
   return unmatched, quote
 end
 
---- Does `rest` at the end of `text` repeat the rest of the line the document already has? Without closers in it
---- (`then`, `;`): yes. With closers the suggestion's own one looks just the same (`print(|)` + `len(x)`): only when
---- it leaves the line with a closer too many, or inside a string.
+--- How many bytes at the end of `text` repeat the rest of the line?
 ---@param before string
 ---@param text string
 ---@param after string
 ---@param rest string
----@return boolean
-local function repeats_rest(before, text, after, rest)
+---@return integer
+local function rest_overlap(before, text, after, rest)
+  local closers = rest:match("^[%)%]}>\"'`]+") or ""
+  if #closers > 0 and #closers < #rest then
+    -- `){` and `) {` echo the same suffix. Count bytes in the reply;
+    -- the document supplies its own spacing on insertion.
+    local tail = text:match("%S([ \t]*[:{;,])$")
+    if tail and vim.trim(rest:sub(#closers + 1)) == tail:sub(-1) then
+      rest = closers .. tail
+    end
+  end
+  if not vim.endswith(text, rest) then
+    -- A stream may have reached only the first closer in `));`. Never
+    -- treat a partial word as an echo when mid_line = "always".
+    local n = math.min(#text, #closers)
+    while n > 0 and text:sub(-n) ~= closers:sub(1, n) do
+      n = n - 1
+    end
+    if n == 0 then
+      return 0
+    end
+    rest = closers:sub(1, n)
+  elseif #closers > 0 and #closers < #rest then
+    -- Check just the leading closers: the `{` in an echoed `}] {`
+    -- would otherwise mask the redundant `}`.
+    text = text:sub(1, #text - #rest + #closers)
+  end
   if not rest:find("[%)%]}>\"'`]") then
-    return true
+    return #rest
   end
   local angle = rest:find(">", 1, true) ~= nil
   local quotes = { ['"'] = true, ["'"] = true, ["`"] = true }
@@ -334,11 +360,20 @@ local function repeats_rest(before, text, after, rest)
     base, open = scan(before .. after, quotes, angle)
   end
   local unmatched, quote = scan(before .. text .. after, quotes, angle)
-  return unmatched > base or quote ~= nil
+  if quote then
+    return #rest
+  end
+  local extra = unmatched - base
+  if extra <= 0 then
+    return 0
+  end
+  -- In f(g(|)) the reply len(x)) overlaps both closers but owns one.
+  local brackets = rest:match("^[%)%]}>]+") or ""
+  return #rest - math.max(0, #brackets - extra)
 end
 
 --- Mid-line: if the completion ends with the existing rest of the line, drop that ending (no duplicates on accept).
---- A closer that belongs to the completion itself stays (see repeats_rest()).
+--- A closer that belongs to the completion itself stays (see rest_overlap()).
 ---@param text string
 ---@param after string
 ---@param before? string                    the line up to the cursor (to match brackets and quotes)
@@ -350,22 +385,25 @@ function M.trim_rest_of_line(text, after, before)
   end
   before = before or ""
   local function strip(s)
-    s = s:sub(1, #s - #rest)
+    s = s:gsub("%s+$", "")
+    local n = rest_overlap(before, s, after, rest)
+    if n == 0 then
+      return nil
+    end
+    s = s:sub(1, #s - n)
     if after:match("^%s") then
       s = s:gsub("[ \t]+$", "")
     end
     return s
   end
-  local stripped = text:gsub("%s+$", "")
-  if #stripped >= #rest and stripped:sub(-#rest) == rest and repeats_rest(before, stripped, after, rest) then
-    return strip(stripped)
+  local stripped = strip(text)
+  if stripped then
+    return stripped
   end
   -- the rest of the line at the end of the FIRST line of a multi-line completion
   local first, more = text:match("^([^\n]*)(\n.*)$")
-  if first and #first >= #rest and first:sub(-#rest) == rest and repeats_rest(before, first, after, rest) then
-    return strip(first) .. more
-  end
-  return text
+  local head = first and strip(first)
+  return head and head .. more or text
 end
 
 --- Normalise indentation of lines 2.. to the buffer style.
@@ -414,11 +452,28 @@ end
 -- one blank preamble line only when we need a single line inside existing
 -- text. Preserve newlines that start a block, including after `def f():`.
 local function normalize_reply(text, pctx)
-  text = text:gsub("\r\n", "\n")
+  text = text:gsub("\r\n", "\n"):gsub("\r$", "") -- a chunk can end between CR and LF
   if pctx.chat and pctx.multiline == false and (pctx.after or ""):match("%S") then
     text = text:gsub("^[ \t]*\n", "", 1)
   end
   return text
+end
+
+-- Chat models sometimes repeat the typed indentation or last word. Decide
+-- where the block ends using the same first line as the final insertion.
+local function chat_lead(pctx)
+  if pctx.chat then
+    local before = pctx.before or ""
+    return before:match("^%s+$") or before:match("(%S%S+)$")
+  end
+end
+
+local function strip_echo(text, pctx)
+  local lead = chat_lead(pctx)
+  if lead and vim.startswith(text, lead) then
+    return text:sub(#lead + 1), lead
+  end
+  return text, ""
 end
 
 --- Processing applied while streaming: returns the text to display and whether generation can stop now.
@@ -436,15 +491,13 @@ function M.partial(text, pctx)
   end
   local max = pctx.max_lines or 20
   local lines = vim.split(text, "\n", { plain = true })
-  if #lines > max + 1 then
-    return table.concat(vim.list_slice(lines, 1, max), "\n"), true
-  end
   -- only judge complete lines (the last one may still grow)
-  local complete = table.concat(vim.list_slice(lines, 1, #lines - 1), "\n")
-  if #lines > 1 then
-    local cut, was_cut = M.trim_block(complete, pctx)
-    if was_cut then
-      return cut, true
+  local complete = math.min(#lines - 1, max)
+  if complete > 0 or complete == max then
+    local body, echo = strip_echo(table.concat(lines, "\n", 1, complete), pctx)
+    local cut, was_cut = M.trim_block(body, pctx)
+    if was_cut or complete == max then
+      return echo .. cut, true -- keep the raw prefix for preview() and process()
     end
   end
   return text, false
@@ -457,12 +510,9 @@ end
 ---@param pctx slop.complete.PPContext
 ---@return string
 function M.preview(text, pctx)
-  if pctx.chat then
-    local before = pctx.before or ""
-    local lead = before:match("^%s+$") and before or before:match("(%S+)$")
-    if lead and #text < #lead and vim.startswith(lead, text) then
-      return "" -- may still turn out to repeat what was typed: nothing to show yet
-    end
+  local lead = chat_lead(pctx)
+  if lead and #text < #lead and vim.startswith(lead, text) then
+    return "" -- may still turn out to repeat what was typed: nothing to show yet
   end
   return M.process(text, pctx)
 end
@@ -473,18 +523,7 @@ end
 ---@return string
 function M.process(text, pctx)
   text = normalize_reply(text or "", pctx)
-  if pctx.chat then
-    -- chat models tend to repeat the typed indentation / the start of the line
-    local before = pctx.before or ""
-    if before:match("^%s+$") and vim.startswith(text, before) then
-      text = text:sub(#before + 1)
-    else
-      local tail = before:match("(%S+)$")
-      if tail and #tail >= 2 and vim.startswith(text, tail) then
-        text = text:sub(#tail + 1)
-      end
-    end
-  end
+  text = strip_echo(text, pctx)
   if pctx.multiline == false then
     local nl = text:find("\n", 1, true)
     if nl then

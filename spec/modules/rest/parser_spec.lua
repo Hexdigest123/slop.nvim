@@ -136,6 +136,15 @@ describe("rest parser", function()
     assert.are.same({ a = "2", b = "late" }, parser.file_vars(out, out.requests[2]))
   end)
 
+  it("recognises declarations among headers and keeps assignment lines in the body", function()
+    local out = parse("POST /{{id}}\nX-A: 1\n@id = blue\nX-B: 2\n\n@id = green")
+    local r = out.requests[1]
+    assert.same({}, out.warnings)
+    assert.same({ id = "blue" }, parser.file_vars(out, r))
+    assert.same({ { "X-A", "1" }, { "X-B", "2" } }, r.headers)
+    assert.equal("@id = green", r.body)
+  end)
+
   it("ignores script blocks and response handlers with warnings", function()
     local out = parse(
       "### a\nPOST /a\n\n{\"x\":1}\n\n> {%\n  client.global.set('t', response.body.t);\n%}\n>> ./out.json\n### b\n"
@@ -180,6 +189,12 @@ describe("rest parser", function()
   it("parse_duration()", function()
     assert.equal(10000, parser.parse_duration("10s"))
     assert.equal(10000, parser.parse_duration("10"))
+    assert.equal(1001, parser.parse_duration("1.001s"))
+    assert.equal(999, parser.parse_duration("0.99999999999999999s"))
+    assert.equal(19999, parser.parse_duration("0." .. ("3"):rep(340) .. "m"))
+    assert.is_nil(parser.parse_duration(("9"):rep(310) .. "ms"))
+    assert.equal(126, parser.parse_duration("0.0021m"))
+    assert.equal(1, parser.parse_duration("0.0019s"))
     assert.equal(250, parser.parse_duration("250ms"))
     assert.equal(120000, parser.parse_duration("2m"))
     assert.is_nil(parser.parse_duration("x"))
@@ -202,6 +217,12 @@ describe("rest parser", function()
     end
     assert.equal("/3", parser.at(out, 7).url)
     assert.is_nil(parser.at(out, 99))
+  end)
+
+  it("a method followed only by whitespace is still a draft", function()
+    local out = parse("### draft\nGET \t\r\n### ready\nGET /items")
+    assert.is_nil(parser.at(out, 2))
+    assert.equal("/items", parser.at(out, 3).url)
   end)
 
   it("is pure: no vim.api use", function()

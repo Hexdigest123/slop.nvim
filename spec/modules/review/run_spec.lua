@@ -114,6 +114,9 @@ describe("AI review", function()
     has(text, "File: a.txt\n     4   line 4\n")
     has(text, "    11   line 11\n       - line 12\n    12 + changed 12\n    13 + inserted\n    14   line 13\n")
     has(text, "\n   ...\n") -- between two hunks
+    local shown = require("slop.modules.review.run").shown(git("diff", "-U8", "--", "a.txt"))["a.txt"]
+    assert.equal("line 20", shown[21])
+    assert.is_nil(shown[22]) -- first line in the gap between the hunks
     has(text, "    40 + key = <redacted>\n    41   line 40\n")
     has(text, "File: gone.txt\n(deleted file)\n       - x")
     has(text, "File: new name.txt\n(renamed from old name.txt)")
@@ -129,6 +132,30 @@ describe("AI review", function()
     assert.equal("slop: review: reviewing 8 files against the last commit…", notes[1])
     assert.equal("slop: review: no findings", notes[2])
     assert.equal(0, #vim.fn.getqflist())
+  end)
+
+  it("counts empty context even when Git normally omits its space prefix", function()
+    git("config", "diff.suppressBlankEmpty", "true")
+    write("a.txt", { "start", "", "old", "", "end", "" })
+    commit("First")
+    write("a.txt", { "start", "", "new", "", "end", "" })
+    local text = run()
+    has(text, "     2   \n       - old\n     3 + new\n     4   \n     5   end\n     6   ")
+  end)
+
+  it("anchors findings to the reviewed lines when the file shrinks during a request", function()
+    write("a.txt", { "one", "two", "three", "four", "five" })
+    write("b.txt", { "one", "two", "three" })
+    vim.cmd.edit(root .. "/a.txt")
+    reply = function(res)
+      api.nvim_buf_set_lines(0, 0, 2, false, {})
+      vim.cmd("silent write")
+      write("b.txt", { "two", "three" })
+      local text = "a.txt:4-5: warning: last two\nb.txt:3: info: last one"
+      res.json(200, { choices = { { message = { content = text } } } })
+    end
+    run()
+    assert.same({ "a.txt:2-3 warning last two", "b.txt:2-2 info last one" }, listed())
   end)
 
   it("turns findings into comments and quickfix items, in place of those of the last review", function()
@@ -226,6 +253,7 @@ describe("AI review", function()
     assert.equal("a/b.lua|12-12|warning|breaks", one("- `a/b.lua:12`: **warning**: breaks"))
     assert.equal("a/b.lua|12-15|warning|breaks", one("1. **a/b.lua:12-15**: Warning: breaks"))
     assert.equal("a/b.lua|12-15|error|breaks", one("* a/b.lua:12–15: [critical] - breaks"))
+    assert.equal("a/b.lua|12-15|warning|-1 is invalid", one("`a/b.lua:12–15` – warn:-1 is invalid"))
     assert.equal("a/b.lua|12-12|info|breaks: badly", one("./a/b.lua:12:5: nit: breaks: badly"))
     assert.equal("a/b.lua|12-12|info|this breaks", one("`a/b.lua`:12 - this breaks"))
     assert.equal("my file.lua|3-3|error|x", one("my file.lua:3: error: x"))
@@ -234,6 +262,7 @@ describe("AI review", function()
     assert.is_nil(one("```"))
     assert.is_nil(one("The time is 12:30 now."))
     assert.is_nil(one("a.lua:12:"))
+    assert.is_nil(one("a.lua:12: **warning:**"))
 
     write("a.txt", { "one" })
     reply = "I think it is mostly fine, but `one` is a strange word."
@@ -264,6 +293,23 @@ describe("AI review", function()
       return noted("failed: .*bad model")
     end)
     assert.same({ "a.txt:1-1 error first" }, listed()) -- what the last review found is still true
+  end)
+
+  it("does not send an empty review when even the file summaries are folded", function()
+    write("a.txt", { ("line "):rep(200) })
+    for _, limit in ipairs({ 1, 200 }) do
+      notes = {}
+      slop.setup({
+        ai = { api = { service = "openai", model = "test", url = srv.url, api_key = false, stream = false } },
+        review = { max_diff_chars = limit },
+      })
+      vim.cmd("Slop review")
+      wait(function()
+        return noted("increase review%.max_diff_chars") or #srv.requests > 0
+      end)
+      assert.equal(0, #srv.requests)
+      assert.is_false(require("slop.modules.review.run").cancel())
+    end
   end)
 
   it("shares the budget between files and says so", function()

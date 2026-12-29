@@ -122,6 +122,11 @@ describe("rest chain", function()
     assert.are.same({ "refresh" }, names((chain.plan(by.refresh, opts))))
   end)
 
+  it("dynamic arguments containing .response.body are not dependencies", function()
+    local by, opts = setup("@id = {{$dotenv order.response.body.id}}\n### show\nGET /{{id}}")
+    assert.same({ "show" }, names(assert(chain.plan(by.show, opts))))
+  end)
+
   it("unknown dependencies are errors", function()
     local by, opts = setup("# @name a\n# @depends ghost\nGET /a")
     local plan, err = chain.plan(by.a, opts)

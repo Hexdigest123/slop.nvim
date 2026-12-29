@@ -356,8 +356,9 @@ end
 --- Last header row of `node`: the end row of the last child before its body (comments ignored); the start row when
 --- the node has no body (literals, case labels, sections).
 ---@param node TSNode
+---@param lang? string
 ---@return integer
-function M.header_last(node)
+function M.header_last(node, lang)
   local srow = node:start()
   local last = srow
   local n = 0
@@ -376,6 +377,10 @@ function M.header_last(node)
         er = er - 1
       end
       last = math.max(last, er)
+      -- Lua omits the block node for an empty or comment-only body.
+      if lang == "lua" and (t == "parameters" or t == "then" or t == "do") then
+        return last
+      end
     end
   end
   return srow
@@ -395,8 +400,8 @@ end
 ---@return vim.treesitter.LanguageTree? parser  nil without a parser
 ---@return boolean ready  false: being parsed, `on_ready` follows
 function M.parser(buf, rows, on_ready)
-  local ok, parser = pcall(vim.treesitter.get_parser, buf, nil, { error = false })
-  if not ok or not parser then
+  local parser = require("slop.core.ts").parser(buf)
+  if not parser then
     return nil, false
   end
   local vok, valid = pcall(parser.is_valid, parser, nil, rows)
@@ -453,7 +458,7 @@ function M.candidates(buf, row, col, user, on_ready)
       end
     end
   end
-  local found = {} ---@type {row: integer, col: integer, erow: integer, last: integer}[]
+  local found = {} ---@type slop.context.Candidate[]
   local error_row
   parser:for_each_tree(function(tstree, ltree)
     if not tstree then
@@ -474,7 +479,7 @@ function M.candidates(buf, row, col, user, on_ready)
       if erow > srow and srow <= row and M.is_context(lang, node:type(), user) then
         local start, col0 = header_start(node, lang)
         if start and col0 and start <= row and erow > start then
-          found[#found + 1] = { row = start, col = col0, erow = erow, last = math.max(start, M.header_last(node)) }
+          found[#found + 1] = { row = start, col = col0, last = math.max(start, M.header_last(node, lang)) }
         end
       end
       node = node:parent()
@@ -484,7 +489,7 @@ function M.candidates(buf, row, col, user, on_ready)
     if a.row ~= b.row then
       return a.row < b.row
     end
-    return a.erow > b.erow
+    return a.col < b.col -- nested scopes can share both their first and last rows
   end)
   local out = {} ---@type slop.context.Candidate[]
   for _, f in ipairs(found) do
@@ -492,7 +497,7 @@ function M.candidates(buf, row, col, user, on_ready)
     if prev and prev.row == f.row then
       prev.last = math.max(prev.last, f.last)
     else
-      out[#out + 1] = { row = f.row, col = f.col, last = f.last }
+      out[#out + 1] = f
     end
   end
   return out, error_row
@@ -515,22 +520,29 @@ function M.pick(cands, top, limit, cfg, pos)
     return {}, 0
   end
   local groups, h = {}, 0 ---@type slop.context.Group[], integer
-  for _, c in ipairs(cands) do
+  for i, c in ipairs(cands) do
     -- Include a start under the separator if it fits. A start at `max` could only push other headers out.
     local p = pos(c.row)
     if (p < h or (cfg.separator and h > 0 and p == h)) and p < max then
-      local n = math.min(c.last - c.row + 1, cfg.multiline_threshold)
+      local n = math.min(c.last - c.row + 1, cfg.multiline_threshold, max)
+      -- A nested scope may start within the outer header. Count their shared rows only once.
+      if cands[i + 1] then
+        n = math.min(n, cands[i + 1].row - c.row)
+      end
+      -- Trim before testing the next start: a row exposed by trimming mustn't push out more parents.
+      while h + n > max and cfg.trim_scope ~= "inner" and p <= h do
+        -- Removing the last start at or above the topline would make every remaining start visible.
+        if pos((groups[2] or c).row) > 0 then
+          break
+        end
+        h = h - table.remove(groups, 1).rows
+      end
+      if h + n > max or p > h then
+        break
+      end
       groups[#groups + 1] = { row = c.row, col = c.col, rows = n }
       h = h + n
     end
-  end
-  while h > max and #groups > 1 do
-    local g = table.remove(groups, cfg.trim_scope == "inner" and #groups or 1)
-    h = h - g.rows
-  end
-  if h > max then
-    groups[1].rows = max
-    h = max
   end
   -- trimming removed rows that hid later starts: drop the groups whose start row is now visible below the float,
   -- else that line shows twice (one drawn exactly over its own row is harmless)
@@ -644,9 +656,11 @@ function M.compute(win, cfg, limit, on_ready, recover)
     end
     return M.pick(cands, top, limit, cfg, pos)
   end
-  -- topline: the context of the first row below the float; re-evaluated until the height is stable
-  local h, groups = 0, {}
-  for _ = 1, 4 do
+  -- Topline mode can reveal one more header row per pass. Stop on a repeated height:
+  -- the result is stable, or the float straddles the end of a scope and cycles.
+  local h, groups, seen = 0, {}, {}
+  while not seen[h] do
+    seen[h] = true
     -- the first row below the float and its border (filler lines above the topline belong to it)
     local below = h + (cfg.separator and h > 0 and 1 or 0)
     local row = below < fill and top or height({ max_height = below - fill + 1 }).end_row
@@ -661,18 +675,9 @@ function M.compute(win, cfg, limit, on_ready, recover)
         c.last = math.min(c.last, row - 1)
       end
     end
-    local nh
-    groups, nh = M.pick(cands, top, limit, cfg, pos)
-    if nh == h then
-      break
-    end
-    h = nh
+    groups, h = M.pick(cands, top, limit, cfg, pos)
   end
-  local total = 0
-  for _, g in ipairs(groups) do
-    total = total + g.rows
-  end
-  return groups, total
+  return groups, h
 end
 
 --- Enclosing context nodes of the cursor that start above the cursor row, innermost first (for go_to_context).

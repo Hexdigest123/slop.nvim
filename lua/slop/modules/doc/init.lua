@@ -172,9 +172,9 @@ return {
     local buf = vim.api.nvim_get_current_buf()
     local ft = vim.bo[buf].filetype
     if ft ~= "" then
-      local tok, tlang = pcall(require("slop.core.ts").lang, buf)
-      if tok and tlang then
-        h.ok(("current buffer (%s): treesitter parser `%s`"):format(ft, tlang))
+      local lang = require("slop.core.ts").lang(buf)
+      if lang then
+        h.ok(("current buffer (%s): treesitter parser `%s`"):format(ft, lang))
       else
         h.info(("current buffer (%s): no treesitter parser, doc cannot find items here"):format(ft))
       end

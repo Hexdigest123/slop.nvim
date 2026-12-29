@@ -88,8 +88,8 @@ function M.shown(diff)
   local files = {}
   for _, file in ipairs(git.split_diff(diff)) do
     local lines = {}
-    walk(file.text, function() end, function(_, line, number)
-      if number then
+    walk(file.text, function() end, function(sign, line, number)
+      if number and sign ~= "@" then
         lines[number] = line
       end
     end)
@@ -116,6 +116,19 @@ end
 ---@field severity "error"|"warning"|"info"
 ---@field text string
 
+local function description(tail)
+  local word, after = tail:match("^[%[(]?(%a+)[%])]?[`*]*%s*(.*)$")
+  local severity = word and SEVERITY[word:lower()]
+  if severity then
+    local text = after:match("^:(.*)") or after:match("^%-+(.*)") or after:match("^–(.*)")
+    if text then
+      -- Drop closing markup in **warning:** but keep the opening backtick in warning:`code`.
+      return severity, vim.trim((text:gsub("^[`*]+%f[%s%z]", "")))
+    end
+  end
+  return nil, vim.trim(tail)
+end
+
 --- The findings of a reply. Models add list markers, backticks, bold type, ranges and columns; none of that matters.
 ---@param reply string
 ---@return slop.review.Finding[]
@@ -123,14 +136,17 @@ function M.parse(reply)
   local out, more = {}, false
   for _, line in ipairs(util.lines((reply:gsub("\r", "")))) do
     local rest = line:gsub("^%s*[-*•]+%s+", ""):gsub("^%s*%d+[.)]%s+", ""):gsub("^[%s`*]+", "")
-    local path, first, tail = rest:match("^([^`*]-[^%s`*:])`?:(%d+)(.*)$")
-    if path and (path:find("[/.]") or not path:find("%s")) then -- (no path: "It starts at 12:30 then")
-      tail = tail:gsub("–", "-")
-      local last = tail:match("^%-L?(%d+)")
-      tail = tail:gsub("^%-L?%d+", ""):gsub("^:%d+", ""):gsub("^[%s`*:-]+", "")
-      local word, text = tail:match("^[%[(]?(%a+)[%])]?[`*]*%s*[:-]+[`*]*%s*(.+)$")
-      local severity = word and SEVERITY[word:lower()]
-      text = vim.trim(severity and text or tail)
+    local path, first, tail = rest:match("^([^`*]-[^%s`*:])[`*]*:L?(%d+)([^%w./].*)$")
+    local last, severity, text
+    if path then
+      -- A column may follow either line number. Keep en dashes in the message itself.
+      tail = tail:gsub("^:%d+", ""):gsub("^–", "-")
+      last = tail:match("^%-L?(%d+)")
+      tail = tail:gsub("^%-L?%d+", ""):gsub("^:%d+", "")
+      severity, text = description((tail:gsub("^[%s`*:-]+", ""):gsub("^–[%s`*]*", "")))
+    end
+    -- Require a severity for bare names with spaces (otherwise "It starts at 12:30 then").
+    if path and (severity or path:find("[/.]") or not path:find("%s")) then
       more = text ~= ""
       if more then
         first, last = tonumber(first), tonumber(last)
@@ -170,7 +186,9 @@ local function publish(job, findings)
     end
     local now, reviewed = files[path], job.shown[f.path] or {}
     if now then
-      local first, last = math.min(f.first, #now), math.min(f.last, #now)
+      -- A shorter file can still contain the reviewed lines, further up.
+      local first = reviewed[f.first] and f.first or math.min(f.first, #now)
+      local last = reviewed[f.last] and f.last or math.max(first, math.min(f.last, #now))
       local text = {}
       for i = first - 1, last + 1 do
         text[#text + 1] = reviewed[i] or now[i] or "" -- (the file can have changed since)
@@ -184,7 +202,7 @@ local function publish(job, findings)
         text = f.text,
         severity = f.severity,
         ai = true,
-      })
+      }, now)
     else
       unplaced[#unplaced + 1] = { text = ("%s:%d: %s"):format(f.path, f.first, f.text) }
     end
@@ -319,6 +337,12 @@ local function send(job, diff)
     current = nil
     return notify("nothing to review: " .. job.empty, vim.log.levels.WARN)
   end
+  local numbered = M.number(budgeted)
+  if numbered == "" then
+    -- A folded summary has no file sections and produces an empty request.
+    current = nil
+    return notify("nothing fits in the review: increase review.max_diff_chars", vim.log.levels.WARN)
+  end
   job.shown = M.shown(diff)
   local partly = 0
   for _, file in ipairs(files) do
@@ -334,7 +358,7 @@ local function send(job, diff)
     local handle = backend.request("review", cfg, {
       cwd = job.root,
       system = instructions(job.root, loaded),
-      messages = { { role = "user", content = util.utf8(M.number(budgeted)) } },
+      messages = { { role = "user", content = util.utf8(numbered) } },
       timeout = cfg.timeout,
       max_tokens = cfg.max_tokens,
       temperature = 0.1,
@@ -409,7 +433,8 @@ function M.start(base)
   end
 
   local function diff(commit)
-    local args = { "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "-M" }
+    local args = { "diff" }
+    vim.list_extend(args, { "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "-M" })
     vim.list_extend(args, { "--src-prefix=a/", "--dst-prefix=b/", "-U" .. CONTEXT, commit, "--" })
     run(args, { env = index and { GIT_INDEX_FILE = index } or nil }, function(res)
       if index then

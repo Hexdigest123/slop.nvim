@@ -227,6 +227,7 @@ describe("progress module", function()
     assert.equal(1, #p.items())
     assert.equal("success", p.items()[1].status)
     lsp("report", "u", { message = "orphan" }) -- no begin pending (Neovim carried no title over)
+    lsp("report", "u", { title = vim.NIL, message = "still orphaned" })
     lsp("full", "w", { items = {} }) -- no work-done progress at all
     assert.equal(1, #p.items())
     -- a report of a task whose begin was only missed here (module loaded / window cleared mid-task): Neovim
@@ -484,8 +485,12 @@ describe("progress module", function()
   end)
 
   it("records distinct results under a reused ID and ignores duplicate finals and late cancels", function()
-    setup()
-    local opts = { status = "success", id = "myplug.build", title = "build" }
+    setup({ linger = 10 })
+    local clock, now = require("slop.modules.progress.store"), 100
+    clock.now = function()
+      return now
+    end
+    local opts = { status = "success", id = "myplug.build", title = "build", source = " my\tplug " }
     echo("done", opts)
     echo("done", opts)
     assert.equal(1, #p.history())
@@ -504,6 +509,10 @@ describe("progress module", function()
     opts.status = "success"
     echo("done", opts)
     assert.equal(3, #p.history())
+    now = now + 10 -- expired, but no ticker frame has pruned it yet
+    slop.setup({ progress = { linger = 100 } })
+    echo("done", opts)
+    assert.equal(4, #p.history())
   end)
 
   it("an ignored cancellation request leaves the spinner running until its owner finishes", function()
@@ -616,6 +625,7 @@ describe("progress module", function()
       local opts = { source = "slop", title = "edit " .. i, id = "task." .. i, status = "running" }
       echo("working", opts)
       assert.equal(2, #p.items())
+      assert.equal(1, p.items()[1].ai_id, "a delayed spinner keeps the original display position")
       ai("RequestFinished", { id = i, progress_id = opts.id })
       opts.status = "success"
       echo("done", opts)
@@ -902,14 +912,25 @@ describe("progress module", function()
   end)
 
   it("schema rejects bad values; health runs without setup", function()
-    require("slop.config").setup({ progress = { linger = "x", window = { winblend = 200 } } })
+    require("slop.config").setup({ progress = { linger = "x", max_items = 1.5, window = { winblend = 200 } } })
     local errs = table.concat(require("slop.config").errors("progress"), "\n")
     assert.matches("progress.linger", errs)
+    assert.matches("progress.max_items", errs)
     assert.matches("progress.window.winblend", errs)
-    -- a style nvim_open_win() rejects would make every render fail silently (no window, ever)
-    require("slop.config").setup({ progress = { window = { border = "fancy" } } })
-    assert.matches("progress.window.border", table.concat(require("slop.config").errors("progress"), "\n"))
-    for _, b in ipairs({ "", "bold", "shadow", "solid", { "+", "-", "+", "|", "+", "-", "+", "|" } }) do
+    -- Bad float options can otherwise break every redraw; a multiline icon also breaks the history buffer.
+    require("slop.config").setup({
+      progress = { window = { zindex = 0, winblend = 1.5 }, icons = { success = "ok\n" } },
+    })
+    errs = table.concat(require("slop.config").errors("progress"), "\n")
+    assert.matches("progress.window.zindex", errs)
+    assert.matches("progress.window.winblend", errs)
+    assert.matches("progress.icons.success", errs)
+    for _, b in ipairs({ "fancy", {}, { "+", "-", "+" }, { "", "-" }, { "界" }, { { "x", false } } }) do
+      require("slop.config").setup({ progress = { window = { border = b } } })
+      assert.matches("progress.window.border", table.concat(require("slop.config").errors("progress"), "\n"))
+    end
+    local custom = { "+", "-", "+", "|", "+", "-", "+", "|" }
+    for _, b in ipairs({ "", "bold", "shadow", "solid", { { "x", "FloatBorder" } }, custom }) do
       require("slop.config").setup({ progress = { window = { border = b } } })
       assert.are.same({}, require("slop.config").errors("progress"), vim.inspect(b))
     end

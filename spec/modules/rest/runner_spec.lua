@@ -32,6 +32,12 @@ describe("rest runner", function()
         nil,
       },
       {
+        "long timeouts keep milliseconds beyond six significant digits",
+        base({ timeout = 1000001 }),
+        { "-sS", "--globoff", "--max-time", "1000.001" },
+        nil,
+      },
+      {
         "POST body on stdin, headers in order",
         base({ method = "POST", headers = { { "A", "1" }, { "A", "2" }, { "Empty", "" } }, body = "{}" }),
         {
@@ -228,11 +234,13 @@ describe("rest runner", function()
     end)
 
     it("splices < includes raw (no variable expansion) relative to the .http file", function()
-      local dir = h.tmpdir("inc")
+      local dir = h.tmpdir("inc") .. "/$HOME"
       h.write(dir .. "/data/p.json", '{"raw": "{{notexpanded}}"}\n')
       local r = req("POST /a\n\n{{pre}}\n< ./data/p.json", dir .. "/a.http")
       local out = assert(runner.resolve(r, opts({ file = { pre = "first" } })))
       assert.equal('first\n{"raw": "{{notexpanded}}"}', out.body)
+      h.write(dir .. "/data/p.json", '{"value":1}\r\n')
+      assert.equal('first\n{"value":1}', runner.resolve(r, opts({ file = { pre = "first" } })).body)
       local missing = req("POST /a\n\n< ./nope.json", dir .. "/a.http")
       local o2, err = runner.resolve(missing, opts())
       assert.is_nil(o2)

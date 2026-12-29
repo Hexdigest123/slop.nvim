@@ -51,8 +51,18 @@ function M.debounce(fn, ms)
   return setmetatable(obj, {
     __call = function(_, ...)
       args, n = { ... }, select("#", ...)
+      local pending = args
       timer:stop()
-      timer:start(ms, 0, vim.schedule_wrap(run))
+      timer:start(
+        ms,
+        0,
+        vim.schedule_wrap(function()
+          -- stop() can't retract an earlier callback already queued on the main loop.
+          if args == pending then
+            run()
+          end
+        end)
+      )
     end,
   })
 end
@@ -395,14 +405,27 @@ function M.visual_range(buf)
   -- Charwise (a block counts as its charwise span). getregionpos() applies 'selection' (exclusive leaves
   -- out the character at the end) and reports the last byte of the last character (multibyte, composing).
   local exclusive = vim.o.selection == "exclusive"
-  local ok, region = pcall(vim.fn.getregionpos, s, e, { type = "v", exclusive = exclusive })
+  -- Keep an endpoint just past the text: otherwise a backward selection starting
+  -- on the line break reports column zero and includes the entire first line.
+  local ok, region = pcall(vim.fn.getregionpos, s, e, { type = "v", exclusive = exclusive, eol = true })
   if ok and type(region) == "table" and #region > 0 then
     local first, last = region[1][1], region[#region][2]
+    local scol = math.max(first[3] - 1, 0)
     if exclusive and last[2] < e[2] then
       -- the end is the first column of its line: the selection stops after the previous line break
-      return { first[2] - 1, math.max(first[3] - 1, 0), erow, 0 }
+      return { first[2] - 1, scol, erow, 0 }
     end
-    return { first[2] - 1, math.max(first[3] - 1, 0), last[2] - 1, last[3] }
+    if mode == "v" and vim.o.selection == "old" and last[3] == 0 and #region > 1 then
+      -- With 'selection=old' an empty final line is excluded. Starting in
+      -- the indent makes this a linewise operation, including the indent.
+      local line = api.nvim_buf_get_lines(buf, srow, srow + 1, false)[1] or ""
+      if not line:sub(1, scol):find("[^ \t]") then
+        scol = 0
+      end
+      last = region[#region - 1][2]
+    end
+    local line = api.nvim_buf_get_lines(buf, last[2] - 1, last[2], false)[1] or ""
+    return { first[2] - 1, scol, last[2] - 1, math.min(#line, last[3]) }
   end
   local line = api.nvim_buf_get_lines(buf, erow, erow + 1, false)[1] or ""
   local ecol = math.min(e[3], #line)
@@ -423,7 +446,13 @@ function M.take_visual_region(buf)
     return
   end
   local r = M.visual_range(buf)
+  -- An exclusive end at column zero includes the preceding newline, even
+  -- when the next line is blank. Treating it as a whole line would select it too.
+  local after_break = mode == "v" and vim.o.selection == "exclusive" and r[3] > r[1] and r[4] == 0
   vim.cmd("normal! \27") -- :normal saves/restores pending typeahead (feedkeys "x" would run it in Visual mode)
+  if after_break then
+    return r, false
+  end
   local len = #(api.nvim_buf_get_lines(buf, r[3], r[3] + 1, false)[1] or "")
   if mode ~= "v" or (r[2] == 0 and r[4] >= len) then
     return { r[1], 0, r[3], len }, true

@@ -67,7 +67,7 @@ for name, kw in pairs(M.defaults) do
 end
 
 local forced = {} ---@type table<string, boolean>  built-in groups whose configured color replaced the link
-local custom = {} ---@type table<string, vim.api.keyset.highlight>  user groups: definition last applied
+local custom = {} ---@type table<string, {name: string, def: vim.api.keyset.highlight}>
 
 local HEX_ERR = 'expected "#rrggbb", a highlight group or a colors name'
 
@@ -154,9 +154,23 @@ function M.compile(cfg)
     end
   end
   table.sort(out.order)
+  -- Highlight names are case-insensitive, and hl_name also removes underscores.
+  -- Reserve the built-in badges and text links even when their keywords are disabled.
+  local used = {}
+  for hl in pairs(M.highlights) do
+    used[hl:lower()] = true
+  end
   for _, name in ipairs(out.order) do
     local kw = cfg.keywords[name]
     local hl = M.hl_name(name)
+    if not M.defaults[name] then
+      local stem, suffix = hl, 1
+      while used[hl:lower()] or used[hl:lower() .. "text"] do
+        suffix = suffix + 1
+        hl = stem .. "_" .. suffix
+      end
+      used[hl:lower()], used[hl:lower() .. "text"] = true, true
+    end
     local g = {
       name = name,
       words = { name },
@@ -167,8 +181,9 @@ function M.compile(cfg)
       hl_text = hl .. "Text",
     }
     vim.list_extend(g.words, kw.alt or {})
-    out.groups[name] = g
-    for _, w in ipairs(g.words) do
+    -- Explicit groups own their names. For shared aliases the first group in sorted order wins.
+    out.groups[name], out.by_word[name] = g, g
+    for _, w in ipairs(kw.alt or {}) do
       out.by_word[w] = out.by_word[w] or g
     end
   end
@@ -200,18 +215,25 @@ end
 ---@param colors table
 function M.apply_highlights(kw, colors)
   local util = require("slop.core.util")
+  local function define(hl, def)
+    -- A later setup can reuse the same Neovim group with different casing,
+    -- or switch it between a keyword color and a text link.
+    local key = hl:lower()
+    local old = custom[key]
+    hl = old and old.name or hl
+    custom[key] = { name = hl, def = def }
+    util.hl({ [hl] = def })
+    if old and not vim.deep_equal(old.def, def) then
+      vim.api.nvim_set_hl(0, hl, def) -- default = true would keep the previous definition
+    end
+  end
   for _, name in ipairs(kw.order) do
     local g = kw.groups[name]
     local def = M.color_def(g.color, colors)
     local builtin = M.highlights[g.hl]
     if not builtin then
-      local changed = custom[g.hl] ~= nil and not vim.deep_equal(custom[g.hl], def)
-      custom[g.hl] = def
-      util.hl({ [g.hl] = def, [g.hl_text] = { link = g.hl } })
-      if changed then
-        -- a later setup() changed the color: `default = true` would keep the previous definition
-        vim.api.nvim_set_hl(0, g.hl, def)
-      end
+      define(g.hl, def)
+      define(g.hl_text, { link = g.hl })
     elseif not vim.deep_equal(def, builtin) then
       forced[g.hl] = true
       vim.api.nvim_set_hl(0, g.hl, def)
@@ -236,7 +258,7 @@ function M.select(kw, filter)
     local g = kw.groups[f]
     if g then
       for _, w in ipairs(g.words) do
-        out[w] = g
+        out[w] = kw.by_word[w] -- filtering must not change a hit's group
       end
     elseif kw.by_word[f] then
       out[f] = kw.by_word[f]
@@ -266,9 +288,10 @@ end
 
 --- Walk one line without copying the rest of the line for each hit. Both positions are 1-based bytes:
 --- the first character of the keyword and the first character after the keyword/author/colon.
+--- Returning false rejects a candidate without skipping possible hits inside its parentheses.
 ---@param line string
 ---@param words table<string, slop.todo.Group>  keyword -> group (Keywords.by_word or M.select())
----@param emit fun(start: integer, after: integer, word: string, group: slop.todo.Group, author?: string)
+---@param emit fun(start: integer, after: integer, word: string, group: slop.todo.Group, author?: string): boolean?
 function M.scan(line, words, emit)
   if not line:find("[:(]") then
     return
@@ -298,8 +321,7 @@ function M.scan(line, words, emit)
           unclosed = true -- no ")" left anywhere on the line
         end
       end
-      if stop then
-        emit(s, stop, w, g, author)
+      if stop and emit(s, stop, w, g, author) ~= false then
         pos = stop
       end
     end
@@ -334,18 +356,23 @@ end
 
 ---@param line string
 ---@param words table<string, slop.todo.Group>
+---@param accept? fun(hit: slop.todo.Match): boolean
 ---@return slop.todo.Match[]
-function M.match(line, words)
+function M.match(line, words, accept)
   local out = {}
   M.scan(line, words, function(s, stop, w, g, author)
-    out[#out + 1] = M.with_message({
+    local hit = M.with_message({
       col = s - 1,
       kw_end = s - 1 + #w,
       end_col = stop - 1,
       keyword = w,
       group = g,
       author = author,
-    }, line, stop)
+    }, line, stop) --[[@as slop.todo.Match]]
+    if accept and not accept(hit) then
+      return false
+    end
+    out[#out + 1] = hit
   end)
   return out
 end

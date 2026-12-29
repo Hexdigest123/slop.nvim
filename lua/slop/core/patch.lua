@@ -114,7 +114,10 @@ local function truncate(f, limit)
     out[#out + 1] = l
     size = size + #l + 1
   end
-  return table.concat(out, "\n") .. "\n" .. note
+  -- Without even the header, the note would look like part of the preceding file.
+  if #out > 0 then
+    return table.concat(out, "\n") .. "\n" .. note
+  end
 end
 
 -- room kept for fold_note() (it is shorter: six directory names of at most 40 bytes)
@@ -144,8 +147,11 @@ local function fold_note(files)
   local top = {}
   for i = 1, math.min(#dirs, 6) do
     local d = dirs[i]
-    local name = d == "." and "the top level" or ((#d > 40 and d:sub(1, 40) .. "…" or d) .. "/")
-    top[i] = ("%s (%d)"):format(name, count[d])
+    if #d > 40 then
+      d = d:sub(1, 40 + vim.str_utf_start(d, 41)) .. "…"
+    end
+    local name = d == "." and "the top level" or (d .. "/")
+    top[i] = ("%s (%d)"):format(name, count[dirs[i]])
   end
   return ("[slop: %d more files not shown: +%d -%d lines; in %s%s]\n"):format(
     #files,
@@ -218,8 +224,9 @@ function M.budget(diff, opts)
       local share = math.floor(math.max(budget, 0) / n)
       -- (a file smaller than `min` stays whole while there is room: its summary would be about as long)
       if #it.text > share and not (#it.text <= min and budget - #it.text >= room) then
-        if share >= min then
-          it.text, infos[i].note = truncate(it.f, share), "truncated"
+        local shortened = share >= min and truncate(it.f, share)
+        if shortened then
+          it.text, infos[i].note = shortened, "truncated"
         else
           it.text, infos[i].note = summary(it.f, "too large"), "omitted"
         end
@@ -254,6 +261,11 @@ function M.budget(diff, opts)
       folded[#folded + 1] = items[i].f
     end
     note = #folded > 0 and fold_note(folded) or nil
+    if note and size + #note > opts.max_chars then
+      -- A caller can give us less than FOLD_RESERVE for the entire diff.
+      local short = ("[slop: %d files omitted]\n"):format(#folded)
+      note = size + #short <= opts.max_chars and short or nil
+    end
   end
   local out = {}
   for _, it in ipairs(items) do

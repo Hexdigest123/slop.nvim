@@ -63,7 +63,7 @@ end
 ---@return integer?
 function M.parse_duration(s)
   s = trim(s or ""):lower()
-  local n, unit = s:match("^(%d+%.?%d*)%s*(%a*)$")
+  local n, fraction, unit = s:match("^(%d+)%.?(%d*)%s*(%a*)$")
   n = tonumber(n)
   if not n then
     return nil
@@ -72,7 +72,16 @@ function M.parse_duration(s)
   if not mult then
     return nil
   end
-  return math.floor(n * mult)
+  -- Multiply right to left, keeping only the carry into the next digit. This floors
+  -- to milliseconds exactly even for long fractions or a value like 1.001s.
+  local carry = 0
+  for i = #fraction, 1, -1 do
+    carry = math.floor(((fraction:byte(i) - 48) * mult + carry) / 10)
+  end
+  local ms = n * mult + carry
+  if ms < 2 ^ 53 then
+    return ms
+  end
 end
 
 --- Comment text of a line ("# x" / "// x"), nil when the line is not a comment (or is a separator).
@@ -100,7 +109,7 @@ end
 ---@param line string
 ---@return string? method, string? url, string? version
 function M.request_line(line)
-  local word, rest = line:match("^(%u+)%s+(.-)%s*$")
+  local word, rest = line:match("^(%u+)%s+(%S.-)%s*$")
   local target
   local method
   if word and M.METHODS[word] then
@@ -250,6 +259,12 @@ function M.parse(lines, file)
       else
         block._body[#block._body + 1] = line
       end
+    elseif line:match("^@[%w_%-%.]+%s*=") then
+      local name, value = line:match("^@([%w_%-%.]+)%s*=%s*(.-)%s*$")
+      out.vars[#out.vars + 1] = { name = name, value = value, line = lnum }
+      if state == "url" then
+        state = "headers"
+      end
     elseif state == "pre" then
       local c = comment(line)
       if c then
@@ -257,9 +272,6 @@ function M.parse(lines, file)
         if dname then
           apply_directive(lnum, dname, dval)
         end
-      elseif line:match("^@[%w_%-%.]+%s*=") then
-        local name, value = line:match("^@([%w_%-%.]+)%s*=%s*(.-)%s*$")
-        out.vars[#out.vars + 1] = { name = name, value = value, line = lnum }
       elseif not line:match("^%s*$") then
         local method, url, version = M.request_line(line)
         if method then

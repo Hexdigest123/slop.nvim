@@ -224,12 +224,21 @@ local function fill_preview(buf, pv)
   vim.bo[buf].modifiable = true
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
-  if ft and vim.bo[buf].filetype ~= ft then
+  ft = ft or ""
+  if vim.bo[buf].filetype ~= ft then
     pcall(function()
       vim.bo[buf].filetype = ft
     end)
   end
   return pv and pv.lnum
+end
+
+local function preview_for(preview, item)
+  local ok, result = pcall(preview, item)
+  if not ok then
+    return { lines = { "preview error: " .. tostring(result) } }
+  end
+  return result -- nil is a valid, empty preview
 end
 
 --- Deliver one result per opening. A cancellation never needs to take over pending input.
@@ -272,7 +281,7 @@ local function pick_select(items, opts)
         end)
       end
       if opts.multi then
-        finish(choice and { choice } or nil)
+        finish(choice ~= nil and { choice } or nil)
       else
         finish(choice)
       end
@@ -331,10 +340,9 @@ local function fzf_previewer(preview, by_index)
   end
   function P:populate_preview_buf(entry_str)
     local idx = tonumber((entry_str or ""):match("^(%d+)\t"))
-    local item = idx and by_index[idx]
     local buf = self:get_tmp_buffer()
-    local ok, pv = pcall(preview, item)
-    local lnum = fill_preview(buf, ok and pv or { lines = { tostring(pv) } })
+    local item = idx and by_index[idx]
+    local lnum = fill_preview(buf, item ~= nil and preview_for(preview, item) or nil)
     self:set_preview_buf(buf)
     local win = self.win and self.win.preview_winid
     if lnum and win and api.nvim_win_is_valid(win) then
@@ -662,14 +670,7 @@ local function pick_builtin(items, opts)
       return
     end
     local m = current()
-    local pv
-    if m then
-      local ok, res = pcall(opts.preview, m.item)
-      pv = ok and res or { lines = { "preview error: " .. tostring(res) } }
-    else
-      pv = { lines = {} }
-    end
-    local lnum = fill_preview(preview_buf, pv)
+    local lnum = fill_preview(preview_buf, m and preview_for(opts.preview, m.item))
     local win = handles.preview.win
     local count = api.nvim_buf_line_count(preview_buf)
     pcall(api.nvim_win_set_cursor, win, { math.min(math.max(lnum or 1, 1), count), 0 })

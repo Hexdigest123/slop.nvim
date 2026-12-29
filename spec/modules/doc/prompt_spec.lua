@@ -31,9 +31,11 @@ describe("doc prompt", function()
       assert.is_nil((prompt.parse("<think>thinking\n```lua\n--- Sum.\n```", target(), LUA_CODE, langs.syntax.lua)))
     end)
 
-    it("drops echoed code after the comment", function()
+    it("drops echoed code around the comment", function()
       local text = "---Add.\nlocal function add(a, b)\n  return a + b\nend"
       assert.are.same({ "  ---Add." }, prompt.parse(text, target(), LUA_CODE, langs.syntax.lua))
+      local wrapped = "local function add(a, b)\n---Add.\nend"
+      assert.same({ "  ---Add." }, prompt.parse(wrapped, target(), LUA_CODE, langs.syntax.lua))
     end)
 
     it("strips only leading reasoning blocks and preserves literal tags inside the doc", function()
@@ -80,6 +82,11 @@ describe("doc prompt", function()
         { "rust", "//! Module-level doc." },
         { "rust", "/*! Inner block. */" },
         { "rust", "/// Valid.\n/*! Inner. */" },
+        { "rust", "/** Outer /* nested */" },
+        { "rust", "/** Outer /* nested */ */ fn f() {}" },
+        { "typescript", "/** @callback Compare */" },
+        { "javascript", "/**\n * @fileoverview Helpers\n */" },
+        { "tsx", "// Header\n/** @typedef {string} Key */" },
         { "sh", "#!/bin/sh" },
         { "lua", "--[=[text]=] local x = 1" },
         { "lua", "--[==[text]=]" },
@@ -101,6 +108,7 @@ describe("doc prompt", function()
         { "c", "/* path ends with \\\n   a slash */" },
         { "php", "/** Recognizes ?>. */" },
         { "php", "/**\n// ?>\n# ?>\n */" },
+        { "rust", "/** Outer /* nested\n /* deeper */ */ more. */" },
       }) do
         local lines = assert(prompt.parse(case[2], target({ indent = "" }), {}, langs.syntax[case[1]]))
         assert.same(vim.split(case[2], "\n"), lines)
@@ -239,6 +247,7 @@ describe("doc prompt", function()
     it("built-in per filetype, overridable by name or free text", function()
       assert.equal(prompt.STYLES.luals, prompt.style("lua", {}))
       assert.equal(prompt.STYLES.jsdoc, prompt.style("typescript", {}))
+      assert.equal(prompt.STYLES.jsdoc, prompt.style("tsx", {}))
       assert.equal(prompt.STYLES.docstring, prompt.style("python", {}))
       assert.equal(prompt.STYLES.doxygen, prompt.style("lua", { lua = "doxygen" }))
       assert.equal("Plain prose only.", prompt.style("go", { go = "Plain prose only." }))

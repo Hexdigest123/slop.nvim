@@ -107,6 +107,41 @@ local function is_ms(v)
   return type(v) == "number" and v >= 0
 end
 
+local function is_integer(v)
+  return type(v) == "number" and v % 1 == 0
+end
+
+-- nvim_open_win() repeats shorter lists. A missing corner is valid only beside a missing edge.
+local function is_border(v)
+  if type(v) ~= "table" then
+    return vim.tbl_contains(BORDERS, v)
+  end
+  if not vim.islist(v) or #v == 0 or 8 % #v ~= 0 then
+    return false
+  end
+  local present = {}
+  for i = 1, 8 do
+    local char = v[(i - 1) % #v + 1]
+    if type(char) == "table" then
+      local hl = char[2]
+      if not vim.islist(char) or #char > 2 or (hl ~= nil and type(hl) ~= "string" and not is_integer(hl)) then
+        return false
+      end
+      char = char[1]
+    end
+    if type(char) ~= "string" or char:find("%z") or (char ~= "" and vim.api.nvim_strwidth(char) ~= 1) then
+      return false
+    end
+    present[i] = char ~= ""
+  end
+  for i = 1, 7, 2 do
+    if not present[i] and present[i == 1 and 8 or i - 1] and present[i + 1] then
+      return false
+    end
+  end
+  return true
+end
+
 ---@type slop.ModuleSpec
 return {
   name = "progress",
@@ -151,8 +186,8 @@ return {
     check("linger", cfg.linger, is_ms, false, "number >= 0")
     check("history_size", cfg.history_size, is_ms, false, "number >= 0")
     check("max_items", cfg.max_items, function(v)
-      return type(v) == "number" and v >= 1
-    end, false, "number >= 1")
+      return is_integer(v) and v >= 1
+    end, false, "integer >= 1")
     check("suppress_echo", cfg.suppress_echo, "boolean")
     check("spinner", cfg.spinner, function(v)
       return v == false or type(v) == "string"
@@ -162,18 +197,25 @@ return {
     end, false, "number >= 10")
     check("icons", cfg.icons, "table")
     for _, k in ipairs({ "success", "failed", "cancel" }) do
-      check("icons." .. k, (cfg.icons or {})[k], "string")
+      check("icons." .. k, (cfg.icons or {})[k], function(v)
+        return type(v) == "string" and not v:find("[%z\r\n\t]")
+      end, false, "single-line string without tabs or NUL")
     end
     check("window", cfg.window, "table")
     local w = cfg.window or {}
-    -- what nvim_open_win() takes (not 'winborder''s comma list): anything else fails every render, silently
-    check("window.border", w.border, function(v)
-      return type(v) == "table" or vim.tbl_contains(BORDERS, v)
-    end, false, "a border style (" .. table.concat(BORDERS, "|", 2) .. ") or a list of border chars")
+    check(
+      "window.border",
+      w.border,
+      is_border,
+      false,
+      "a border style (" .. table.concat(BORDERS, "|", 2) .. ") or a list of border chars"
+    )
     check("window.winblend", w.winblend, function(v)
-      return type(v) == "number" and v >= 0 and v <= 100
-    end, false, "number 0-100")
-    check("window.zindex", w.zindex, "number")
+      return is_integer(v) and v >= 0 and v <= 100
+    end, false, "integer 0-100")
+    check("window.zindex", w.zindex, function(v)
+      return is_integer(v) and v >= 1
+    end, false, "positive integer")
     check("window.max_width", w.max_width, function(v)
       return type(v) == "number" and v > 0
     end, false, "positive number")

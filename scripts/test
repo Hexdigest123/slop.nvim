@@ -2,4 +2,9 @@
 # Run the test-suite: ./scripts/test [spec/path_or_file ...]
 # Each *_spec.lua file runs in its own headless `nvim --clean -u NONE` process.
 cd "$(dirname "$0")/.." || exit 1
+# Neovim sets NVIM to its RPC socket in terminals and jobs. Keep supporting
+# NVIM=/path/to/nvim when selecting a different build from a shell.
+if [ -S "${NVIM:-}" ]; then
+  unset NVIM
+fi
 exec "${NVIM:-nvim}" --headless --clean -u NONE -l spec/runner.lua "$@"

@@ -1,5 +1,16 @@
 local h = require("helpers")
 
+---@return slop.ModuleSpec
+local function keymap_spec(name, keys)
+  return {
+    name = name,
+    description = "Test keys",
+    defaults = { enabled = true },
+    setup = function() end,
+    keymaps = keys,
+  }
+end
+
 describe("keymaps", function()
   before_each(function()
     h.reset()
@@ -149,6 +160,64 @@ describe("keymaps", function()
     local other = vim.api.nvim_create_buf(true, false)
     vim.api.nvim_set_current_buf(other)
     assert.equal("", vim.fn.maparg("<F2>", "n"))
+  end)
+
+  it("releases wiped buffer mappings while keeping a renamed buffer's keys", function()
+    local km = require("slop.core.keymaps")
+    local keys = {
+      go = { mode = "n", desc = "go", buffer = true, lhs = "<F3>", rhs = "gg" },
+      try = { mode = "i", desc = "try", buffer = true, lhs = "<F4>", rhs = function() end, fallthrough = true },
+    }
+    local mapping = km.apply("localtest", keymap_spec("localtest", keys), {})[1]
+    local callbacks = setmetatable({}, { __mode = "v" })
+    local keep = vim.api.nvim_create_buf(false, true)
+    km.apply_buf("localtest", keep)
+    vim.api.nvim_buf_set_name(keep, "renamed")
+    for _ = 1, 8 do
+      local buf = vim.api.nvim_create_buf(false, true)
+      km.apply_buf("localtest", buf)
+      callbacks[buf] = vim.api.nvim_buf_get_keymap(buf, "i")[1].callback
+      vim.api.nvim_buf_delete(buf, { force = true })
+    end
+    assert.truthy(vim.wait(500, function()
+      return vim.tbl_count(mapping.locals) == 1
+    end))
+    collectgarbage("collect")
+    assert.equal(0, vim.tbl_count(callbacks))
+    km.remove("localtest", true)
+    assert.same({}, vim.api.nvim_buf_get_keymap(keep, "n"))
+    vim.api.nvim_buf_delete(keep, { force = true })
+  end)
+
+  it("withdraws filetype keys on a change and leaves replacement mappings alone", function()
+    local km = require("slop.core.keymaps")
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_set_current_buf(buf)
+    vim.keymap.set("i", "<F4>", "before", { buf = buf })
+    local keys = {
+      one = { mode = "n", desc = "one", ft = { "slopft" }, lhs = "<F3>", rhs = "gg" },
+      two = { mode = "i", desc = "two", ft = { "slopft" }, lhs = "<F4>", rhs = function() end, fallthrough = true },
+    }
+    local spec = keymap_spec("fttest", keys)
+    km.apply("fttest", spec, {})
+    vim.bo.filetype = "slopft"
+    assert.equal("gg", vim.fn.maparg("<F3>", "n"))
+    assert.not_equal("before", vim.fn.maparg("<F4>", "i"))
+    vim.bo.filetype = "text"
+    assert.equal("", vim.fn.maparg("<F3>", "n"))
+    assert.equal("before", vim.fn.maparg("<F4>", "i"))
+    vim.bo.filetype = "slopft"
+    vim.keymap.set("n", "<F3>", "G", { buf = buf })
+    vim.bo.filetype = "slopft"
+    vim.bo.filetype = "text"
+    assert.equal("G", vim.fn.maparg("<F3>", "n"))
+    vim.bo.filetype = "slopft"
+    km.remove("fttest")
+    vim.bo.filetype = "text"
+    km.apply("fttest", spec, {})
+    assert.equal("before", vim.fn.maparg("<F4>", "i"))
+    km.remove("fttest", true)
+    vim.api.nvim_buf_delete(buf, { force = true })
   end)
 
   it("fallthrough() inserts the native key when the handler returns false", function()
@@ -530,6 +599,77 @@ describe("keymaps", function()
     assert.equal("", vim.fn.maparg(" \\", "n"))
     assert.equal("<Plug>(slop-term-toggle)", vim.fn.maparg(",\\", "n"))
     assert.equal("<Plug>(slop-marks-add)", vim.fn.maparg(",h", "n"))
+  end)
+
+  it("keeps global mappings independent of the current buffer's local keys", function()
+    local buf = vim.api.nvim_get_current_buf()
+    vim.keymap.set("n", "<leader>\\", "gg", { buf = buf })
+    vim.keymap.set("n", "<F8>", "G", { buf = buf })
+    h.source_plugin()
+    local km = require("slop.core.keymaps")
+    local keys = { go = { mode = "n", lhs = "<F8>", desc = "go", rhs = "gg" } }
+    km.apply("sample", keymap_spec("sample", keys), {})
+    local other = vim.api.nvim_create_buf(false, true)
+    local function globals()
+      return vim.api.nvim_buf_call(other, function()
+        return { vim.fn.maparg(" \\", "n"), vim.fn.maparg("<F8>", "n") }
+      end)
+    end
+    assert.same({ "<Plug>(slop-term-toggle)", "<Plug>(slop-sample-go)" }, globals())
+    require("slop").setup({ term = false })
+    km.remove("sample", true)
+    assert.same({ "", "" }, globals())
+    assert.equal("gg", vim.fn.maparg(" \\", "n"))
+    assert.equal("G", vim.fn.maparg("<F8>", "n"))
+    vim.keymap.del("n", "<leader>\\", { buf = buf })
+    vim.keymap.del("n", "<F8>", { buf = buf })
+    vim.api.nvim_buf_delete(other, { force = true })
+  end)
+
+  it("keeps a user's replacement for a Plug when config moves the action", function()
+    local km = require("slop.core.keymaps")
+    local spec = keymap_spec("replaced", { go = { mode = "n", desc = "go", lhs = "<F8>", rhs = "gg" } })
+    local plug = km.plug("replaced", "go")
+    km.apply("replaced", spec, {})
+    vim.keymap.set("n", plug, "G")
+    km.refresh("replaced", spec, { keymaps = { go = "<F9>" } })
+    assert.equal("G", vim.fn.maparg(plug, "n"))
+    assert.equal(plug, vim.fn.maparg("<F9>", "n"))
+    km.remove("replaced", true)
+    assert.equal("G", vim.fn.maparg(plug, "n"))
+    vim.keymap.del("n", plug)
+  end)
+
+  it("passes on the leader that was typed even before keymaps are refreshed", function()
+    local km = require("slop.core.keymaps")
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_set_current_buf(buf)
+    vim.g.mapleader = ","
+    km.fallthrough("i", "<leader>x", function()
+      return false
+    end, { desc = "literal key", buf = buf })
+    vim.g.mapleader = ";"
+    h.feed("i,x<Esc>", "tx")
+    assert.equal(",x", vim.api.nvim_get_current_line())
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  it("refreshes a leader-dependent fall-through without removing the new leader's mapping", function()
+    local km = require("slop.core.keymaps")
+    local spec = keymap_spec("leader", {
+      try = { mode = "n", lhs = "<leader>Z", desc = "try", rhs = function() end, fallthrough = true },
+    })
+    vim.keymap.set("n", " Z", "gg")
+    vim.keymap.set("n", ",Z", "G")
+    km.apply("leader", spec, {})
+    vim.g.mapleader = ","
+    assert.is_true(km.refresh("leader", spec, {}))
+    assert.equal("gg", vim.fn.maparg(" Z", "n"))
+    assert.equal("slop: try", vim.fn.maparg(",Z", "n", false, true).desc)
+    km.remove("leader", true)
+    assert.equal("G", vim.fn.maparg(",Z", "n"))
+    vim.keymap.del("n", " Z")
+    vim.keymap.del("n", ",Z")
   end)
 
   it("remove() finds the lhs maps after a mapleader change; apply() again does not stack autocmds", function()

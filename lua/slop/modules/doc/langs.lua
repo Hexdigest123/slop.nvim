@@ -190,7 +190,7 @@ local js = {
   value = JS_VALUE,
   -- `@Component({...})` above `export class X`: the decorators belong to the export statement, which then starts
   -- rows above the class
-  wrap_any = set({ "export_statement" }),
+  wrap_any = set({ "export_statement", "parenthesized_expression" }),
 }
 
 local ts = vim.tbl_extend("force", js, {
@@ -201,9 +201,11 @@ local ts = vim.tbl_extend("force", js, {
   }),
   class = { "class_declaration", "abstract_class_declaration", "class" },
   type = { "interface_declaration", "type_alias_declaration", "enum_declaration" },
+  wrap_any = vim.tbl_extend("force", js.wrap_any, { as_expression = true, satisfies_expression = true }),
   -- the decorators of a class member are its preceding siblings in the class body (in JS they are its children)
   attrs = set({ "decorator" }),
 })
+---@cast ts slop.doc.Lang
 
 local c = {
   func = { "function_definition", "declaration" },
@@ -233,6 +235,7 @@ local cpp = vim.tbl_extend("force", c, {
     class_specifier = c_body,
   }),
 })
+---@cast cpp slop.doc.Lang
 
 ---@type table<string, slop.doc.Lang>
 M.langs = {
@@ -243,11 +246,15 @@ M.langs = {
     anon = set({ "function_definition", "table_constructor" }),
     decl = set({ "assignment_statement", "variable_declaration", "field" }),
     wrap = set({ "expression_list", "assignment_statement", "variable_declaration", "field" }),
+    wrap_any = set({ "parenthesized_expression" }),
     value = set({ "assignment_statement", "field" }),
     check = {
       -- a table is a "class" only when assigned to a variable, not as a field value
       table_constructor = function(node)
         local p = node:parent()
+        while p and p:type() == "parenthesized_expression" do
+          p = p:parent()
+        end
         return p ~= nil and p:type() == "expression_list"
       end,
     },
@@ -338,8 +345,10 @@ end
 ---@class slop.doc.Syntax
 ---@field line string[]                      line-comment leaders ("--", "//", "#")
 ---@field block? {[1]: string, [2]: string}  block delimiters
+---@field nested? boolean                   block comments can nest
 ---@field docstring? boolean                 python: the answer is a docstring
 ---@field skip? string[]                     Lua patterns of comment lines that are never part of a doc (shebang)
+---@field detached? fun(lines: string[]): boolean  a comment that documents a separate declaration
 ---@field directives? string[]               Lua patterns of tool directives (`// eslint-disable-next-line`): they
 ---                                          belong to the item below them, the doc goes above them
 ---@field unsafe? string[]                   trimmed lines that may change the meaning of the following code
@@ -356,14 +365,54 @@ M.doc_leaders = { "///", "//!", "/**", "/*!", "---", "##", "#'", ";;;" }
 --- it, a comment in doc style under it is the item's doc.
 ---@param text string
 ---@return string?
+---@return boolean? block  each block is a separate comment, even when it uses the same leader as the license
 function M.doc_leader(text)
   local t = vim.trim(text)
+  local long = t:match("^%-%-%[=*%[")
+  if long then
+    return long, true
+  end
   for _, d in ipairs(M.doc_leaders) do
     if t:sub(1, #d) == d and t:sub(#d + 1, #d + 1) ~= d:sub(-1) then
-      return d
+      return d, d:sub(1, 2) == "/*"
     end
   end
   return nil
+end
+
+-- LuaLS/LDoc and JSDoc tags start a line after its comment leader. Examples may
+-- contain literal tags, including incomplete ones.
+---@param lines string[]
+---@param lua boolean
+---@return fun(): string?, string?
+function M.tags(lines, lua)
+  local i, fence = 0, nil
+  return function()
+    while i < #lines do
+      i = i + 1
+      local text = vim.trim(lines[i])
+      if lua then
+        text = text:gsub("^%-%-%[=*%[%s*", "")
+        text = text:match("^%-%-+%s*(.*)") or text:gsub("%s*%]=*%]$", "")
+      else
+        text = text:gsub("^/%*+%s*", ""):gsub("^%*+%s*", ""):gsub("^//+%s*", ""):gsub("%s*%*/$", "")
+      end
+      if fence then
+        if text:match(fence) then
+          fence = nil
+        end
+      else
+        local kind, rest = text:match("^@([%w_%-]+)(.*)$")
+        if kind then
+          return kind, rest
+        end
+        local marker = text:match("^```+") or text:match("^~~~+")
+        if marker then
+          fence = "^" .. marker .. marker:sub(1, 1) .. "*%s*$"
+        end
+      end
+    end
+  end
 end
 
 -- Tool directives bound to the next line or declaration. A doc inserted between them and the item would break them
@@ -407,12 +456,26 @@ local HASH_DIRECTIVES = {
 }
 
 local SLASH = { line = { "//" }, block = { "/*", "*/" }, directives = SLASH_DIRECTIVES }
+local JSDOC = vim.tbl_extend("force", SLASH, {
+  detached = function(lines)
+    if lines[1]:match("^%s*/%*%*") then
+      for kind in M.tags(lines, false) do
+        if kind == "callback" or kind == "typedef" or kind == "file" or kind == "fileoverview" then
+          return true
+        end
+      end
+    end
+    return false
+  end,
+})
+---@cast JSDOC slop.doc.Syntax
 -- Splicing happens before C/C++ comments are lexed. In a block, only a star followed by a
 -- splice could form a new `*/` across lines. Include the trigraph form of a backslash.
 local C_SLASH = vim.tbl_extend("force", SLASH, {
   unsafe_line = { "\\$", "%?%?/$" },
   unsafe = { "%*\\$", "%*%?%?/$" },
 })
+---@cast C_SLASH slop.doc.Syntax
 local HASH = { line = { "#" }, skip = { "^#!" }, directives = HASH_DIRECTIVES }
 
 ---@type table<string, slop.doc.Syntax>
@@ -420,19 +483,20 @@ M.syntax = {
   lua = {
     line = { "--" },
     block = { "--[[", "]]" },
-    directives = { "^%-%-%-@diagnostic", "^%-%-%s*luacheck:", "^%-%-%s*stylua: ignore", "^%-%-#?%s*selene:" },
+    directives = { "^%-%-%-%s*@diagnostic", "^%-%-%s*luacheck:", "^%-%-%s*stylua: ignore", "^%-%-#?%s*selene:" },
   },
   python = { line = { "#" }, docstring = true },
-  javascript = SLASH,
-  javascriptreact = SLASH,
-  typescript = SLASH,
-  typescriptreact = SLASH,
+  javascript = JSDOC,
+  javascriptreact = JSDOC,
+  typescript = JSDOC,
+  typescriptreact = JSDOC,
+  tsx = JSDOC,
   go = {
     line = { "//" },
     block = { "/*", "*/" },
     directives = vim.list_extend(vim.deepcopy(SLASH_DIRECTIVES), GO_DIRECTIVES),
   },
-  rust = { line = { "//" }, block = { "/*", "*/" }, skip = { "^//!", "^/%*!" }, directives = SLASH_DIRECTIVES },
+  rust = vim.tbl_extend("force", SLASH, { nested = true, skip = { "^//!", "^/%*!" } }),
   -- Java translates Unicode escapes before lexing; these can form newlines and block delimiters.
   java = vim.tbl_extend("force", SLASH, { unsafe = { "\\u+000[aAdD]", "\\u+002[aAfF]" } }),
   kotlin = SLASH,

@@ -1102,7 +1102,7 @@ function M.gen_message(opts, src_buf, target, root)
       return nil, "this file is blocked by core.secrets; refusing to send it"
     end
     local text
-    local b = require("slop.modules.rest.discover").loaded_buf(vim.fs.normalize(path))
+    local b = require("slop.modules.rest.discover").loaded_buf(path)
     if b then
       text = table.concat(api.nvim_buf_get_lines(b, 0, -1, false), "\n")
     else

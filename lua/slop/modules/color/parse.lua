@@ -42,8 +42,10 @@ local turns = { [""] = 360, deg = 360, grad = 400, rad = 2 * math.pi, turn = 1 }
 local function hue(s)
   local value, suffix = s:match("^([%d.eE+%-]+)(%a*)$")
   local v = value and number(value)
-  if v and turns[suffix] then
-    return (v / turns[suffix]) % 1
+  local turn = turns[suffix]
+  if v and turn then
+    -- LuaJIT's % loses the remainder when the quotient is very large.
+    return math.fmod(v, turn) / turn
   end
 end
 
@@ -150,7 +152,7 @@ function M.scan(line, base, emit)
     local rgb
     if token:sub(1, 1) == "#" then
       -- Exclude numeric character references (&#169;) and CSS IDs such as #add-button.
-      if line:sub(start - 1, start - 1) ~= "&" and not line:find("^%-[%w_]", after) then
+      if line:sub(start - 1, start - 1) ~= "&" and not line:find("^%-+[%w_]", after) then
         rgb = hex(token:sub(2), base)
       end
     elseif token:match("^0[xX]%x%x%x%x%x%x$") then

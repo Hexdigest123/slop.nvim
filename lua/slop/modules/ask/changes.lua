@@ -56,7 +56,7 @@ function M.old_range(hunks, first, last)
 end
 
 local function join(lines)
-  return table.concat(lines, "\n") .. "\n"
+  return #lines == 0 and "" or table.concat(lines, "\n") .. "\n"
 end
 
 --- The committed file as Neovim would show it: compared with a buffer, only edits must differ.
@@ -66,7 +66,7 @@ local function decode(text, buf)
     text = vim.iconv(text, encoding, "utf-8") or text
   end
   local lines = util.lines((text:gsub("^\239\187\191", "")))
-  if #lines > 1 and lines[#lines] == "" then
+  if lines[#lines] == "" then
     lines[#lines] = nil
   end
   return lines
@@ -165,7 +165,8 @@ local function parse(out, root)
     end
     at = out:find(record, stop + 1)
     local commit = { id = id, date = date, message = message, root = root }
-    commit.diff = vim.trim(out:sub(stop + 1, at and at - 1))
+    -- Strip record separators only: the last changed line can end in spaces.
+    commit.diff = out:sub(stop + 1, at and at - 1):gsub("^\n+", ""):gsub("\n+$", "")
     local file = git.split_diff(commit.diff)[1]
     local from, count = commit.diff:match("\n@@ %-[%d,]+ %+(%d+),?(%d*) @@")
     if file and from and count ~= "0" then
@@ -273,7 +274,8 @@ function M.locate(path)
   if not real or not root then
     return
   end
-  real, root = vim.fs.normalize(real), vim.fs.normalize(root):gsub("/+$", "")
+  real = vim.fs.normalize(real, { expand_env = false })
+  root = vim.fs.normalize(root, { expand_env = false }):gsub("/+$", "")
   if vim.startswith(real, root .. "/") then
     return root == "" and "/" or root, real:sub(#root + 2)
   end
@@ -290,12 +292,19 @@ function M.collect(job, range, cb)
   end
   local buf, new = job.buf, api.nvim_buf_get_lines(job.buf, 0, -1, false)
   local first = range[1] + 1
-  local last = math.min(range[3] + 1, first + MAX_LINES - 1)
+  local last = range[3] + 1
+  if not job.linewise and range[4] == 0 and last > first then
+    last = last - 1 -- a characterwise selection ending just after a line break
+  end
+  last = math.min(last, first + MAX_LINES - 1)
 
   local function run(args, done)
     local proc = git.run(args, { cwd = root, timeout = TIMEOUT }, function(res)
       if not job.cancelled then
         job.stop = nil
+        if not api.nvim_buf_is_loaded(buf) then
+          return cb(nil, "The original buffer is gone. Ask a new question from a source buffer.")
+        end
         done(res)
       end
     end)

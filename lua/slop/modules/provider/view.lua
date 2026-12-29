@@ -50,6 +50,16 @@ local function uncounted(total)
   return #out > 0 and "Without token counts: " .. table.concat(out, ", ") .. "." or nil
 end
 
+--- Keep composing marks with their base, then trim wide characters to the cell budget.
+local function suffix(text, width)
+  local start = math.max(0, vim.fn.strchars(text, 1) - width)
+  text = vim.fn.strcharpart(text, start, width, 1)
+  while api.nvim_strwidth(text) > width do
+    text = vim.fn.strcharpart(text, 1, width, 1)
+  end
+  return text
+end
+
 ---@param rows slop.provider.Row[]
 ---@param width integer  columns to fit into
 ---@return string[] lines, integer? total  row of the sum (0-based)
@@ -60,7 +70,7 @@ function M.lines(rows, width)
   local total = usage.total(rows)
   local cells = { { "module", "model", "requests", "input", "cached", "output", "cost" } }
   for _, row in ipairs(#rows > 1 and vim.list_extend(vim.list_slice(rows), { total }) or rows) do
-    local counted = row.input + row.output > 0
+    local counted = row.requests > row.cancelled + row.failed + row.silent
     cells[#cells + 1] = {
       row.module,
       row.provider ~= "" and row.provider .. " · " .. row.model or row.model,
@@ -71,23 +81,24 @@ function M.lines(rows, width)
       M.cost(row),
     }
   end
-  local cols, used = {}, 0
+  local cols, used = {}, 2 * (#cells[1] - 1) -- gaps between columns
   for i = 1, #cells[1] do
     cols[i] = 0
     for _, row in ipairs(cells) do
+      row[i] = row[i]:gsub("[%z\r\n\t]", " ")
       cols[i] = math.max(cols[i], api.nvim_strwidth(row[i]))
     end
-    used = used + cols[i] + 2
+    used = used + cols[i]
   end
   -- the model gives way first: its end tells models apart, so the start is cut
-  cols[2] = math.max(12, math.min(cols[2], cols[2] - (used - width)))
+  local room = math.max(#cells[1][2], width - (used - cols[2]))
+  cols[2] = math.min(room, math.max(12, cols[2]))
   local lines = {}
   for i, row in ipairs(cells) do
     local out = {}
     for c, text in ipairs(row) do
-      local over = api.nvim_strwidth(text) - cols[c]
-      if over > 0 then
-        text = "…" .. vim.fn.strcharpart(text, over + 1)
+      if api.nvim_strwidth(text) > cols[c] then
+        text = "…" .. suffix(text, cols[c] - api.nvim_strwidth("…"))
       end
       local fill = (" "):rep(cols[c] - api.nvim_strwidth(text))
       out[c] = c <= 2 and text .. fill or fill .. text

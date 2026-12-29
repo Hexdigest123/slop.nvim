@@ -10,6 +10,7 @@ local M = {}
 ---@field key string
 ---@field origin "lsp"|"native"|"ai"
 ---@field group string                 display group: LSP client name, Progress source, "slop"
+---@field raw_group? string            exact source name when it differs from the single-line label
 ---@field title string
 ---@field message string
 ---@field percent? integer
@@ -40,6 +41,10 @@ end
 
 ---@param c {linger: integer, history_size: integer}
 function M.configure(c)
+  -- A longer linger must not revive results that expired between two ticks.
+  if c.linger > cfg.linger then
+    M.prune()
+  end
   cfg = c
   while #history > cfg.history_size do
     table.remove(history, 1)
@@ -65,7 +70,8 @@ local FIELDS = {
 ---@param s string
 ---@return string
 function M.single_line(s)
-  return vim.trim((s:gsub("%s+", function(ws)
+  -- A NUL also turns a Lua string into a Blob for strdisplaywidth().
+  return vim.trim((s:gsub("[%s%z]+", function(ws)
     return ws:find("[\r\n]") and " " or string.rep(" ", #ws)
   end)))
 end
@@ -80,10 +86,19 @@ local function apply(item, fields)
     end
     if type(v) == want then
       if want == "string" and f ~= "progress_id" then
+        local raw = v
         v = M.single_line(v)
+        if f == "group" then
+          item.raw_group = raw ~= v and raw or nil
+        end
       end
       item[f] = v
     end
+  end
+  -- An update or final message can be the first event from this group.
+  if not group_seq[item.group] then
+    counter = counter + 1
+    group_seq[item.group] = counter
   end
 end
 
@@ -91,7 +106,6 @@ end
 ---@param fields table
 ---@return slop.progress.Item
 local function create(key, fields)
-  counter = counter + 1
   local item = {
     key = key,
     origin = "native", -- defaults: apply() sets the given (well-typed) origin / group
@@ -102,24 +116,23 @@ local function create(key, fields)
     started = M.now(),
   }
   apply(item, fields)
+  counter = counter + 1
   items[key] = item
   seq[key] = counter
-  if not group_seq[item.group] then
-    group_seq[item.group] = counter
-  end
   return item
 end
 
 --- Create or update a running item. A finished item with the same key is revived.
 ---@param key string
 ---@param fields table  any slop.progress.Item field (origin/group needed on creation)
+---@param restart? boolean start a new run even if the previous end was missed
 ---@return slop.progress.Item item, boolean created
-function M.update(key, fields)
+function M.update(key, fields, restart)
   local item = items[key]
   if not item then
     return create(key, fields), true
   end
-  if item.status ~= "running" then
+  if restart or item.status ~= "running" then
     -- A pending picker retains the old object. Keep the display order, but give this run a fresh identity.
     item = vim.deepcopy(item)
     items[key] = item
@@ -173,6 +186,19 @@ end
 ---@param key string
 function M.remove(key)
   items[key], seq[key] = nil, nil
+end
+
+--- Transfer a task to its spinner without restarting it or moving it past newer tasks.
+--- Give it a new identity so a pending cancellation picker cannot follow a change of owner.
+---@param item slop.progress.Item
+---@param key string
+---@return slop.progress.Item
+function M.rekey(item, key)
+  local moved = vim.deepcopy(item)
+  moved.key = key
+  items[key], seq[key] = moved, seq[item.key]
+  M.remove(item.key)
+  return moved
 end
 
 --- First item matching `pred` (live object, not a copy).

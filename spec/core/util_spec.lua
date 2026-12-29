@@ -30,6 +30,37 @@ describe("util", function()
     d:close()
   end)
 
+  it("a timer already queued on the main loop cannot flush the next debounce early", function()
+    local queued, calls = {}, {}
+    local new_timer = vim.uv.new_timer
+    vim.uv.new_timer = function()
+      return {
+        start = function(_, _, _, cb)
+          queued[#queued + 1] = cb
+        end,
+        stop = function() end,
+      }
+    end
+    local d = util.debounce(function(x)
+      calls[#calls + 1] = x
+    end, 100)
+    vim.uv.new_timer = new_timer
+    d(1)
+    queued[1]() -- timer fired; its scheduled callback hasn't run yet
+    d(2)
+    local drained = false
+    vim.schedule(function()
+      drained = true
+    end)
+    assert(vim.wait(1000, function()
+      return drained
+    end))
+    assert.same({}, calls)
+    assert.is_true(d:pending())
+    d:flush()
+    assert.same({ 2 }, calls)
+  end)
+
   it("table helpers", function()
     local t = {}
     util.tbl_set(t, "a.b.c", 1)
@@ -132,6 +163,17 @@ describe("util", function()
     vim.api.nvim_win_set_cursor(0, { 1, 0 })
     h.feed("ve<Esc>")
     assert.equal("abc", table.concat(util.range_text(buf, util.visual_range(buf)), "\n"))
+    vim.o.selection = saved
+  end)
+
+  it("excludes a final blank line with selection=old, keeping native linewise indentation", function()
+    local saved = vim.o.selection
+    vim.o.selection = "old"
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { "  hello", "", "after" })
+    vim.cmd("normal! gg^vj0")
+    assert.same({ { 0, 0, 0, 7 }, true }, { util.take_visual_region(0) })
+    vim.cmd("normal! gg^lvj0")
+    assert.same({ { 0, 3, 0, 7 }, false }, { util.take_visual_region(0) })
     vim.o.selection = saved
   end)
 

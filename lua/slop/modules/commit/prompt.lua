@@ -179,8 +179,9 @@ end
 --- Wrap one line at `tw` (word boundaries; bullets get a hanging indent). Long words are not split.
 ---@param line string
 ---@param tw integer
+---@param cc string
 ---@return string[]
-local function wrap_line(line, tw)
+local function wrap_line(line, tw, cc)
   if vim.fn.strdisplaywidth(line) <= tw or line:match("^%S+:%s") and not line:match("^[-*]") then
     return { line }
   end
@@ -195,13 +196,40 @@ local function wrap_line(line, tw)
       cur, width, first = cur .. word, width + w, false
     elseif width + 1 + w > tw then
       out[#out + 1] = cur
-      cur, width = hang .. word, #hang + w
+      -- A reference like #123 at the start of a continuation would make Git drop the whole line.
+      local indent, prefix = hang, hang .. word
+      if vim.startswith(prefix, cc) or vim.startswith(cc, prefix .. " ") then
+        indent = cc:find("%S") and (" " .. hang) or "" -- core.commentString can include spaces
+      end
+      cur, width = indent .. word, #indent + w
     else
       cur, width = cur .. " " .. word, width + 1 + w
     end
   end
   out[#out + 1] = cur
   return out
+end
+
+-- Allow prose before a fence on the first line (e.g. "Here: ```text"). Later lines
+-- can contain literal backticks in the body, so look for a fence on its own line.
+local function fenced_body(text, lang)
+  local pattern = "(```+)" .. lang .. "[ \t]*\n"
+  local _, start, fence = text:find("^[^\n`]-" .. pattern)
+  if not start then
+    _, start, fence = text:find("\n[ \t]*" .. pattern)
+  end
+  if start then
+    local stop = (text .. "\n"):find("\n[ \t]*" .. fence .. "`*[ \t]*\n", start)
+      or text:find(fence .. "`*%s*$", start + 1)
+    if stop then
+      return text:sub(start + 1, stop - 1)
+    end
+    -- Some replies omit the closing fence. A lone bare fence at the very end
+    -- of a raw message, though, is a stray closer and not an empty block.
+    if lang == "text" or text:find("%S", start + 1) then
+      return nil, text:sub(start + 1)
+    end
+  end
 end
 
 ---@class slop.commit.ParseOpts
@@ -217,10 +245,14 @@ end
 ---@return string[] lines
 function M.parse_reply(text, opts)
   opts = opts or {}
-  text = (text or ""):gsub("\r", "")
-  local body = text:match("```text[ \t]*\n(.-)\n?```") or text:match("```[%w_+-]*[ \t]*\n(.-)\n?```")
+  text = (text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+  local body, open = fenced_body(text, "text")
   if not body then
-    local open = text:match("```text[ \t]*\n(.*)$") or text:match("```[%w_+-]*[ \t]*\n(.*)$")
+    local other, partial = fenced_body(text, "[%w_+-]*")
+    body, open = other, open or partial
+  end
+  local fenced = body ~= nil
+  if not body then
     if open then
       body = open
     elseif opts.partial and (text:match("^%s*`*[%w_+-]*$")) then
@@ -235,9 +267,9 @@ function M.parse_reply(text, opts)
   local cc = opts.comment_char or "#"
   local lines, blank = {}, false
   for _, l in ipairs(vim.split(body, "\n", { plain = true })) do
+    -- A shorter fence inside a complete outer block belongs to the message.
+    local skip = vim.startswith(l, cc) or (not fenced and l:match("^[ \t]*```") ~= nil)
     l = l:gsub("%s+$", "")
-    -- comment lines are dropped (git strips them), and so are stray fences
-    local skip = vim.startswith(l, cc) or l:match("^```") ~= nil
     if not skip and l == "" then
       blank = #lines > 0
     elseif not skip then
@@ -248,11 +280,11 @@ function M.parse_reply(text, opts)
       lines[#lines + 1] = l
     end
   end
-  if opts.wrap and #lines > 2 then
+  if opts.wrap and #lines > 1 then
     local tw = (opts.textwidth and opts.textwidth > 0) and opts.textwidth or 72
     local out = { lines[1] }
     for i = 2, #lines do
-      vim.list_extend(out, wrap_line(lines[i], tw))
+      vim.list_extend(out, wrap_line(lines[i], tw, cc))
     end
     lines = out
   end

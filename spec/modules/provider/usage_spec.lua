@@ -1,7 +1,8 @@
 local h = require("helpers")
 
 describe("provider usage", function()
-  local slop, usage, view, events, notes, time
+  local slop, usage, view, events, notes, time, date
+  local tz = vim.env.TZ
 
   local function dir()
     return vim.fs.joinpath(vim.fn.stdpath("state"), "slop", "usage")
@@ -10,7 +11,7 @@ describe("provider usage", function()
   before_each(function()
     h.reset()
     vim.fn.delete(dir(), "rf")
-    notes, time = {}, os.time
+    notes, time, date = {}, os.time, os.date
     vim.notify = function(msg)
       notes[#notes + 1] = msg
     end
@@ -20,7 +21,8 @@ describe("provider usage", function()
     events = require("slop.core.events")
   end)
   after_each(function()
-    os.time = time
+    os.time, os.date = time, date
+    vim.env.TZ = tz
     require("slop.core.registry").disable("provider")
     slop.config.set_enabled("provider", nil)
   end)
@@ -100,6 +102,13 @@ describe("provider usage", function()
     assert.same({ "p", "m" }, found.ask)
   end)
 
+  it("uses the same fallbacks for JSON null and missing names", function()
+    request({ model = vim.NIL, source = vim.NIL, service = vim.NIL, usage = { output = 7 } })
+    local rows = usage.rows("session")
+    assert.same({ module = "other", model = "p", output = 7, requests = 1, unpriced = 1, provider = "" }, row(rows))
+    assert.same(rows, usage.rows("today"))
+  end)
+
   it("appends what is new to a private file per month, never text", function()
     request({ usage = { input = 1, output = 1 } })
     request({ usage = { input = 1, output = 1 } })
@@ -123,13 +132,45 @@ describe("provider usage", function()
     assert.equal(2, #slop.provider.usage("session"))
   end)
 
+  it("appends a readable record after an interrupted final line", function()
+    request({ usage = { input = 1 } })
+    usage.flush()
+    local path = vim.fs.joinpath(dir(), os.date("%Y-%m") .. ".jsonl")
+    h.write(path, h.read(path) .. '{"time":')
+    request({ usage = { input = 2 } })
+    usage.close()
+    assert.equal(3, usage.rows("today")[1].input)
+  end)
+
+  it("ignores malformed fields without losing valid counts in the same log", function()
+    request({ usage = { input = 4, cost = 0.25 } })
+    usage.flush()
+    local path = vim.fs.joinpath(dir(), os.date("%Y-%m") .. ".jsonl")
+    local bad = lines()[1]
+    bad.cost, bad.input, bad.output = { 7 }, -1, 2
+    h.write(path, h.read(path) .. vim.json.encode(bad) .. "\n")
+    local r = usage.rows("today")[1]
+    assert.equal("$0.250", view.cost(r))
+    assert.same({ 4, 2 }, { r.input, r.output })
+  end)
+
+  it("keeps a failed append available for the next flush", function()
+    h.write(dir(), "not a directory")
+    request({ usage = { input = 3 } })
+    usage.flush()
+    assert.equal(3, usage.rows("today")[1].input)
+    vim.fn.delete(dir())
+    request({ usage = { input = 4 } })
+    usage.close()
+    assert.equal(7, usage.rows("today")[1].input)
+  end)
+
   it("sums up a day, the last seven days and a month over two files", function()
     local now = time({ year = 2026, month = 3, day = 2, hour = 12 })
     local clock = now
     os.time = function(t)
       return t and time(t) or clock
     end
-    local date = os.date
     os.date = function(format, t)
       return date(format, t or clock)
     end
@@ -141,6 +182,7 @@ describe("provider usage", function()
       { month = 2, day = 24, hour = 0 },
       { month = 3, day = 1, hour = 9 },
       { month = 3, day = 2, hour = 9 },
+      { month = 3, day = 3, hour = 0 }, -- clock ahead in another instance
     }) do
       clock = time({ year = 2026, month = day.month, day = day.day, hour = day.hour })
       request({ usage = { input = 1, output = 0 } })
@@ -150,10 +192,17 @@ describe("provider usage", function()
       return usage.total(slop.provider.usage(period)).input
     end
     local got = { input("today"), input("week"), input("month"), input("session") }
-    os.date = date
-    assert.same({ 1, 3, 2, 4 }, got)
+    assert.same({ 1, 3, 2, 5 }, got)
     assert.equal(2, #vim.fn.glob(dir() .. "/*", true, true))
-    assert.equal(4, #lines()) -- a line never spans two days
+    assert.equal(5, #lines()) -- a line never spans two days
+  end)
+
+  it("starts today at the first midnight when clocks repeat the hour", function()
+    vim.env.TZ = "America/Havana"
+    local now = time({ year = 2025, month = 11, day = 2, hour = 12 })
+    local start = require("slop.modules.provider.usage").start("today", now)
+    assert.equal(date("%x", now), date("%x", start))
+    assert.not_equal(date("%x", now), date("%x", start - 1))
   end)
 
   it("saves the counts on exit", function()
@@ -194,6 +243,45 @@ describe("provider usage", function()
     assert.equal("<$0.0001", cost({ USD = 0.00001 }))
     assert.equal("$0.00", cost({ USD = 0 }))
     assert.equal("≥3.00 CHF + €2.00", cost({ CHF = 3, EUR = 2 }, 1))
+  end)
+
+  it("distinguishes a reported zero from a price without token counts", function()
+    request({ model = "free", usage = { input = 0, output = 0, cost = 0 } })
+    request({ model = "agent", usage = { cost = 0.25 } })
+    local rendered = view.lines(usage.rows("session"), 100)
+    local text = table.concat(rendered, "\n")
+    assert.matches("free +1 +0 +0 +%$0%.00", text)
+    assert.matches("agent +1 +%$0%.250", text)
+    assert.equal("Without token counts: 1 answered without naming them.", rendered[#rendered])
+  end)
+
+  it("breaks ties by provider and model even when the joined names coincide", function()
+    request({ provider = "testchat", model = "mini" })
+    request({ provider = "test", model = "z2" })
+    request({ provider = "test", model = "chatmini" })
+    local names = vim.tbl_map(function(r)
+      return r.provider .. "/" .. r.model
+    end, usage.rows("session"))
+    assert.same({ "test/chatmini", "test/z2", "testchat/mini" }, names)
+  end)
+
+  it("keeps a multi-line model label in one buffer row", function()
+    request({ model = "trial\nmodel", usage = { output = 3 } })
+    local window = view.open("session")
+    assert.matches("trial model", vim.api.nvim_buf_get_lines(window.buf, 1, 2, false)[1])
+    view.close()
+    assert.is_false(window:is_valid())
+  end)
+
+  it("keeps names with an embedded NUL distinct on disk and readable on screen", function()
+    request({ provider = "api\0v1", model = "mini" })
+    request({ provider = "api", model = "v1\0mini" })
+    usage.close()
+    local rows = usage.rows("today")
+    assert.equal(2, #rows)
+    local rendered = view.lines(rows, 100)
+    assert.matches("api · v1 mini", rendered[2])
+    assert.matches("api v1 · mini", rendered[3])
   end)
 
   it("fits the table into the window and keeps the end of a long model name", function()

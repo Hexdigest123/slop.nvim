@@ -49,7 +49,15 @@ local function ensure_hl()
     return
   end
   hl_done = true
-  require("slop.core.util").hl({
+  local util = require("slop.core.util")
+  api.nvim_create_autocmd("BufUnload", {
+    group = util.augroup("ghost", true),
+    desc = "slop: release the unloaded buffer's suggestion",
+    callback = function(ev)
+      M.clear(ev.buf)
+    end,
+  })
+  util.hl({
     SlopGhost = { link = "Comment" },
     SlopGhostCounter = { link = "SlopDim" },
     SlopDim = { link = "NonText" },
@@ -74,8 +82,9 @@ local function display(s, buf, col)
   if not s:find("%c") then
     return s, col + api.nvim_strwidth(s)
   end
-  local ts = vim.bo[buf].tabstop
-  ts = ts > 0 and ts or 8
+  local function tab_width()
+    return vim.fn.strdisplaywidth("\t", col)
+  end
   local out = {}
   for seg, tab in s:gmatch("([^\t]*)(\t?)") do
     if seg:find("%c") then
@@ -84,7 +93,8 @@ local function display(s, buf, col)
     out[#out + 1] = seg
     col = col + api.nvim_strwidth(seg)
     if tab ~= "" then
-      local n = ts - col % ts
+      -- Neovim also accounts for 'vartabstop' and the window's 'list' settings.
+      local n = buf == api.nvim_get_current_buf() and tab_width() or api.nvim_buf_call(buf, tab_width)
       out[#out + 1] = (" "):rep(n)
       col = col + n
     end
@@ -140,7 +150,7 @@ local function watch_fill()
   end
   fill_watch = true
   api.nvim_create_autocmd({ "WinScrolled", "BufWinEnter" }, {
-    group = require("slop.core.util").augroup("ghost", true),
+    group = require("slop.core.util").augroup("ghost"),
     desc = "slop: keep ghost text above the first line drawn",
     callback = function()
       for buf, st in pairs(states) do
@@ -221,7 +231,7 @@ end
 ---@param opts? slop.ghost.Opts
 function M.show(buf, row, col, text, opts)
   buf = resolve(buf)
-  if not api.nvim_buf_is_valid(buf) then
+  if not api.nvim_buf_is_loaded(buf) then
     return
   end
   opts = opts or {}
@@ -232,9 +242,6 @@ function M.show(buf, row, col, text, opts)
     return
   end
   local mark = prev and prev.mark or nil
-  if prev and prev.opts ~= opts and prev.opts.id ~= opts.id and prev.opts.on_clear then
-    pcall(prev.opts.on_clear, "replace")
-  end
   local ok, id = pcall(render, buf, row, col, lines, opts, mark)
   if not ok then
     require("slop.core.log").debug("ghost: render failed: %s", id)
@@ -242,6 +249,9 @@ function M.show(buf, row, col, text, opts)
     return
   end
   states[buf] = { mark = id, lines = lines, opts = opts }
+  if prev and prev.opts ~= opts and prev.opts.id ~= opts.id and prev.opts.on_clear then
+    pcall(prev.opts.on_clear, "replace")
+  end
 end
 
 --- Update the counter / loading marker of the visible ghost.
@@ -286,13 +296,14 @@ function M.get(buf)
   if not st then
     return nil
   end
-  if not api.nvim_buf_is_valid(buf) then
-    states[buf] = nil
+  if not api.nvim_buf_is_loaded(buf) then
+    M.clear(buf)
     return nil
   end
   local pos = api.nvim_buf_get_extmark_by_id(buf, ns(), st.mark, {})
-  if not pos or #pos == 0 then
-    states[buf] = nil
+  -- Deleting the final line can leave its extmark one row past the buffer.
+  if not pos[1] or pos[1] >= api.nvim_buf_line_count(buf) then
+    M.clear(buf)
     return nil
   end
   return {
@@ -412,6 +423,9 @@ local function accept_len(buf, len, kind, again)
   end
   local text = st.text
   len = math.max(0, math.min(len, #text))
+  if kind == "chars" and len < #text then
+    len = len + vim.str_utf_start(text, len + 1)
+  end
   if len == 0 then
     return false
   end
@@ -504,7 +518,7 @@ function M.accept_n_lines(n, buf, kind)
     end)
 end
 
---- Accept the first `n` bytes of the suggestion.
+--- Accept up to `n` bytes of the suggestion, keeping UTF-8 characters whole.
 ---@param buf? integer
 ---@param n integer
 ---@return boolean

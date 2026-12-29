@@ -256,6 +256,14 @@ describe("provider module", function()
     assert.matches("no profile 'y' in ai.profiles %(have: default, x%)", notes[#notes][1])
   end)
 
+  it("keeps completion usable and refuses to pick from invalid profiles", function()
+    local profile = { api = api("small") }
+    slop.setup({ ai = { profiles = { profile, work = profile, default = profile } } })
+    assert.same({ "default", "work" }, slop.provider.list())
+    assert.is_nil(slop.provider.pick())
+    assert.matches("invalid AI configuration", notes[#notes][1])
+  end)
+
   it("sends the next request to the new provider while a running answer goes on", function()
     local hold
     srv = http.start(function(req, res)
@@ -475,6 +483,14 @@ describe("provider module", function()
       "rest       small",
       "review     small",
     }, opts.preview("mixed").lines)
+    -- :Slop modules switches take precedence over a profile, including when previewing another one.
+    slop.config.set_enabled("edit", false)
+    slop.config.set_enabled("complete", true)
+    assert.equal("edit       off", opts.preview("default").lines[5])
+    assert.equal("edit       off", opts.preview("mixed").lines[5])
+    assert.equal("complete   small", opts.preview("mixed").lines[3])
+    slop.config.set_enabled("complete", nil)
+    assert.equal("complete   off", opts.preview("mixed").lines[3])
   end)
 
   it("checks the profiles that are not in use in :checkhealth", function()

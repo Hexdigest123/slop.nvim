@@ -17,8 +17,8 @@ local function log()
   return require("slop.core.log").scope("edit")
 end
 
-local function line_len(buf, row)
-  return #(api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or "")
+local function line(buf, row)
+  return api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
 end
 
 -- Region tracking -----------------------------------------------------------------------------------
@@ -37,7 +37,9 @@ end
 ---@field ns integer
 ---@field linewise boolean
 ---@field lines string[]                   the region's text when it was marked
----@field empty_last boolean               whole-line region whose last line is empty
+---@field last_line string                 the full line at the tail
+---@field last_row? integer                position of that row until it is removed
+---@field cut? boolean                     a whole-row deletion included the tail (also on redo)
 ---@field mark? integer
 ---@field head? integer
 ---@field tail? integer
@@ -76,6 +78,8 @@ end
 ---@param t slop.edit.Track
 ---@param r slop.Range
 local function place(t, r)
+  t.last_row = r[3]
+  t.cut = nil
   t.mark = util.region_mark(t.buf, t.ns, r, { invalidate = true })
   local point = { right_gravity = true, invalidate = true, strict = false }
   t.head = api.nvim_buf_set_extmark(t.buf, t.ns, r[1], r[2], point)
@@ -113,16 +117,15 @@ local function raw(t, id)
   return { m[1], m[2], d.end_row or m[1], d.end_col or m[2] }, d.invalid == true
 end
 
---- Whole lines of the range of a whole-line region. An end at column 0 is the start of the next line (a line break
---- typed at the end of the region, its last line deleted), unless the region's last line is an empty line: then
---- only when the region grew past its line count or that empty line was deleted.
+--- An end at column 0 is the start of the next line, unless the original empty last line is still there.
+--- Lines added above it can change the range's length; the tail mark handles line breaks typed below it.
 ---@param t slop.edit.Track
 ---@param r slop.Range
 ---@param tail_gone boolean
 ---@return slop.Range?
 local function whole(t, r, tail_gone)
   local lc = api.nvim_buf_line_count(t.buf)
-  if r[4] == 0 and r[3] > r[1] and (not t.empty_last or r[3] - r[1] + 1 > #t.lines or tail_gone) then
+  if r[4] == 0 and r[3] > r[1] and (t.last_line ~= "" or tail_gone) then
     r[3] = r[3] - 1
   end
   -- (the mark of a deleted last line of the buffer stays behind the new last line)
@@ -130,21 +133,31 @@ local function whole(t, r, tail_gone)
   if r[1] > r[3] then
     return nil
   end
-  r[2], r[4] = 0, line_len(t.buf, r[3])
+  r[2], r[4] = 0, #line(t.buf, r[3])
   return r
 end
 
 --- The range without what was added right next to the region (see the marks above).
 ---@param t slop.edit.Track
 ---@param r slop.Range
----@return slop.Range?
+---@return slop.Range?, boolean? below  trimmed an insertion beyond the tail
 local function trimmed(t, r)
   local head, head_gone = raw(t, t.head)
   local tail, tail_gone = raw(t, t.tail)
+  if tail and not tail_gone and tail[1] == r[3] then
+    t.last_row = tail[1]
+  elseif tail_gone and tail and t.last_row == tail[1] and line(t.buf, tail[1]) == t.last_line then
+    tail_gone = false
+  end
   -- lines in front: the head is still the start of its line, further down than the range begins
   local above = head ~= nil and not head_gone and head[2] == 0 and head[1] > r[1]
   -- lines behind: the tail is still the end of its line, further up than the range ends
-  local below = tail ~= nil and not tail_gone and tail[1] < r[3] and tail[2] == line_len(t.buf, tail[1])
+  local below = tail ~= nil and not tail_gone and tail[1] < r[3] and tail[2] == #line(t.buf, tail[1])
+  -- On a blank line both points can move apart. Only a whole-line insertion ends before
+  -- the new head; Enter splits the selected line and leaves the selection at the tail.
+  if above and below and head and tail and head[1] > tail[1] and t.last_row ~= head[1] then
+    above = false
+  end
   if t.linewise then
     local w = whole(t, r, tail_gone)
     if not w then
@@ -156,18 +169,25 @@ local function trimmed(t, r)
     if above and head and head[1] <= w[3] then
       w[1] = head[1]
     end
-    if below and tail and not t.empty_last and tail[1] >= w[1] and tail[1] < w[3] then
+    if below and tail and tail[1] >= w[1] and tail[1] < w[3] then
       w[3] = tail[1]
-      w[4] = line_len(t.buf, w[3])
+      w[4] = #line(t.buf, w[3])
     end
-    return w
+    return w, below
   end
   if above and head and head[1] <= r[3] then
     r[1], r[2] = head[1], 0
   end
-  if below and tail and tail[2] > 0 and (tail[1] > r[1] or (tail[1] == r[1] and tail[2] >= r[2])) then
+  if below and tail and (tail[1] > r[1] or (tail[1] == r[1] and tail[2] >= r[2])) then
     r[3], r[4] = tail[1], tail[2]
   end
+  return r, below
+end
+
+local function reanchor(t, r)
+  unplace(t)
+  place(t, r)
+  t.at = r
   return r
 end
 
@@ -180,6 +200,35 @@ end
 ---@return slop.Range?
 local function revive(t, r)
   local lc = api.nvim_buf_line_count(t.buf)
+  -- Replacing the preceding row or undoing an insertion can invalidate a zero-width range
+  -- while its right-gravity head still points to the original, untouched line.
+  if #t.lines == 1 and t.lines[1] == "" then
+    if t.cut and r[1] == r[3] and r[2] == r[4] then
+      return nil
+    end
+    if t.last_line == "" and t.last_row == r[1] and r[1] < lc and line(t.buf, r[1]) == "" then
+      return reanchor(t, { r[1], 0, r[1], 0 })
+    end
+    local head, deleted = raw(t, t.head)
+    if head and not deleted and head[2] == 0 and head[1] < lc and (not t.linewise or line(t.buf, head[1]) == "") then
+      -- Keep the marks' undo information when only the preceding line was cut.
+      if vim.deep_equal(r, head) then
+        util.region_mark(t.buf, t.ns, head, { id = t.mark, invalidate = true })
+        t.last_row = head[1]
+        return head
+      end
+      return reanchor(t, head)
+    end
+    if not t.linewise then
+      -- Redo of a paste may restore the whole row. The empty selection alone
+      -- would match anything, so require its original surroundings as well.
+      local at = t.at
+      if at and at[1] >= r[1] and at[1] < r[3] and at[1] < lc and line(t.buf, at[1]) == t.last_line then
+        return reanchor(t, at)
+      end
+      return nil
+    end
+  end
   -- A deleted line collapses to the start of its neighbour, even when both lines were identical.
   if r[1] == r[3] and r[2] == r[4] then
     return nil
@@ -189,7 +238,7 @@ local function revive(t, r)
       r[3] = r[3] - 1
     end
     r[3] = math.min(r[3], lc - 1)
-    r[2], r[4] = 0, line_len(t.buf, r[3])
+    r[2], r[4] = 0, #line(t.buf, r[3])
   end
   for _, c in ipairs({ r, t.at or false }) do
     local ok, text = pcall(function()
@@ -203,10 +252,7 @@ local function revive(t, r)
       return util.range_text(t.buf, c)
     end)
     if ok and text and vim.deep_equal(text, t.lines) then
-      local found = { c[1], c[2], c[3], c[4] }
-      unplace(t)
-      place(t, found)
-      return found
+      return reanchor(t, { c[1], c[2], c[3], c[4] })
     end
   end
   return nil
@@ -215,16 +261,103 @@ end
 -- A re-opened buffer can have the same number AND the same extmark ids. Drop all tracking (also
 -- pending prompts and status lines) while the marks still belong to this load of the buffer.
 local tracked = {} ---@type table<integer, table<slop.edit.Track, true>>
+local preview = {} ---@type table<integer, {tick: integer, eof: boolean}>
+
+-- Deleting the last of two blank rows and deleting the one above it are the
+-- same set_text splice. Remember which one Edit means if another track is
+-- watching. The bottom hunk of a preview is applied first.
+---@param buf integer
+---@param range slop.Range
+---@param lines string[]
+function M.before_preview(buf, range, lines)
+  if not tracked[buf] or not next(tracked[buf]) then
+    return
+  end
+  local last_row = api.nvim_buf_line_count(buf) - 1
+  if range[3] < last_row - 1 or line(buf, last_row) ~= "" then
+    return
+  end
+  local eof = range[3] == last_row
+  if #lines > 0 then
+    if line(buf, range[3]) ~= "" or (eof and lines[#lines] ~= "") then
+      return
+    end
+    local old = api.nvim_buf_get_lines(buf, range[1], range[3] + 1, true)
+    local hunks = require("slop.core.ui.diff").compute(old, lines)
+    local last = hunks[#hunks]
+    if not last or last.new_count ~= 0 then
+      return
+    end
+    eof = eof and last.old_start + last.old_count == #old
+  elseif eof and range[1] == 0 then
+    return -- deleting the whole buffer leaves no original row
+  end
+  preview[buf] = { tick = api.nvim_buf_get_changedtick(buf) + 1, eof = eof }
+end
 
 local function watch(buf)
   if not tracked[buf] then
     local tracks = {}
+    local splice_tick, cut_rows, only_newlines
     local function invalidate()
+      preview[buf] = nil
       for t in pairs(tracks) do
         M.untrack(t)
       end
     end
     assert(api.nvim_buf_attach(buf, false, {
+      on_bytes = function(_, _, tick, _, col, _, old_rows, old_col, old_bytes, new_rows, new_col)
+        splice_tick = tick
+        -- set_text can remove a whole row up to column zero of the next one.
+        cut_rows = col == 0 and old_rows > 0 and old_col == 0 and new_rows == 0 and new_col == 0
+        only_newlines = old_bytes == old_rows
+      end,
+      on_lines = function(_, _, tick, first, last, new_last)
+        local moved = splice_tick and tick == splice_tick + 1
+        local hint = preview[buf]
+        preview[buf] = nil
+        local kept
+        if moved and cut_rows and new_last > first then
+          if hint and hint.tick == tick then
+            kept = hint.eof and first or last - 1
+          elseif not only_newlines or new_last < api.nvim_buf_line_count(buf) or line(buf, first) ~= "" then
+            kept = last - 1
+          end
+          -- An external splice between identical blanks at EOF is ambiguous.
+          -- Leave kept nil so neither can receive the other's pending answer.
+        end
+        for t in pairs(tracks) do
+          -- Removing the newline *after* a row (including undo of Enter)
+          -- invalidates even point marks on it. on_lines distinguishes that
+          -- from deleting the row itself, including next to another blank.
+          if t.last_row and t.last_row >= first then
+            if t.last_row >= last then
+              t.last_row = t.last_row + new_last - last
+            elseif moved and cut_rows and new_last > first then
+              t.cut = t.last_row ~= kept
+              if kept ~= first or t.cut then
+                t.last_row = nil
+              end
+            elseif t.last_row ~= first or new_last == first then
+              t.last_row = nil
+            end
+          end
+          -- Trim new neighbours before another edit can delete the selection.
+          -- Undo/redo reports lines *before* moving extmarks: wait for on_changedtick
+          -- instead of reanchoring at the previous undo state's coordinates.
+          if moved then
+            local head, deleted = raw(t, t.head)
+            if new_last > last or (head and not deleted and head[1] == new_last and head[2] == 0) then
+              M.range(t)
+            end
+          end
+        end
+      end,
+      on_changedtick = function()
+        for t in pairs(tracks) do
+          M.range(t)
+        end
+      end,
       on_reload = invalidate,
       on_detach = function()
         invalidate()
@@ -253,7 +386,7 @@ function M.track(buf, range, linewise, opts)
     ns = opts.ns or ns_region(),
     linewise = linewise == true,
     lines = lines,
-    empty_last = linewise == true and lines[#lines] == "",
+    last_line = line(buf, range[3]),
     at = { range[1], range[2], range[3], range[4] },
     hl = opts.hl,
   }
@@ -274,7 +407,11 @@ function M.range(t)
     if gone then
       r = revive(t, r)
     else
-      r = trimmed(t, r)
+      local first, below = r[1], nil
+      r, below = trimmed(t, r)
+      if r and (r[1] > first or below) then
+        return reanchor(t, r)
+      end
     end
   end
   if r then

@@ -102,6 +102,14 @@ describe("doc target (lua)", function()
     assert.matches("no documentable item", err)
   end)
 
+  it("follows parentheses around assigned values and skips parenthesized callbacks", function()
+    buf = scratch({ "local M = (({}))", "M.run = (function(x)", "  call((function() end))", "end)" }, "lua")
+    assert.equal("M", assert(find(0, 0)).name)
+    for row = 1, 3 do
+      assert.equal("M.run", assert(find(row, 0)).name)
+    end
+  end)
+
   it("a comment separated by a blank line is not the doc", function()
     local t = assert(find(14, 2))
     assert.equal("M.qux", t.name)
@@ -605,21 +613,23 @@ describe("doc target (other)", function()
       "})", --  3
       "export class Comp {", --  4
       "  /** Old. */", --  5
-      '  @HostListener("click")', --  6
-      "  @Other()", --  7
-      "  onClick(): void {}", --  8
-      "}", --  9
+      "  @HostListener(", --  6
+      '    "click",', --  7
+      "  )", --  8
+      "  @Other()", --  9
+      "  onClick(): void {}", -- 10
+      "}", -- 11
     }, "typescript")
-    for _, pos in ipairs({ { 8, 2 }, { 6, 4 }, { 5, 4 } }) do
+    for _, pos in ipairs({ { 10, 2 }, { 8, 2 }, { 7, 5 }, { 6, 4 }, { 5, 4 } }) do
       local t = assert(require("slop").doc.find(buf, pos))
       assert.equal("onClick", t.name)
-      assert.are.same({ 6, 8 }, t.rows)
+      assert.are.same({ 6, 10 }, t.rows)
       assert.are.same({ 5, 6 }, t.range)
     end
     for _, pos in ipairs({ { 4, 7 }, { 2, 2 }, { 0, 0 } }) do
       local t = assert(require("slop").doc.find(buf, pos))
       assert.equal("Comp", t.name)
-      assert.are.same({ 1, 9 }, t.rows)
+      assert.are.same({ 1, 11 }, t.rows)
       assert.are.same({ 0, 1 }, t.range)
     end
     -- an arrow function that starts on the line after the `=` (how prettier breaks long and curried ones)
@@ -640,6 +650,24 @@ describe("doc target (other)", function()
       assert.are.same({ 1, 1 }, t.range)
     end
     assert.equal("useThing", assert(require("slop").doc.find(buf, { 6, 4 })).name)
+    local lines = {
+      "class C {",
+      "  /** Handler. */  ",
+      "  @First(",
+      "    // argument",
+      "    1",
+      "  ) // detail",
+      "  @Second() handle() {}",
+      "}",
+    }
+    buf = scratch(lines, "typescript")
+    for row = 1, 6 do
+      for col = 0, #lines[row + 1] - 1 do
+        local t = assert(require("slop").doc.find(buf, { row, col }))
+        assert.equal("handle", t.name, ("row %d col %d"):format(row, col))
+        assert.same({ 1, 2 }, t.range)
+      end
+    end
   end)
 
   it("syntax_for() falls back to 'commentstring'", function()

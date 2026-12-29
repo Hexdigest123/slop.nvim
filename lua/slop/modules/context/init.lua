@@ -311,9 +311,8 @@ return {
     for _, b in ipairs(vim.api.nvim_list_bufs()) do
       local ft = vim.bo[b].filetype
       if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buftype == "" and ft ~= "" and not with[ft] then
-        local lang = vim.treesitter.language.get_lang(ft) or ft
-        local ok, res = pcall(vim.treesitter.language.add, lang)
-        if ok and res then
+        local lang = require("slop.core.ts").lang(b)
+        if lang then
           with[ft] = lang
         else
           without[ft] = true

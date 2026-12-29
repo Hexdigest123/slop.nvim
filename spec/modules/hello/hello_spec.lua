@@ -12,6 +12,13 @@ describe("hello module (full contract)", function()
     assert.is_false(require("slop.core.registry").is_loaded("hello"))
   end)
 
+  it("completes only the first target without loading hello", function()
+    assert.same({ "world" }, vim.fn.getcompletion("Slop hello greet w", "cmdline"))
+    assert.same({}, vim.fn.getcompletion("Slop hello greet world n", "cmdline"))
+    assert.same({}, vim.fn.getcompletion([[Slop hello greet two\ words ]], "cmdline"))
+    assert.is_false(require("slop.core.registry").is_loaded("hello"))
+  end)
+
   it("api via require('slop').hello, setup exactly once, event emitted", function()
     local ev
     require("slop.core.events").on("hello", "Greet", function(d)
@@ -22,6 +29,22 @@ describe("hello module (full contract)", function()
     assert.are.same({ text = "Hi, slop!", count = 1 }, ev)
     assert.equal("Hi, world!", require("slop").hello.greet())
     assert.equal(1, hello.setups())
+  end)
+
+  it("keeps the greeting's event count if a notification disables hello", function()
+    local slop = require("slop")
+    slop.setup({ hello = { enabled = true } })
+    local hello = slop.hello
+    local event
+    require("slop.core.events").on("hello", "Greet", function(data)
+      event = data
+    end)
+    vim.notify = function()
+      slop.setup({ hello = false })
+    end
+    vim.cmd("Slop hello greet Ada")
+    assert.same({ text = "Hello, Ada!", count = 1 }, event)
+    assert.equal(0, hello.count())
   end)
 
   it("a later setup() takes effect without a second module setup", function()

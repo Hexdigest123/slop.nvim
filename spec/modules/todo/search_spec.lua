@@ -80,6 +80,16 @@ describe("todo search", function()
     assert.equal("-- FIX(bob): second", r[2].line)
   end)
 
+  it("walks literal project directories with dollar signs in the Lua backend", function()
+    local dir = root .. "/posts.$HOME"
+    local file = dir .. "/src/a.lua"
+    h.write(file, "-- TODO: here\n")
+    h.write(dir .. "/node_modules/ignored.lua", "-- TODO: skip\n")
+    local results = search({ backend = "lua", root = dir })
+    assert.equal(1, #results)
+    assert.equal(file, results[1].path)
+  end)
+
   it("rg backend gives the same results", function()
     if vim.fn.executable("rg") == 0 then
       return pending("rg not installed")
@@ -294,12 +304,14 @@ describe("todo search", function()
 
   it("backend auto picks rg, then git, then lua", function()
     local S = require("slop.modules.todo.search")
+    local repo = root .. "/repo"
+    vim.fn.mkdir(repo .. "/.git", "p")
     local exe = vim.fn.executable
     vim.fn.executable = function(name)
       return name == "git" and 1 or 0
     end
     local ok, res = pcall(function()
-      return { S.backend("auto", root), S.backend("auto", h.root) }
+      return { S.backend("auto", root), S.backend("auto", repo) }
     end)
     vim.fn.executable = exe
     assert.is_true(ok, res)
@@ -869,7 +881,8 @@ describe("todo search", function()
     local p = h.tmpdir("todo-parity")
     h.write(p .. "/.gitignore", "build/\n")
     h.write(p .. "/src/a.lua", "-- TODO: kept\n")
-    h.write(p .. "/src/uni.txt", "éTODO: after a non-ASCII letter\n")
+    -- The UTF-8 BOM is not part of the first buffer line or its byte columns.
+    h.write(p .. "/src/uni.txt", "\239\187\191éTODO: after a non-ASCII letter\n")
     h.write(p .. "/.github/ci.yml", "# TODO: hidden, tracked\n")
     h.write(p .. "/build/gen.c", "// TODO: gitignored\n")
     h.write(p .. "/node_modules/x/i.js", "// TODO: node_modules\n")

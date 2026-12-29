@@ -62,13 +62,20 @@ local api = vim.api
 ---@field spec slop.term.Spec
 ---@field mode "t"|"n"                  remembered mode
 ---@field private _sizes table<string, integer>
----@field private _origin integer?
 ---@field private _follow boolean       follow new output unless the user is reading earlier lines
 ---@field private _used integer
 ---@field private _job_cmd string|string[]  what jobstart() runs (`cmd` is for display)
 ---@field private _input table           paste negotiation and pending sends for this job only
 local Term = {}
-Term.__index = Term
+
+-- A single job can have a different window in each tab. Reading the current
+-- view also handles external window closures and tab changes without a show().
+function Term:__index(key)
+  if key == "win" then
+    return self:windows()[1]
+  end
+  return Term[key]
+end
 
 local terms = {} ---@type table<integer, slop.Term>
 local slots = {} ---@type table<integer, table<string, integer>>  tabpage -> layout -> win
@@ -144,7 +151,7 @@ end
 ---@param win? integer  default: first window showing it
 ---@return slop.term.Layout|"window"|nil
 function Term:layout_of(win)
-  win = win or self:windows()[1]
+  win = win == 0 and api.nvim_get_current_win() or win or self:windows()[1]
   if not (win and api.nvim_win_is_valid(win)) then
     return nil
   end
@@ -256,6 +263,7 @@ end
 --- buffer could be edited in the only window left.
 ---@param win integer
 local function release_window(win)
+  vim.w[win].slop_term_origin = nil
   for _, name in ipairs({ "winfixbuf", "winfixheight", "winfixwidth" }) do
     pcall(api.nvim_set_option_value, name, false, { win = win, scope = "local" })
   end
@@ -283,25 +291,23 @@ local function close_window(t, win)
   pcall(api.nvim_win_close, win, true)
 end
 
-local function restore_origin(t, was_current)
-  if was_current and t._origin and api.nvim_win_is_valid(t._origin) then
-    if api.nvim_win_get_tabpage(t._origin) == api.nvim_get_current_tabpage() then
-      api.nvim_set_current_win(t._origin)
-    end
-  end
-end
-
 local function close_windows(t, all_tabs)
   local wins = t:windows(all_tabs)
   local was_current = vim.tbl_contains(wins, api.nvim_get_current_win())
+  local origin = was_current and vim.w.slop_term_origin
   if was_current then
     remember_mode(t)
   end
   for _, win in ipairs(wins) do
     close_window(t, win)
   end
-  t.win = nil
-  restore_origin(t, was_current)
+  if
+    origin
+    and api.nvim_win_is_valid(origin)
+    and api.nvim_win_get_tabpage(origin) == api.nvim_get_current_tabpage()
+  then
+    api.nvim_set_current_win(origin)
+  end
   return was_current
 end
 
@@ -622,7 +628,7 @@ function M.spawn(spec)
     _job_cmd = job_cmd,
     _sizes = {},
     _used = 0,
-  }, Term)
+  }, Term) --[[@as slop.Term]]
   local ok, err = start(t)
   if not ok then
     log().error("cannot start %s: %s", table.concat(cmd, " "), err)
@@ -684,9 +690,6 @@ local function open_window(t, layout, enter)
     end
     api.nvim_set_option_value("winfixbuf", false, { win = win, scope = "local" })
     api.nvim_win_set_buf(win, t.buf)
-    if previous and previous.win == win then
-      previous.win = nil
-    end
     if layout == "float" then
       local fo = float_opts(t, enter)
       local h = float().get(win)
@@ -755,11 +758,11 @@ function M.show(term, opts)
 
   local cur = api.nvim_get_current_win()
   local here = M.from_buf(api.nvim_win_get_buf(cur))
-  if not here then
-    t._origin = cur
-  elseif here ~= t then
-    -- Switching sessions in the same slot must keep the original file window.
-    t._origin = here._origin
+  -- A job may be visible in several tabs. Keep the origin with its window,
+  -- carrying it across session and layout changes in the current tab.
+  local origin = cur
+  if here then
+    origin = vim.w[cur].slop_term_origin
   end
   local win
   for _, w in ipairs(t:windows()) do
@@ -787,7 +790,7 @@ function M.show(term, opts)
       api.nvim_win_set_cursor(win, { api.nvim_buf_line_count(t.buf), 0 })
     end
   end
-  t.win = win
+  vim.w[win].slop_term_origin = origin
   if enter then
     enter_mode(t, opts.insert)
   end

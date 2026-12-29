@@ -23,12 +23,18 @@ local function ns()
   return require("slop.core.util").ns("marks")
 end
 
---- Menu line of a stored path. One that starts with `~` gets a `./` in front: typed in the menu, a leading `~/` is
---- the home directory (see line_path()).
+--- Disambiguate literal names from home-relative paths and blank lines.
 ---@param path string
 ---@return string
 local function shown(path)
-  return path:sub(1, 1) == "~" and ("./" .. path) or path
+  return (path:sub(1, 1) == "~" or path:match("^%s+$")) and ("./" .. path) or path
+end
+
+local function resolve(list, p)
+  if p == "~" or p:sub(1, 2) == "~/" then
+    p = (vim.uv.os_homedir() or "~") .. p:sub(2)
+  end
+  return store.rel(list, p)
 end
 
 --- Stored path of a menu line: nil for a blank line and for what cannot be a mark (store.valid()).
@@ -37,13 +43,17 @@ end
 ---@return string?
 local function line_path(list, line)
   local p = vim.trim(line)
-  if p == "" or not store.valid(p) then
+  if p == "" or not store.valid(line) then
     return nil
   end
-  if p == "~" or p:sub(1, 2) == "~/" then
-    p = (vim.uv.os_homedir() or "~") .. p:sub(2)
+  -- Prefer an exact file or existing mark (even a missing one) over incidental padding.
+  if p ~= line then
+    local exact = resolve(list, line)
+    if store.index(list, exact) or vim.uv.fs_stat(store.abs(list, exact)) then
+      return exact
+    end
   end
-  return store.rel(list, p)
+  return resolve(list, p)
 end
 
 --- Parse menu lines into stored paths (blank lines skipped, duplicates dropped).
@@ -127,11 +137,6 @@ local function save(s)
     if not initial[item.path] and not kept[item.path] then
       items[#items + 1] = item
       kept[item.path] = true
-    end
-  end
-  for p in pairs(list.touched) do
-    if not kept[p] then
-      list.touched[p] = nil
     end
   end
   list.items = items

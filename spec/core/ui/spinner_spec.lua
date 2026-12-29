@@ -80,6 +80,26 @@ describe("core.ui.spinner", function()
     assert.equal("failed", seen[#seen].status)
   end)
 
+  it("ignores unrelated progress events even when the source contains a wildcard", function()
+    local calls = 0
+    local p = spinner.progress({
+      source = "edit?",
+      on_cancel = function()
+        calls = calls + 1
+      end,
+    })
+    local function send(pattern, data)
+      vim.api.nvim_exec_autocmds("Progress", { pattern = pattern, data = data })
+    end
+    send("edit?", 42)
+    send("edit1", { id = p.id, status = "cancel" })
+    send("edit?", { id = p.id, source = "other", status = "cancel" })
+    assert.equal(0, calls)
+    send("edit?", { id = p.id, status = "cancel" })
+    assert.equal(1, calls)
+    p:finish()
+  end)
+
   it("only dispatches cancellation to a live owner, and leaves final status to that owner", function()
     local calls = 0
     local p = spinner.progress({

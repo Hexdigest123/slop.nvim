@@ -144,6 +144,22 @@ local function plug(name, action)
   return ("<Plug>(slop-%s-%s)"):format(name, (action:gsub("[_.]", "-")))
 end
 
+-- A local mapping in the current buffer can hide a global mapping from
+-- maparg(). Only scan all globals in that case, keeping startup cheap.
+local function global_map(lhs, mode)
+  local found = vim.fn.maparg(lhs, mode, false, true)
+  if found.buffer ~= 1 then
+    return found
+  end
+  local key = vim.keycode(lhs)
+  for _, m in ipairs(api.nvim_get_keymap(mode)) do
+    if vim.keycode(m.lhs) == key then
+      return m
+    end
+  end
+  return {}
+end
+
 --- A broken manifest (a user module's `manifest`: unknown event, bad mode, ...) is reported and skipped: it must
 --- stop neither the other modules nor this file. Shown after the current command (this may run inside setup()).
 local function report(name, err)
@@ -157,16 +173,27 @@ local function report(name, err)
 end
 
 -- 3. <Plug> stubs and lazy triggers. Both are idempotent per module name.
-local installed = {} ---@type table<string, boolean>
+local installed = {} ---@type table<string, slop.ManifestEntry>
+local stubs = {} -- user module mappings still waiting for the first load
 local triggers = {} ---@type table<string, integer[]>
 local open_checks = {} ---@type table<string, fun()>  load for buffers already open, while the triggers are armed
 
 local function install_plugs(name, entry)
   for action, key in pairs(entry.keys or {}) do
     local expr = key.expr == true
-    vim.keymap.set(modes(key.mode), plug(name, action), function()
+    local function run()
       return require("slop.core.registry").run_keymap(name, action, { expr = expr })
-    end, { desc = key.desc, expr = expr, silent = true })
+    end
+    local lhs = plug(name, action)
+    for _, mode in ipairs(modes(key.mode)) do
+      if manifest[name] or not next(global_map(lhs, mode)) then
+        vim.keymap.set(mode, lhs, run, { desc = key.desc, expr = expr, silent = true })
+        if not manifest[name] then
+          stubs[name] = stubs[name] or {}
+          table.insert(stubs[name], { mode = mode, lhs = lhs, run = run })
+        end
+      end
+    end
   end
 end
 
@@ -326,15 +353,33 @@ local function install()
     end
     ask_commands = {}
   end
-  for name, entry in pairs(entries()) do
-    local ok, err = pcall(function()
-      if not installed[name] then
-        installed[name] = true
-        install_plugs(name, entry)
+  local current = entries()
+  for name, entry in pairs(installed) do
+    -- A later setup() can replace a user module before its first event.
+    if not manifest[name] and not vim.deep_equal(entry, current[name]) then
+      for _, id in ipairs(triggers[name] or {}) do
+        pcall(api.nvim_del_autocmd, id)
       end
+      for _, m in ipairs(stubs[name] or {}) do
+        if global_map(m.lhs, m.mode).callback == m.run then
+          pcall(vim.keymap.del, m.mode, m.lhs)
+        end
+      end
+      stubs[name] = nil
+      installed[name], triggers[name], open_checks[name] = nil, nil, nil
+    end
+  end
+  for name, entry in pairs(current) do
+    local ok, err = pcall(function()
       local registry = package.loaded["slop.core.registry"]
       if not (registry and registry.is_loaded(name)) then
-        install_triggers(name, entry)
+        if not installed[name] or not manifest[name] then
+          -- User modules are registered by reference. Keep the manifest
+          -- we armed even if setup() gets that same table edited in place.
+          installed[name] = installed[name] or manifest[name] or vim.deepcopy(entry)
+          install_plugs(name, installed[name])
+        end
+        install_triggers(name, installed[name])
       end
     end)
     if not ok then
@@ -360,14 +405,14 @@ local function apply_keys(name, entry, km, ai)
     if (ai or not key.ai) and type(lhs) == "string" and lhs ~= "" then
       local rhs = plug(name, action)
       for _, mode in ipairs(modes(key.mode)) do
-        local current = vim.fn.maparg(lhs, mode)
-        if current == "" and vim.fn.hasmapto(rhs, mode) == 0 then
+        local current = global_map(lhs, mode)
+        if not next(current) and vim.fn.hasmapto(rhs, mode) == 0 then
           vim.keymap.set(mode, lhs, rhs, { remap = true, desc = key.desc })
-          local set = vim.fn.maparg(lhs, mode, false, true)
+          local set = global_map(lhs, mode)
           -- Remember the lhs as mapped: "<leader>" expands to the mapleader of now, and after a
           -- mapleader change the next sync must still find this map to move it.
           applied[#applied + 1] = { mode = mode, lhs = set.lhs or lhs, rhs = set.rhs or rhs }
-        elseif km[action] and current ~= "" and current ~= rhs then
+        elseif km[action] and next(current) and current.rhs ~= rhs then
           require("slop.core.keymaps").warn_conflict(mode, lhs, rhs)
         end
       end
@@ -377,7 +422,7 @@ end
 
 local function sync_keys()
   for _, m in ipairs(applied) do
-    local cur = vim.fn.maparg(m.lhs, m.mode, false, true)
+    local cur = global_map(m.lhs, m.mode)
     if cur.rhs == m.rhs then
       pcall(vim.keymap.del, m.mode, m.lhs)
     end

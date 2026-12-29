@@ -87,6 +87,17 @@ describe("doc check", function()
     assert.same({ "old" }, result.stale)
   end)
 
+  it("only ignores self when it is implicit in a method declaration", function()
+    open("lua", {
+      "---@param self T",
+      "function T:call(self) end",
+      "---@param self T",
+      'M["event:ready"] = function() end',
+    })
+    assert.same({ "self" }, assert(doc.check()).documented)
+    assert.same({ "self" }, assert(doc.check({ pos = { 3, 0 } })).stale)
+  end)
+
   it("recognizes LDoc @tab and @thread, including optional and stale parameters", function()
     local buf = open("lua", { "--- Start.", "-- @tab t", "-- @thread[opt] worker", "function start(t, worker) end" })
     local result = assert(doc.check())
@@ -96,6 +107,22 @@ describe("doc check", function()
     result = assert(doc.check())
     assert.same({ "worker" }, result.stale)
     assert.same({ "task" }, result.missing)
+  end)
+
+  it("reads LDoc long comments and rejects partial names without treating custom tags as parameters", function()
+    local buf = open("lua", {
+      "--[=[ @tparam[opt] string path]=]",
+      "--- @param_example ignored",
+      "--- @string2 ignored",
+      "function f(path) end",
+    })
+    assert.same({ "path" }, assert(doc.check()).documented)
+    for _, tag in ipairs({ "@param path??", "@int path]", "@tparam number path?typo", "@param[opt path" }) do
+      api.nvim_buf_set_lines(buf, 0, 1, false, { "---" .. tag })
+      local result, err = doc.check()
+      assert.is_nil(result, tag)
+      assert.matches("unsupported parameter tag", err)
+    end
   end)
 
   it("compares JSDoc tags with default, rest and single arrow parameters", function()
@@ -110,7 +137,7 @@ describe("doc check", function()
       " * @param {number} [size=3]",
       " * @param {...string} old",
       " */",
-      "const render = (options, size = fallback(), ...values) => options.x;",
+      "const render = (options, size = fallback(), ... /* extra */ values) => options.x;",
       "/** @param x */",
       "const square = x => x * x;",
       "function unpack({ value }) {}",
@@ -123,6 +150,32 @@ describe("doc check", function()
     local bad, err = doc.check({ pos = { 9, 0 } })
     assert.is_nil(bad)
     assert.matches("destructuring", err)
+  end)
+
+  it("excludes standalone JSDoc declarations and literal tags inside fenced examples", function()
+    local ok, added = pcall(vim.treesitter.language.add, "javascript")
+    if not (ok and added) then
+      return pending("no javascript parser installed")
+    end
+    local buf = open("javascript", {
+      "/**",
+      " * @callback Compare",
+      " * @param left",
+      " * @param right",
+      " */",
+      "/** Example:",
+      " * ```js",
+      " * @param [incomplete",
+      " * ```",
+      " * @param {Compare} fn",
+      " */",
+      "function sort(fn) {}",
+    })
+    local pos = { 11, 0 }
+    assert.same({ 5, 11 }, assert(doc.find(buf, pos)).range)
+    assert.same({ "fn" }, assert(doc.check({ pos = pos })).documented)
+    api.nvim_buf_set_lines(buf, 5, 11, false, {})
+    assert.same({ 5, 5 }, assert(doc.find(buf, { 5, 0 })).range)
   end)
 
   it("uses TypeScript binding names and ignores this and type annotations", function()

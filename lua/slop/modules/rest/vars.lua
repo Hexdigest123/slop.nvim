@@ -160,7 +160,11 @@ end
 ---@param ref string
 ---@return string? name, string? kind, string? path
 function M.chain_ref(ref)
-  local name, kind, path = ref:match("^(.-)%.response%.(%a+)%.?(.*)$")
+  if ref:sub(1, 1) == "$" then
+    return nil -- dynamic arguments are literal, even when they contain ".response.body"
+  end
+  -- Match the entire component: `order.response.body_id` is an ordinary variable.
+  local name, kind, path = ref:match("^(.-)%.response%.([%w_%-]+)%.?(.*)$")
   if name and name ~= "" and (kind == "body" or kind == "headers") then
     return name, kind, path
   end
@@ -496,16 +500,17 @@ function M.parse_dotenv(text)
     local line = text:sub(pos, eol - 1)
     local next_pos = eol + 1
     -- (comment lines never match: "#" is no name character)
-    local _, e, key = line:find("^%s*export%s+([%w_%.%-]+)%s*=%s*")
+    local _, e, key = line:find("^%s*export%s+([%w_%.%-]+)%s*=")
     if not key then
-      _, e, key = line:find("^%s*([%w_%.%-]+)%s*=%s*")
+      _, e, key = line:find("^%s*([%w_%.%-]+)%s*=")
     end
     if key then
-      local q = line:sub(e + 1, e + 1)
+      local first = line:find("%S", e + 1)
+      local q = first and line:sub(first, first)
       local value ---@type string?
       if q == '"' or q == "'" then
         -- in the whole text: the closing quote may be on a later line
-        local i, buf, closed = pos + e + 1, {}, false
+        local i, buf, closed = pos + first, {}, false
         while i <= len do
           local c = text:sub(i, i)
           if c == q then

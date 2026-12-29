@@ -1,6 +1,7 @@
 --- Persisted per-project rest state: <root>/.nvim/state/rest/history.json
 ---   { recent = { "<relpath>#<name|Lline>", ... } (MRU first), env = "<name>"|false,
----     last = { file, name?, method?, line, sig, route, text, index, count, others } | { buffer = true } }
+---     last = { file, name?, method?, line, sig, route, text, index, count, others, shared_name?, shared_sig? }
+---            | { buffer = true } }
 --- Reading never creates anything; the state directory is created on the first write. Every Neovim instance of
 --- the project shares the file: it is re-read whenever it changed on disk, so that one instance does not write its
 --- old copy (an env selection made hours ago) over what another one stored meanwhile.
@@ -161,6 +162,8 @@ end
 ---@field index? integer   position among the requests of its file
 ---@field count? integer   number of requests in that file
 ---@field others? string   hash of the `text` of every other request of the file, in order
+---@field shared_name? boolean   another request had this name and method
+---@field shared_sig? boolean    another request had this method and URL
 
 ---@param req slop.rest.Request
 ---@return string
@@ -214,7 +217,14 @@ function M.fingerprint(req, requests)
   for i, r in ipairs(requests or {}) do
     if r == req or (r.line == req.line and r.method == req.method and r.url == req.url) then
       fp.index, fp.count, fp.others = i, #requests, others(requests, i)
-      break
+    elseif r.method == req.method then
+      -- A unique match after an edit could just be the sibling left behind.
+      if req.name and r.name == req.name then
+        fp.shared_name = true
+      end
+      if r.url == req.url then
+        fp.shared_sig = true
+      end
     end
   end
   return fp
@@ -234,14 +244,14 @@ function M.locate(requests, fp)
     local named = vim.tbl_filter(function(r)
       return r.name == fp.name
     end, requests)
-    if #named == 1 then
+    if #named == 1 and not fp.shared_name then
       local r = named[1]
       -- A previous version stored the METHOD+URL hash but not the method on its own.
       if fp.method then
         return r.method == fp.method and r or nil
       end
       return (not fp.sig or sig(r) == fp.sig) and r or nil
-    elseif #named > 1 then
+    elseif #named > 0 then
       pool = named
     end
   end
@@ -256,7 +266,7 @@ function M.locate(requests, fp)
       return best
     end
   end
-  if fp.sig then
+  if fp.sig and not fp.shared_sig then
     local same = vim.tbl_filter(function(r)
       return sig(r) == fp.sig
     end, pool)

@@ -15,25 +15,52 @@ local function reference_path(origin, rel)
   return tools.path(origin.root, rel)
 end
 
-local function references(origin, lines, row_offset)
-  local refs = {}
-  for row, line in ipairs(lines) do
-    local offset = 1
-    while #refs < 100 do
-      local a, b, lnum = line:find("[:#]L?%s*(%d+)", offset)
-      if not a then
-        break
-      end
+local function location(line, offset, quoted)
+  while true do
+    local a, b, lnum = line:find("[:#]L?%s*(%d+)", offset)
+    if not a then
+      return
+    end
+    local _, ticks = line:sub(offset, a - 1):gsub("`", "")
+    if ticks % 2 == 1 then
+      quoted = not quoted
+    end
+    local hash = line:sub(a, a) == "#"
+    if not hash or line:sub(a + 1, a + 1) == "L" then
       local col = line:match("^:(%d+)", b + 1)
       if col then
         b = b + #col + 1
       end
+      -- Consume a whole range as one reference to its first position.
+      local tail = line:match("^%-L?%d+:%d+", b + 1) or line:match("^%-L?%d+", b + 1)
+      b = b + (tail and #tail or 0)
+      -- In issue#L2.lua:7 the hash belongs to the filename, even if a file
+      -- called issue exists. Backticks allow spaces and commas in that name.
+      local more = quoted and "^[^`:#]*`?[:#]L?%s*%d" or "^[^%s`,:#]*[:#]L?%s*%d"
+      if not hash or not line:find(more, b + 1) then
+        return a, b, lnum, col, quoted
+      end
+    end
+    offset = b + 1
+  end
+end
+
+local function references(origin, lines, row_offset)
+  local refs = {}
+  for row, line in ipairs(lines) do
+    local offset, quoted = 1, false
+    while #refs < 100 do
+      local a, b, lnum, col, inside = location(line, offset, quoted)
+      if not a then
+        break
+      end
+      quoted = inside == true
       local prefix = line:sub(offset, a - 1)
       -- Accept `path:line`, `path`:line, path#Lline and the first location
       -- of a range. Every spelling still goes through the literal path checks.
       local rel = prefix:match("`([^`]+)`$")
       local first = rel and a - #rel - 2
-      if not rel and line:find("^%-?L?%d*`", b + 1) then
+      if not rel and line:sub(b + 1, b + 1) == "`" then
         rel = prefix:match("`([^`]+)$")
       end
       if not rel then
@@ -43,15 +70,7 @@ local function references(origin, lines, row_offset)
         end
       end
       lnum, col = tonumber(lnum), tonumber(col) or 1
-      if
-        rel
-        and (line:sub(a, a) == ":" or line:sub(a, a + 1) == "#L")
-        and lnum > 0
-        and lnum < 2 ^ 31
-        and col > 0
-        and col < 2 ^ 31
-        and reference_path(origin, rel)
-      then
+      if rel and lnum > 0 and lnum < 2 ^ 31 and col > 0 and col < 2 ^ 31 and reference_path(origin, rel) then
         refs[#refs + 1] =
           { rel = rel, lnum = lnum, col = col, row = row_offset + row, first = first or a - #rel - 1, last = b }
       end
@@ -286,10 +305,11 @@ function M.quickfix()
   local items, seen = {}, {}
   for _, r in ipairs(answer and answer.refs or {}) do
     local path = r.rel and reference_path(answer.origin, r.rel)
-    local key = path and ("%s:%d:%d"):format(r.rel, r.lnum, r.col)
+    local key = path and ("%s:%d:%d"):format(path, r.lnum, r.col)
     if path and not seen[key] then
       seen[key] = true
-      items[#items + 1] = { filename = path, lnum = r.lnum, col = r.col, text = key }
+      local text = ("%s:%d:%d"):format(r.rel, r.lnum, r.col)
+      items[#items + 1] = { filename = path, lnum = r.lnum, col = r.col, text = text }
     end
   end
   if #items == 0 then

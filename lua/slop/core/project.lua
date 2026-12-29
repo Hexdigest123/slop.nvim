@@ -42,35 +42,71 @@ local function buf_path(name)
   return name
 end
 
---- Root of a path: `vim.fs.root(path, root_markers)`, nil when no marker is found.
---- The directory is returned as it is named. vim.fs.root() expands `$NAME` in what it finds (vim.fs.find()
---- normalizes its matches): another directory, or none at all, when one is really called `$NAME`.
----@param path string
----@return string?
-function M.find_root(path)
-  local root = vim.fs.root(path, cfg().root_markers)
-  if not root then
-    return nil
+--- Iterate literal filenames. Neovim 0.12's vim.fs.dir() always expands
+--- `$NAME` in its starting directory, even when it came from a buffer.
+---@param root string
+---@param opts? {depth?: integer, skip?: fun(name: string): boolean}
+---@return fun(): string?, string?
+function M.entries(root, opts)
+  if not root:find("$", 1, true) then
+    return vim.fs.dir(root, opts)
   end
-  root = vim.fs.normalize(root, { expand_env = false })
-  if path:sub(1, 1) ~= "/" and vim.fn.getcwd() ~= "" then
-    path = vim.fs.abspath(path)
+  if vim.fn.has("nvim-0.13") == 1 then
+    return vim.fs.dir(root, vim.tbl_extend("force", opts or {}, { plain = true }))
+  end
+  local depth, skip = opts and opts.depth or 1, opts and opts.skip
+  return coroutine.wrap(function()
+    -- Match vim.fs.dir's breadth-first order, including for callers that
+    -- stop after a file count or time limit.
+    local dirs = { { "", 1 } }
+    for _, dir in ipairs(dirs) do
+      local prefix, level = unpack(dir)
+      local scan = uv.fs_scandir(vim.fs.joinpath(root, prefix))
+      while scan do
+        local name, kind = uv.fs_scandir_next(scan)
+        if not name then
+          break
+        end
+        local rel = prefix .. name
+        coroutine.yield(rel, kind)
+        if kind == "directory" and level < depth and (not skip or skip(rel) ~= false) then
+          dirs[#dirs + 1] = { rel .. "/", level + 1 }
+        end
+      end
+    end
+  end)
+end
+
+--- Root of a path, nil when no marker is found. vim.fs.root() normalizes
+--- its result with environment expansion; that can even turn the matched
+--- directory into a different ancestor. Check markers literally in this case.
+---@param path string
+---@param markers? (string|string[]|function)[]  default: project.root_markers
+---@return string?
+function M.find_root(path, markers)
+  markers = markers or cfg().root_markers
+  path = vim.fs.abspath(path)
+  if not path:find("$", 1, true) then
+    return vim.fs.root(path, markers)
   end
   path = vim.fs.normalize(path, { expand_env = false })
-  if path == root or vim.startswith(path, root == "/" and root or (root .. "/")) then
-    return root
-  end
-  -- no ancestor of `path`: the expanded form of one
-  local expanded = vim.fs.normalize(root)
-  if vim.fs.normalize(path) == expanded then
-    return path
-  end
-  for dir in vim.fs.parents(path) do
-    if vim.fs.normalize(dir) == expanded then
-      return dir
+  for _, marker in ipairs(markers) do
+    for dir in vim.fs.parents(vim.fs.joinpath(path, "x")) do
+      if type(marker) == "function" then
+        for name in M.entries(dir) do
+          if marker(name, dir) then
+            return dir
+          end
+        end
+      else
+        for _, name in ipairs(type(marker) == "table" and marker or { marker }) do
+          if uv.fs_lstat(vim.fs.joinpath(dir, name)) then
+            return dir
+          end
+        end
+      end
     end
   end
-  return root
 end
 
 --- Project root for a buffer: vim.fs.root(<buffer path>, root_markers), else the root of cwd, else cwd.
@@ -394,8 +430,13 @@ end
 ---@param root? string
 ---@return string
 function M.relpath(path, root)
-  root = root or M.root()
-  return vim.fs.relpath(root, path) or path
+  root = vim.fs.normalize(vim.fs.abspath(root or M.root()), { expand_env = false })
+  local target = vim.fs.normalize(vim.fs.abspath(path), { expand_env = false })
+  if target == root then
+    return "."
+  end
+  local prefix = root:sub(-1) == "/" and root or root .. "/"
+  return vim.startswith(target, prefix) and target:sub(#prefix + 1) or path
 end
 
 return M

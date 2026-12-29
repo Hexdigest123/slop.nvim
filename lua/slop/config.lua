@@ -196,13 +196,19 @@ local function module_map(mods, origin)
   return out
 end
 
---- Drop every cached/merged value (next get() recomputes).
-function M.invalidate()
+-- A runtime switch changes options only. Keep the current module registrations
+-- so the next setup() can compare them even if no listener reads the config.
+local function invalidate_options()
   raw_cache, written = nil, nil
-  g_modules = nil
   cache = {}
   errors = {}
   reported = {}
+end
+
+--- Drop every cached/merged value (next get() recomputes).
+function M.invalidate()
+  invalidate_options()
+  g_modules = nil
 end
 
 local function fire_changed()
@@ -271,12 +277,24 @@ function M.setup(opts)
       o[k] = v
     end
   end
+  local registry = package.loaded["slop.core.registry"]
+  local previous = g_modules and M.user_modules() or setup_modules
+  local previous_setup = setup_modules
   setup_opts = vim.deepcopy(o)
   M.invalidate()
   setup_modules = module_map(opts.modules, "setup()")
-  local registry = package.loaded["slop.core.registry"]
   if registry then
-    registry.on_config_changed()
+    local current, changed = M.user_modules(), {}
+    for name in pairs(vim.tbl_extend("force", previous, current)) do
+      -- setup() takes specs by reference. vim.g may give back a fresh copy on every read.
+      if previous_setup[name] ~= setup_modules[name] or not vim.deep_equal(previous[name], current[name]) then
+        changed[name] = true
+        if not current[name] and overrides[name] ~= nil and not registry.kind(name) then
+          overrides[name] = nil
+        end
+      end
+    end
+    registry.on_config_changed(changed)
   end
   if not M.ai_enabled() then
     local ai = package.loaded["slop.services.ai"]
@@ -401,17 +419,11 @@ function M.raw()
     active = type(written.ai) == "table" and written.ai.profile or nil
   end
   active = profile_of(active) and active or nil
-  local raw = M.with_profile(active)
-  for name, enabled in pairs(overrides) do
-    -- a copy: tbl_deep_extend() shares the sub-tables that only setup() has, and the override must not end
-    -- up in the stored setup() options (it would survive set_enabled(name, nil))
-    raw[name] = vim.tbl_extend("force", type(raw[name]) == "table" and raw[name] or {}, { enabled = enabled })
-  end
-  raw_cache = raw
-  return raw
+  raw_cache = M.with_profile(active)
+  return raw_cache
 end
 
---- The user options with an entry of `ai.profiles` applied (nil: as written), whichever is in effect.
+--- Options for a profile (nil: no profile), including the runtime switches that survive a profile change.
 ---@param name string?
 ---@return table
 function M.with_profile(name)
@@ -419,7 +431,12 @@ function M.with_profile(name)
     M.raw()
   end
   local profile = profile_of(name)
-  return profile and with_profile(written, profile) or vim.tbl_extend("force", {}, written)
+  local raw = profile and with_profile(written, profile) or vim.tbl_extend("force", {}, written)
+  for module, enabled in pairs(overrides) do
+    -- Copy the sub-table: an override must not survive set_enabled(module, nil).
+    raw[module] = vim.tbl_extend("force", type(raw[module]) == "table" and raw[module] or {}, { enabled = enabled })
+  end
+  return raw
 end
 
 --- The entry of `ai.profiles` in effect, nil while the options apply as written.
@@ -434,7 +451,7 @@ end
 ---@param name string?
 function M.set_profile(name)
   chosen = name
-  M.invalidate()
+  invalidate_options()
   local registry = package.loaded["slop.core.registry"]
   if registry then
     registry.on_config_changed() -- (a profile can turn modules off)
@@ -464,7 +481,7 @@ end
 ---@param enabled boolean|nil  nil removes the override
 function M.set_enabled(name, enabled)
   overrides[name] = enabled
-  M.invalidate()
+  invalidate_options()
   fire_changed()
 end
 

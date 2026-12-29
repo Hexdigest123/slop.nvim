@@ -600,6 +600,7 @@ describe("term module", function()
   it("the last blockwise selection is read as it was selected ('virtualedit' = block)", function()
     vim.cmd.stopinsert()
     local actions = require("slop.modules.term.actions")
+    local tabstop = vim.bo.tabstop
     vim.o.virtualedit = "block"
     api.nvim_buf_set_lines(0, 0, -1, false, { "rm -rf build; echo done", "" })
     -- the block over "echo done", dragged down onto the empty line (its corner is past the end of that line)
@@ -614,8 +615,16 @@ describe("term module", function()
       assert.are.same(block, in_visual)
       assert.are.same(block, actions.selection(), "after Visual mode (send_selection() from Normal mode)")
       assert.equal("n", api.nvim_get_mode().mode)
+
+      -- `$` pads to the longest line. Cutting through a tab or a kana with a combining mark leaves spaces.
+      vim.bo.tabstop = 3
+      api.nvim_buf_set_lines(0, 0, -1, false, { "ab", "\tb", "がb" })
+      api.nvim_win_set_cursor(0, { 1, 1 })
+      h.feed("<C-v>2j$<F3><Esc>")
+      assert.are.same({ "b   ", "  b ", " b  " }, in_visual)
+      assert.are.same(in_visual, actions.selection())
     end)
-    vim.o.virtualedit = ""
+    vim.o.virtualedit, vim.bo.tabstop = "", tabstop
     assert(ok, err)
   end)
 

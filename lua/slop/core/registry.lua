@@ -306,7 +306,9 @@ function M.validate_spec(spec, name)
     elseif km then
       local util = require("slop.core.util")
       for kname, k in pairs(km) do
-        if type(k) ~= "table" then
+        if type(kname) ~= "string" or kname == "" then
+          err("keymap name must be a non-empty string")
+        elseif type(k) ~= "table" then
           err("keymap '%s' must be a table", tostring(kname))
         else
           if type(k.desc) ~= "string" or k.desc == "" then
@@ -341,7 +343,7 @@ function M.validate_spec(spec, name)
     local util = require("slop.core.util")
     for action, mk in pairs(entry.keys or {}) do
       local k = type(km) == "table" and km[action] or nil
-      if not k then
+      if type(k) ~= "table" then
         err("manifest key '%s' has no spec.keymaps entry", action)
       else
         local lhs = util.tbl_get(spec.defaults.keymaps or {}, action)
@@ -354,7 +356,8 @@ function M.validate_spec(spec, name)
             vim.inspect(lhs)
           )
         end
-        if not vim.deep_equal(modes_of(mk.mode), modes_of(k.mode)) then
+        local valid_mode = type(k.mode) == "string" or is_list_of_strings(k.mode)
+        if valid_mode and not vim.deep_equal(modes_of(mk.mode), modes_of(k.mode)) then
           err("manifest key '%s' mode differs from spec.keymaps", action)
         end
         if k.buffer or k.ft or k.fallthrough then
@@ -454,9 +457,15 @@ function M.service(name)
   end
   local s = services[name]
   if not s.ready then
-    s.ready = true
+    s.ready = true -- a service may refer to itself during setup
     if spec.setup then
-      spec.setup(config().get(name))
+      local ok, why = pcall(function()
+        spec.setup(config().get(name))
+      end)
+      if not ok then
+        s.ready = false
+        error(why, 0)
+      end
     end
   end
   return spec
@@ -569,6 +578,7 @@ function M.load(name, opts)
   --- are guarded (keymaps.lua) and report the failure, or load the module once it can.
   ---@param teardown boolean
   local function cleanup(teardown)
+    require("slop.core.keymaps").suspend(name)
     if teardown and spec.teardown then
       pcall(spec.teardown)
     end
@@ -798,11 +808,13 @@ function M.enable(name)
   end
   config().set_enabled(name, true)
   if M.is_loaded(name) then
-    state[name].kept = nil
     local spec = M.spec(name)
     if spec then
-      require("slop.core.keymaps").apply(name, spec, config().get(name), { skip_lhs = manifest_keys(name) })
+      local keys = require("slop.core.keymaps")
+      local apply = state[name].kept and keys.apply or keys.refresh
+      apply(name, spec, config().get(name), { skip_lhs = manifest_keys(name) })
     end
+    state[name].kept = nil
     return state[name].api
   end
   return M.load(name)
@@ -811,8 +823,9 @@ end
 --- Unload a module that was disabled: remove its global keymaps, call spec.teardown() when present (then the
 --- module can be set up again later), otherwise warn that a restart is needed to fully unload it.
 ---@param name string
-local function unload(name)
-  require("slop.core.keymaps").remove(name)
+---@param forget? boolean  the implementation was removed or replaced
+local function unload(name, forget)
+  require("slop.core.keymaps").remove(name, forget)
   if M.is_loaded(name) then
     local spec = M.spec(name)
     if spec and spec.teardown then
@@ -825,6 +838,9 @@ local function unload(name)
       state[name].kept = true -- (said once: a later setup() that leaves it disabled does not repeat it)
       log().notify(("slop: %s has no teardown; restart Neovim to fully unload it"):format(name), vim.log.levels.WARN)
     end
+  end
+  if forget then
+    state[name], specs[name] = nil, nil
   end
   require("slop.core.events").emit(nil, "ModuleDisabled", { name = name })
 end
@@ -839,7 +855,16 @@ end
 
 --- Called by config.setup(): unload the loaded modules it disabled, forget failed loads and cached specs of
 --- user modules.
-function M.on_config_changed()
+---@param changed? table<string, boolean>  user module registrations that changed during setup()
+function M.on_config_changed(changed)
+  changed = changed or {}
+  -- A failed setup or an earlier disable can also have left lazy mappings.
+  local keys = package.loaded["slop.core.keymaps"]
+  for name in pairs(changed) do
+    if keys and not M.is_loaded(name) then
+      keys.remove(name, true)
+    end
+  end
   for name, st in pairs(state) do
     if st.status == "failed" then
       state[name] = nil
@@ -848,13 +873,13 @@ function M.on_config_changed()
   -- `<module> = false` in a later setup(): like :Slop modules disable (its autocmds would go on otherwise)
   local off = {}
   for name, st in pairs(state) do
-    if st.status == "loaded" and not st.kept and not M.is_enabled(name) then
+    if st.status == "loaded" and (changed[name] or (not st.kept and not M.is_enabled(name))) then
       off[#off + 1] = name
     end
   end
   table.sort(off)
   for _, name in ipairs(off) do
-    unload(name)
+    unload(name, changed[name])
   end
   -- keys changed by this setup(): move the loaded modules' mappings now (an invalid config keeps the old ones)
   for name, st in pairs(state) do

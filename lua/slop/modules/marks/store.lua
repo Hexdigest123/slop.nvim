@@ -107,11 +107,11 @@ local function decode_item(e)
   if type(e) == "string" then
     e = { path = e }
   end
-  if type(e) ~= "table" or type(e.path) ~= "string" or vim.trim(e.path) == "" or not M.valid(e.path) then
+  if type(e) ~= "table" or type(e.path) ~= "string" or e.path == "" or not M.valid(e.path) then
     return nil
   end
   local row, col = int(e.row), int(e.col)
-  return { path = vim.trim(e.path), row = row and row >= 1 and row or 1, col = col and col >= 0 and col or 0 }
+  return { path = e.path, row = row and row >= 1 and row or 1, col = col and col >= 0 and col or 0 }
 end
 
 ---@param list slop.marks.List
@@ -124,7 +124,9 @@ local function read(list, quiet)
     text, list.read_error = project.read_file(list.file)
   end
   if not text then
-    if list.read_error and not quiet then
+    if not list.read_error then
+      list.touched = {} -- the list itself was deleted
+    elseif not quiet then
       log.warn("cannot read marks: %s", list.read_error)
     end
     return
@@ -134,6 +136,7 @@ local function read(list, quiet)
   -- valid JSON of another shape (`"marks": { "a.lua": ... }`) is unreadable too: it is backed up, not just dropped
   if type(entries) ~= "table" or (next(entries) ~= nil and not vim.islist(entries)) then
     list.corrupt = true
+    list.touched = {} -- the replacement list starts empty
     if not quiet then
       log.warn(
         "ignoring unreadable marks file %s (%s); a .bak backup is required before replacement",
@@ -154,6 +157,12 @@ local function read(list, quiet)
         seen[item.path] = true
         list.items[#list.items + 1] = item
       end
+    end
+  end
+  -- A mark deleted by another instance must not pass its cursor to a later addition.
+  for path in pairs(list.touched) do
+    if not seen[path] then
+      list.touched[path] = nil
     end
   end
 end
@@ -283,7 +292,7 @@ function M.save(list)
     return failed(list, ("cannot write %s: %s"):format(path, write_err))
   end
   list.corrupt = nil
-  list.touched = {}
+  list.touched = {} -- only discard pending cursors (including deletions) after the write succeeds
   list.stamp = stat_stamp(list)
   return true
 end
@@ -293,16 +302,9 @@ function M.flush()
   for _, list in pairs(lists) do
     if next(list.touched) then
       M.sync(list)
-      local marked = false
-      for _, item in ipairs(list.items) do
-        marked = marked or list.touched[item.path] ~= nil
-      end
-      if marked then
+      -- A successful read drops cursors for deleted marks. Keep them on read errors for a later retry.
+      if not list.read_error and next(list.touched) then
         M.save(list)
-      else
-        -- their marks are gone (unmarked by another instance, the file or the whole project removed): a cursor
-        -- alone is nothing to write, and writing would bring a deleted project folder back
-        list.touched = {}
       end
     end
   end

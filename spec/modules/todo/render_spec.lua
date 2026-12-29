@@ -146,6 +146,30 @@ describe("todo render", function()
     assert.is_nil(items(buf, 0, 9)[1])
   end)
 
+  it("measures indentation from the first text after the comment leader", function()
+    local src = "-- TODO: one\n     --  two\n     --\n--       three\n-- TODO: four\n--!      five\n"
+    local buf = open("indent.lua", src)
+    assert.same({ "9-12:SlopTodoTodoText" }, items(buf, 1, 1)[1])
+    assert.same({}, items(buf, 2, 3))
+    assert.is_nil(items(buf, 5, 5)[5])
+    buf = open("indent.unknown", "REM TODO: one\nREM       two\n")
+    vim.bo[buf].commentstring, vim.bo[buf].comments = "REM %s", ""
+    assert.same({ "10-13:SlopTodoTodoText" }, items(buf, 1, 1)[1])
+  end)
+
+  it("stops at early punctuation in a bare block and recognizes an injected comment leader", function()
+    local src = '--[[   TODO: x\n  _        early\n           more ]]\nvim.cmd([[\n" TODO: start\n"       next\n]])\n'
+    local buf = open("block.lua", src)
+    assert.same({}, items(buf, 1, 2))
+    assert.same({ "8-12:SlopTodoTodoText" }, items(buf, 5, 5)[5])
+  end)
+
+  it("stops at indented block markers without continuation text", function()
+    local buf = open("empty.c", "/* TODO: x\n        *\n        more */\n/* TODO: y\n        */\n")
+    assert.same({}, items(buf, 1, 2))
+    assert.is_nil(items(buf, 4, 4)[4])
+  end)
+
   it("redraws unchanged continuation rows when the keyword or an intermediate line changes", function()
     local buf = open("lines.unknown", "-- TODO: one\n--       two\n--       three\n", {
       signs = false,
@@ -180,6 +204,89 @@ describe("todo render", function()
     assert.are.same({ true, 11 }, { R.heuristic(buf, "/* TODO: x */ code", 3) })
     assert.are.same({ true }, { R.heuristic(buf, " * TODO: inside a block", 3) })
     assert.are.same({ false }, { R.heuristic(buf, "x = TODO: y", 4) })
+  end)
+
+  it("keeps author matches inside a comment and still sees a keyword inside a rejected call", function()
+    local buf = open("calls.lua", 'local s = "TEST(" -- TODO: finish (today)\n--[[ TODO( ]] print()\n')
+    local got = items(buf, 0, 1)
+    assert.is_nil(got[1], "the closing parenthesis is in code")
+    assert.equal("20-27:SlopTodoTodo!", got[0][1])
+    assert.is_true(todo.jump_next({ wrap = false }))
+    assert.are.same({ 1, 21 }, api.nvim_win_get_cursor(0))
+  end)
+
+  it("clips continued blocks at their own closing marker and skips code after it", function()
+    local buf = open("blocks.unknown", "/*\n * TODO: x */ TEST(a)\n<!--\n  FIX: y --> TEST(b)\n")
+    vim.bo[buf].commentstring, vim.bo[buf].comments = "/* %s */", "s:<!--,m: ,e:-->"
+    assert.same({
+      [1] = { "2-9:SlopTodoTodo!", "9-11:SlopTodoTodoText" },
+      [3] = { "1-7:SlopTodoFix!", "7-9:SlopTodoFixText" },
+    }, items(buf, 0, 3))
+  end)
+
+  it("ignores line leaders and unrelated delimiters inside a block when clipping highlights and jumping", function()
+    local buf = open(
+      "links.unknown",
+      table.concat({
+        "/* see https://example */ TEST(a)",
+        "/*",
+        " * https://example TODO: x */ TEST(b)",
+        "<!--",
+        "  */",
+        " * FIX: y --> TEST(c)",
+        "/* // */ code // NOTE: z",
+      }, "\n")
+    )
+    vim.bo[buf].commentstring, vim.bo[buf].comments = "// %s", "s1:/*,mb:*,ex:*/,s:<!--,m: ,e:-->"
+    assert.same({
+      [2] = { "18-25:SlopTodoTodo!", "25-27:SlopTodoTodoText" },
+      [5] = { "2-8:SlopTodoFix!", "8-10:SlopTodoFixText" },
+      [6] = { "16-23:SlopTodoNote!", "23-24:SlopTodoNoteText" },
+    }, items(buf, 0, 6))
+    assert.is_true(todo.jump_next({ wrap = false }))
+    assert.same({ 3, 19 }, api.nvim_win_get_cursor(0))
+  end)
+
+  it("redraws unchanged block comments after an opener edit with multiline highlighting off", function()
+    local function drawn()
+      vim.cmd("redraw")
+      return vim.fn.screenattr(3, 3) ~= vim.fn.screenattr(3, 1)
+    end
+    for _, opener in ipairs({ "/*", "--[[" }) do
+      local name = opener == "/*" and "edit.unknown" or "edit.lua"
+      local buf = open(name, opener .. "\n\n  TEST(1)\n--]]\n", { signs = false, highlight = { multiline = false } })
+      if opener == "/*" then
+        vim.bo[buf].commentstring, vim.bo[buf].comments = "/* %s */", ""
+      else
+        vim.treesitter.stop(buf)
+        vim.bo[buf].syntax = ""
+      end
+      vim.cmd("redraw!")
+      assert.is_true(drawn(), name)
+      api.nvim_buf_set_lines(buf, 0, 1, false, { "" })
+      assert.is_false(drawn(), name)
+      api.nvim_buf_set_lines(buf, 0, 1, false, { opener })
+      assert.is_true(drawn(), name)
+    end
+  end)
+
+  it("refreshes untouched rows when editing across the size limit with signs off", function()
+    local buf = open("limit.unknown", "  TODO: x\nplain\n", {
+      max_filesize = 30,
+      signs = false,
+      highlight = { comments_only = false, multiline = false },
+    })
+    local function drawn(want)
+      assert.is_true(vim.wait(500, function()
+        vim.cmd("redraw")
+        return (vim.fn.screenattr(1, 3) ~= vim.fn.screenattr(1, 1)) == want
+      end, 5))
+    end
+    drawn(true)
+    api.nvim_buf_set_lines(buf, 1, 2, false, { ("x"):rep(40) })
+    drawn(false)
+    api.nvim_buf_set_lines(buf, 1, 2, false, { "plain" })
+    drawn(true)
   end)
 
   --- Sorted 1-based line numbers of the rows with draw items.
@@ -670,6 +777,31 @@ describe("todo render", function()
     assert.equal(0x00ff00, api.nvim_get_hl(0, { name = "SlopTodoSafety" }).fg)
     vim.cmd("doautocmd ColorScheme")
     assert.equal(0x00ff00, api.nvim_get_hl(0, { name = "SlopTodoSafety" }).fg)
+  end)
+
+  it("keeps case-sensitive and underscored groups distinct from built-in highlights and each other", function()
+    open("names.lua", "-- TODO: one todo: two\n", {
+      keywords = {
+        todo = { color = "#112233" },
+        FIX_TEXT = { color = "#223344" },
+        KEYWORD = { color = "#334455" },
+        MY_KW = { color = "#445566" },
+        MYKW = { color = "#556677" },
+      },
+    })
+    local groups = todo.keywords().groups
+    local function hl(name)
+      return api.nvim_get_hl(0, { name = name })
+    end
+    assert.equal("DiagnosticInfo", hl(groups.TODO.hl).link)
+    assert.equal(groups.FIX.hl, hl(groups.FIX.hl_text).link)
+    assert.is_true(hl("SlopTodoKeyword").reverse)
+    local colors = { todo = 0x112233, FIX_TEXT = 0x223344, KEYWORD = 0x334455, MY_KW = 0x445566, MYKW = 0x556677 }
+    for name, color in pairs(colors) do
+      local g = groups[name]
+      assert.equal(color, hl(g.hl).fg, name)
+      assert.equal(g.hl, hl(g.hl_text).link, name)
+    end
   end)
 
   it("parses only the highlighter's ranges: edits cause no extra injected-tree re-parses", function()

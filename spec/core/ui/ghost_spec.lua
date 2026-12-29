@@ -77,6 +77,34 @@ describe("core.ui.ghost", function()
     assert.is_false(ghost.accept_word(buf))
   end)
 
+  it("releases a lost suggestion once, even after a failed replacement or buffer unload", function()
+    local reasons = {}
+    local function show()
+      ghost.show(buf, 0, 0, "one", {
+        id = 1,
+        on_clear = function(reason)
+          reasons[#reasons + 1] = reason
+        end,
+      })
+    end
+    show()
+    ghost.show(buf, 100, 0, "two", { id = 2 })
+    assert.same({ "clear" }, reasons)
+    show()
+    api.nvim_buf_delete(buf, { force = true })
+    assert.same({ "clear", "clear" }, reasons)
+    assert.is_false(ghost.accept(buf))
+  end)
+
+  it("lets a key fall through after the line holding the suggestion was deleted at EOF", function()
+    api.nvim_buf_set_lines(buf, 0, -1, false, { "a", "b" })
+    ghost.show(buf, 1, 1, "c")
+    api.nvim_buf_set_lines(buf, 1, -1, false, {})
+    assert.is_false(ghost.accept(buf))
+    assert.same({ "a" }, lines())
+    assert.same({}, marks())
+  end)
+
   it("position follows edits before the mark", function()
     api.nvim_buf_set_lines(buf, 0, -1, false, { "one", "two" })
     ghost.show(buf, 1, 3, "!")

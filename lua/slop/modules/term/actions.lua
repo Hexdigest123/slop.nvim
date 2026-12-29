@@ -8,7 +8,7 @@ local api = vim.api
 M.layouts = { "float", "split", "vsplit" }
 
 -- Core owns the job lifetime. Keep its identity, never just a recyclable id or a shell name.
-local sessions = setmetatable({}, { __mode = "k" }) ---@type table<slop.Term, {root: string, name: string}>
+local sessions = setmetatable({}, { __mode = "k" }) ---@type table<slop.Term, {root: string, name?: string}>
 local selected = {} ---@type table<string, string>  project root -> session name
 local picker ---@type {handle?: slop.picker.Handle}?
 
@@ -95,6 +95,18 @@ local function unbind(buf)
   end
 end
 
+local function live(t)
+  return core().get(t.id) == t and t.buf and api.nvim_buf_is_loaded(t.buf)
+end
+
+local function find(root, name)
+  for t, session in pairs(sessions) do
+    if session.root == root and session.name == name and live(t) then
+      return t
+    end
+  end
+end
+
 ---@param c table term config
 ---@param root string
 ---@param name string
@@ -132,7 +144,13 @@ function M.term_spec(c, root, name)
     hide_on_leave = c.hide_on_leave,
     close_on_exit = c.close_on_exit,
     on_open = function(t)
-      sessions[t] = { root = root, name = name }
+      -- A retained handle can restart after another job has taken its name.
+      -- Keep the restart addressable from its own buffer only in that case.
+      local session = { root = root }
+      sessions[t] = session
+      if not find(root, name) then
+        session.name = name
+      end
       if require("slop.core.registry").is_loaded("term") then
         bind(t)
       end
@@ -142,30 +160,22 @@ end
 
 -- A term:// buffer has no file root. Operate on the shell under the cursor there, even when another tab
 -- selected a different session or Neovim's cwd belongs to a different project.
+---@return string root, string? name, slop.Term? term
 local function context()
-  local here = sessions[core().from_buf()]
+  local t = core().from_buf()
+  local here = sessions[t]
   if here then
-    return here.root, here.name
+    return here.root, here.name, t
   end
   local root = require("slop.core.project").root()
-  return root, selected[root] or "default"
-end
-
-local function live(t)
-  return core().get(t.id) == t and t.buf and api.nvim_buf_is_loaded(t.buf)
-end
-
-local function find(root, name)
-  for t, session in pairs(sessions) do
-    if session.root == root and session.name == name and live(t) then
-      return t
-    end
-  end
+  local name = selected[root] or "default"
+  return root, name, find(root, name)
 end
 
 ---@return slop.Term?
 function M.current()
-  return find(context())
+  local _, _, t = context()
+  return t
 end
 
 --- A terminal whose job exited (kept by `close_on_exit`) is replaced by a
@@ -174,14 +184,20 @@ end
 ---@param name? string
 ---@return slop.Term?
 local function usable(keep_shown, name)
-  local root, current = context()
-  name = name or current
-  local t = find(root, name)
+  local root, current, t = context()
+  if name then
+    t = find(root, name)
+  else
+    name = current
+  end
   if t then
     if t:is_running() or (keep_shown and t:is_visible()) then
       return t
     end
     t:kill()
+  end
+  if not name then
+    return t -- let core restart the unnamed handle on send
   end
   return core().spawn(M.term_spec(cfg(), root, name))
 end
@@ -192,7 +208,7 @@ function M.list()
   local root, current = context()
   local list = {}
   for t, session in pairs(sessions) do
-    if session.root == root and live(t) and t:is_running() then
+    if session.root == root and session.name and live(t) and t:is_running() then
       list[#list + 1] = { name = session.name, term = t, selected = session.name == current }
     end
   end
@@ -216,6 +232,11 @@ local function pick(root)
     log().notify("no running sessions in this project; start one with :Slop term use {name}")
     return
   end
+  -- on_open creates a fresh record even when kill() + show() reuse the same Term.
+  local runs = {}
+  for _, item in ipairs(items) do
+    runs[item.term] = sessions[item.term]
+  end
   -- The picker would otherwise close this float on WinLeave and return
   -- to an arbitrary split, which can belong to a different project.
   local here = core().from_buf()
@@ -238,7 +259,12 @@ local function pick(root)
       end
       picker = nil
       if item then
-        if context() ~= root or find(root, item.name) ~= item.term or not item.term:is_running() then
+        if
+          context() ~= root
+          or runs[item.term] ~= sessions[item.term]
+          or find(root, item.name) ~= item.term
+          or not item.term:is_running()
+        then
           log().notify("project or terminal changed; pick a session again", vim.log.levels.WARN)
           return
         end
@@ -254,7 +280,7 @@ end
 ---@return slop.Term|slop.picker.Handle|nil
 function M.use(name)
   cancel_picker()
-  local root, current = context()
+  local root, _, previous = context()
   if name == nil then
     return pick(root)
   end
@@ -262,7 +288,6 @@ function M.use(name)
     log().notify("session name must contain only letters, digits, dot, underscore or hyphen", vim.log.levels.WARN)
     return nil
   end
-  local previous = find(root, current)
   local t = usable(true, name)
   if not t then
     return nil
@@ -378,58 +403,46 @@ function M.send(data, opts)
   return ok
 end
 
---- Leftmost display column of a position (its first cell), the position clamped to the end of its line.
----@param pos integer[]  getpos() result
----@return integer
-local function first_cell(pos)
-  local col = math.min(pos[3], vim.fn.col({ pos[2], "$" }))
-  return vim.fn.virtcol({ pos[2], col, pos[4] }, true)[1]
-end
-
---- What `y` gives for a blockwise selection made with `$` (getregion() only knows the corners' columns): every
---- line from display column `left` to its end. Like Vim, a character straddling the left edge becomes spaces and a
---- line that does not reach the edge becomes blanks as wide as the block.
----@param l1 integer
----@param l2 integer
----@param left integer
----@return string[]
-local function block_to_eol(l1, l2, left)
-  local right = 0
-  for lnum = l1, l2 do
-    right = math.max(right, vim.fn.virtcol({ lnum, "$" }))
-  end
-  local out = {}
-  for lnum = l1, l2 do
-    local stop = vim.fn.virtcol({ lnum, "$" })
-    if stop < left then
-      out[#out + 1] = (" "):rep(right - left + 1)
-    elseif stop == left then
-      out[#out + 1] = ""
-    else
-      local line = vim.fn.getline(lnum)
-      local c = vim.fn.virtcol2col(0, lnum, left)
-      local cells = vim.fn.virtcol({ lnum, c }, true)
-      local pad = ""
-      if cells[1] < left then
-        pad = (" "):rep(cells[2] - left + 1)
-        c = c + #vim.fn.strcharpart(line:sub(c), 0, 1)
-      end
-      out[#out + 1] = pad .. line:sub(c)
-    end
-  end
-  return out
-end
-
 --- Text of the ACTIVE blockwise Visual selection. It can only be read while it is selected: curswant tells whether
 --- the block was made with `$`, and with 'virtualedit' = block the virtual columns of its corners (past the end of
 --- a short line) only count in blockwise Visual mode.
 ---@return string[]
 local function block()
   local s, e = vim.fn.getpos("v"), vim.fn.getpos(".")
+  local kind = "\22"
   if vim.fn.getcurpos()[5] == vim.v.maxcol then
-    return block_to_eol(math.min(s[2], e[2]), math.max(s[2], e[2]), math.min(first_cell(s), first_cell(e)))
+    -- `$` includes the first corner's virtual offset (the left one for a single
+    -- line). `o` can put the anchor farther right than `$`, even at the same byte.
+    local anchor, cursor = vim.fn.virtcol("v", true)[1], vim.fn.virtcol(".", true)[1]
+    if s[2] > e[2] or (s[2] == e[2] and anchor > cursor) then
+      s, e = e, s
+    end
+    local left = math.min(anchor, cursor)
+    local right = left
+    for lnum = s[2], e[2] do
+      right = math.max(right, vim.fn.virtcol({ lnum, "$", s[4] }))
+    end
+    kind = kind .. (right - left + 1)
   end
-  return vim.fn.getregion(s, e, { type = "\22" })
+  return vim.fn.getregion(s, e, { type = kind })
+end
+
+-- Edits can leave a Visual mark past EOL or on a UTF-8 continuation byte.
+-- Do not send a clipped selection (or a partial character) to a shell.
+local function valid_corner(pos)
+  local line = api.nvim_buf_get_lines(0, pos[2] - 1, pos[2], false)[1]
+  local col = pos[3]
+  return line and col >= 1 and col <= #line + 1 and not line:find("^[\128-\191]", col)
+end
+
+local function region(s, e, mode)
+  if mode == "v" and vim.o.selection == "old" and not vim.o.virtualedit:find("all", 1, true) then
+    -- A native yank can promote a selection ending on an empty line to
+    -- linewise, including the first line's indentation. getregion() doesn't.
+    local util = require("slop.core.util")
+    return util.range_text(0, util.visual_range(0))
+  end
+  return vim.fn.getregion(s, e, { type = mode })
 end
 
 --- Text of the current (or last) visual selection, honouring char/line/block mode (and `$` in block mode).
@@ -440,13 +453,30 @@ function M.selection()
     if mode:sub(1, 1) == "\22" then
       return block()
     end
-    return vim.fn.getregion(vim.fn.getpos("v"), vim.fn.getpos("."), { type = mode })
+    return region(vim.fn.getpos("v"), vim.fn.getpos("."), mode)
   end
   mode = vim.fn.visualmode()
   if mode == "" then
     return {}
   end
-  local s, e = vim.fn.getpos("'<"), vim.fn.getpos("'>")
+  -- getpos() reports the remaining mark for BOTH ends after :delmarks < or >.
+  local s, e
+  for _, mark in ipairs(vim.fn.getmarklist(api.nvim_get_current_buf())) do
+    if mark.mark == "'<" then
+      s = mark.pos
+    elseif mark.mark == "'>" then
+      e = mark.pos
+    end
+  end
+  if not s or not e then
+    return {}
+  end
+  if mode == "V" then
+    s[3], e[3] = 1, 1 -- linewise marks need only the rows, even if a line was shortened
+  end
+  if not valid_corner(s) or not valid_corner(e) then
+    return {}
+  end
   if mode == "\22" then
     -- the last selection was a block: `gv` selects it again to read it (:normal leaves Visual mode active)
     local view = vim.fn.winsaveview()
@@ -454,11 +484,9 @@ function M.selection()
     local lines = vim.fn.mode() == "\22" and block() or nil
     vim.cmd("silent! noautocmd keepjumps normal! \27")
     vim.fn.winrestview(view)
-    if lines then
-      return lines
-    end
+    return lines or {}
   end
-  return vim.fn.getregion(s, e, { type = mode })
+  return region(s, e, mode)
 end
 
 --- Send the visual selection (keymap `send`, mode x). Leaves visual mode.

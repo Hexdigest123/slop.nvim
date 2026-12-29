@@ -140,17 +140,16 @@ end
 ---@param result string
 function M.done(id, result)
   local resolved = result == "accepted" or result == "partial"
-  if resolved then
-    comments.remove(function(c)
-      return c.fixing == id
-    end)
-    return
-  end
-  for _, c in ipairs(comments.list()) do
-    if c.fixing == id then
-      comments.set_fixing(c, nil)
+  -- The preview can have deleted the lines of a comment, hiding it from list().
+  comments.remove(function(c)
+    if c.fixing ~= id then
+      return false
     end
-  end
+    if not resolved then
+      comments.set_fixing(c, nil, result == "rejected")
+    end
+    return resolved
+  end)
 end
 
 return M

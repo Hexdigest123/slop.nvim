@@ -17,7 +17,12 @@ end
 ---@return string[]
 function api.list()
   local profiles = config().get("ai").profiles
-  local names = vim.tbl_keys(type(profiles) == "table" and profiles or {})
+  local names = {}
+  for name in pairs(type(profiles) == "table" and profiles or {}) do
+    if type(name) == "string" and name ~= "default" then
+      names[#names + 1] = name
+    end
+  end
   table.sort(names)
   return vim.list_extend({ "default" }, names)
 end
@@ -37,14 +42,21 @@ local function route(name, task)
   return to and backend().describe(to) or "off"
 end
 
---- Send the requests of every AI module where another profile says, until Neovim exits. Running ones go on.
----@param name string  a name in ai.profiles, or "default"
----@return boolean
-function api.switch(name)
+local function can_switch()
   if not config().enabled("provider") then
     return false
   elseif #config().errors("ai") > 0 then
     notify("invalid AI configuration (see :checkhealth slop)", vim.log.levels.WARN)
+    return false
+  end
+  return true
+end
+
+--- Send the requests of every AI module where another profile says, until Neovim exits. Running ones go on.
+---@param name string  a name in ai.profiles, or "default"
+---@return boolean
+function api.switch(name)
+  if not can_switch() then
     return false
   elseif not vim.tbl_contains(api.list(), name) then
     local have = table.concat(api.list(), ", ")
@@ -58,25 +70,56 @@ function api.switch(name)
   return true
 end
 
+local picker ---@type slop.picker.Handle?
+local previewed ---@type table?
+local generation = 0
+
+-- Compare the AI options as written, independent of which profile is active.
+local function picker_options()
+  local opts = config().with_profile(nil)
+  local out = { ai = opts.ai }
+  for _, task in ipairs(config().ai_modules) do
+    out[task] = opts[task]
+  end
+  return out
+end
+
+local function close_picker()
+  generation = generation + 1 -- a selection may already be scheduled
+  previewed = nil
+  if picker then
+    picker.close()
+    picker = nil
+  end
+end
+
+local function close_stale_picker()
+  if previewed and not vim.deep_equal(previewed, picker_options()) then
+    close_picker()
+  end
+end
+
 --- Choose a profile. The preview lists where each module goes.
 ---@return slop.picker.Handle?
 function api.pick()
-  if not config().enabled("provider") then
+  if not can_switch() then
     return
   end
   local names = api.list()
   if #names == 1 then
     return notify("nothing to switch to: add ai.profiles (see :help slop-ai-profiles)", vim.log.levels.WARN)
   end
-  local current, width = api.current(), 0
+  close_picker()
+  previewed = picker_options()
+  local id, width = generation, 0
   for _, name in ipairs(names) do
     width = math.max(width, #name)
   end
-  return require("slop.core.ui.picker").pick(names, {
+  picker = require("slop.core.ui.picker").pick(names, {
     prompt = "AI provider",
     format = function(name)
       return {
-        { name == current and "● " or "  ", "SlopMatch" },
+        { name == api.current() and "● " or "  ", "SlopMatch" },
         { name .. (" "):rep(width - #name + 2) },
         { route(name), "Comment" },
       }
@@ -89,11 +132,19 @@ function api.pick()
       return { lines = lines }
     end,
     on_select = function(name)
-      if name and name ~= current then
+      close_stale_picker() -- setup() may have run with User autocmds suppressed
+      if id ~= generation then
+        return
+      end
+      if picker then
+        picker, previewed = nil, nil -- external pickers can resume after a choice
+      end
+      if name and name ~= api.current() then
         api.switch(name)
       end
     end,
   })
+  return picker
 end
 
 --- Tokens and costs per module and model, the largest first.
@@ -128,7 +179,9 @@ return {
   end,
   setup = function()
     local group = require("slop.core.util").augroup("provider")
-    require("slop.core.events").on("ai", "RequestFinished", function(data)
+    local events = require("slop.core.events")
+    events.on(nil, "ConfigChanged", close_stale_picker, { group = group, desc = "slop: close a stale provider picker" })
+    events.on("ai", "RequestFinished", function(data)
       if config().get("provider").usage then
         require("slop.modules.provider.usage").record(data)
       end
@@ -143,6 +196,7 @@ return {
   end,
   teardown = function()
     pcall(vim.api.nvim_del_augroup_by_name, "slop.provider")
+    close_picker()
     local view = package.loaded["slop.modules.provider.view"]
     if view then
       view.close()

@@ -24,6 +24,7 @@ local sources = require("slop.services.ai.context.sources")
 ---@field total? integer                    count of candidates still matching
 ---@field raw string                       streamed text of the first candidate, cut where generation may stop
 ---@field text string                      the same as it is shown: processed like a finished candidate
+---@field last_preview? string             last nonempty preview, for matching while a chunk is filtered out
 ---@field loading boolean
 ---@field fetching boolean
 ---@field exhausted boolean
@@ -342,6 +343,12 @@ local function current(buf, req)
     M.reset(buf)
     return false
   end
+  -- A pending cmp edit targets the original cursor. Check before and
+  -- after request events, whose handlers can edit or move before TextChangedI.
+  if req.no_render and req.on_items and M.typed(buf, req) ~= "" then
+    M.reset(buf)
+    return false
+  end
   return true
 end
 
@@ -483,15 +490,13 @@ function M.request(buf, req, first, on_more)
         items, err = { req.raw }, nil
       end
       if err and err.kind == "cancelled" then
-        -- A cancellation from the shared AI service (or the agent itself)
-        -- still owns the request. Settle the cmp callback and progress event.
         M.reset(buf)
         return
       end
       local ms = (vim.uv.hrtime() - t0) / 1e6
       if first then
         req.loading = false
-        req.raw, req.text = "", "" -- the processed candidates supersede the streamed preview
+        req.raw, req.text, req.last_preview = "", "", nil -- final candidates supersede the preview
       else
         req.fetching = false
       end
@@ -576,11 +581,15 @@ local function cache_keys(buf, row, col)
   local before = api.nvim_buf_get_text(buf, s, 0, row, col, {})
   local last = math.min(api.nvim_buf_line_count(buf) - 1, row + 20)
   local after = api.nvim_buf_get_text(buf, row, col, last, #line_of(buf, last), {})
-  -- the same text around the cursor in another file (two new empty files) is not the same completion
+  -- The prompt's indentation hint and cached, normalized text depend on the buffer's tab settings.
   local name = api.nvim_buf_get_name(buf)
-  local doc = ("%s\0%s\0%d\0"):format(
+  local bo = vim.bo[buf]
+  local doc = ("%s\0%s\0%d\0%d\0%d\0%d\0"):format(
     name ~= "" and name or ("#" .. buf),
-    vim.bo[buf].filetype,
+    bo.filetype,
+    bo.tabstop,
+    bo.shiftwidth,
+    bo.expandtab and 1 or 0,
     require("slop.core.secrets").generation()
   )
   return { prefix = doc .. table.concat(before, "\n"), suffix = table.concat(after, "\n") }
@@ -787,6 +796,7 @@ function M.render(buf)
     counter = { req.index, #cands }
   elseif req.text ~= "" then
     local partial = req.text
+    req.last_preview = partial
     if #partial > #typed and partial:sub(1, #typed) == typed then
       text = partial:sub(#typed + 1)
     elseif partial:sub(1, #typed) ~= typed and typed:sub(1, #partial) ~= partial then
@@ -794,8 +804,9 @@ function M.render(buf)
       M.schedule(buf)
       return
     end
-  elseif typed ~= "" then
-    -- typed on while nothing is shown (still loading, or finished empty / failed): start over from here
+  elseif typed ~= "" and not vim.startswith(req.last_preview or "", typed) then
+    -- A partial reply can briefly duplicate the next line. Keep a matching
+    -- request alive without offering the filtered chunk for acceptance.
     M.reset(buf)
     M.schedule(buf)
     return
@@ -1027,6 +1038,13 @@ end
 function M.clear_cache()
   if cache then
     cache:clear()
+  end
+  -- Alternatives write the entire candidate list back. An outstanding
+  -- fetch must not restore entries just cleared by :Slop complete cache.
+  for _, st in pairs(states) do
+    if st.req then
+      st.req.cacheable = false
+    end
   end
 end
 

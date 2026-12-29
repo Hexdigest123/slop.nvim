@@ -21,6 +21,12 @@ local function ignored(group)
   return vim.tbl_contains(cfg.ignore, group)
 end
 
+---@param item slop.progress.Item
+---@return string
+local function source_name(item)
+  return item.raw_group or item.group
+end
+
 --- Key part of an LSP progress token / a message id: both are `integer | string`, and 1 is not "1".
 ---@param id any
 ---@return string
@@ -67,28 +73,31 @@ function M.lsp(ev)
     end
     return
   end
-  if value.kind ~= "begin" then
+  if value.kind == "report" then
     -- Only a `begin` starts (or restarts) a task: a report nobody will ever `end` would spin for good.
     local item = store.get(key)
     if item then
       if item.status ~= "running" then
         return -- late: it arrived after the `end`
       end
-    elseif value.title == nil then
+    elseif title == nil then
       -- Unknown token. Neovim copies the title of the pending `begin` into every report: with one, the begin was
       -- only missed here (module loaded or window cleared mid-task); without, the task ended or never began.
       return
     end
-  end
-  local fields = { origin = "lsp", group = group, client_id = data.client_id, title = title }
-  if value.kind == "begin" then
-    fields.message = message or ""
-    fields.percent = percent
+  elseif value.kind == "begin" then
+    title, message = title or "", message or ""
   else
-    fields.message = message
-    fields.percent = percent
+    return -- partial results are not work-done reports
   end
-  local _, created = store.update(key, fields)
+  local _, created = store.update(key, {
+    origin = "lsp",
+    group = group,
+    client_id = data.client_id,
+    title = title,
+    message = message,
+    percent = percent,
+  }, value.kind == "begin")
   on_change(created)
 end
 
@@ -136,7 +145,7 @@ function M.native(ev)
     return
   end
   local old = store.get(key)
-  if status == "cancel" and (not old or old.status ~= "running" or d.text == nil or spinner.is_active(d.id)) then
+  if status == "cancel" and (d.text == nil or spinner.is_active(d.id) or (old and old.status ~= "running")) then
     -- A UI can request cancellation even when the owner cannot or will not cancel. A slop spinner removes
     -- itself from the active set before echoing its actual final status.
     return
@@ -146,7 +155,7 @@ function M.native(ev)
     -- as is every Neovim write (even if the file, line count and byte count did not change).
     if
       source ~= "nvim"
-      and old.group == source
+      and source_name(old) == source
       and old.status == status
       and store.now() - old.finished < cfg.linger
       and (not title or old.title == store.single_line(title))
@@ -164,9 +173,12 @@ function M.native(ev)
     end)
     if ai then
       linked[ai.ai_id] = key
-      fields.ai_id, fields.detail = ai.ai_id, ai.detail
-      store.remove(ai.key)
+      local moved = store.rekey(ai, key)
+      moved.title, moved.message = "", "" -- the spinner supplies both; keep the AI detail for history
     end
+  end
+  if status == "cancel" and not store.get(key) then
+    return -- no running native or paired AI task to cancel
   end
   if status == "running" then
     local item = store.update(key, fields)
@@ -209,9 +221,9 @@ function M.ai_started(d)
   local detail = table.concat(parts, " · ")
   local progress_id = type(d.progress_id) == "string" and d.progress_id ~= "" and d.progress_id or nil
   local native = progress_id and store.get("native:" .. token(progress_id))
-  if native and native.group == "slop" and native.status == "running" and not native.ai_id then
+  if native and source_name(native) == "slop" and native.status == "running" and not native.ai_id then
     linked[d.id] = native.key
-    store.update(native.key, { ai_id = d.id, detail = detail })
+    store.update(native.key, { ai_id = d.id, ai_kind = d.kind, detail = detail })
     return
   end
   store.update("ai:" .. d.id, {
@@ -257,7 +269,7 @@ function M.cancel_id(item)
   if item.status ~= "running" then
     return nil
   end
-  if item.progress_id and spinner.can_cancel(item.progress_id, item.group) then
+  if item.progress_id and spinner.can_cancel(item.progress_id, source_name(item)) then
     return item.progress_id
   end
   if
@@ -278,7 +290,7 @@ function M.cancel(item, id)
   if store.get(item.key) ~= item or M.cancel_id(item) ~= id then
     return false
   end
-  if id == item.progress_id and spinner.can_cancel(id, item.group) then
+  if id == item.progress_id and spinner.can_cancel(id, source_name(item)) then
     return spinner.cancel(id)
   end
   local ok, dispatched = pcall(require("slop.services.ai").cancel, item.ai_id)
@@ -357,12 +369,13 @@ end
 ---@param item slop.progress.Item
 ---@return boolean
 local function tracked(item)
-  if ignored(item.group) then
+  local group = source_name(item)
+  if ignored(group) then
     return false
   elseif item.origin == "lsp" then
     return cfg.sources.lsp
   elseif item.origin == "native" then
-    return cfg.sources.native and not (cfg.sources.lsp and vim.tbl_contains(cfg.lsp_mirror_sources, item.group))
+    return cfg.sources.native and not (cfg.sources.lsp and vim.tbl_contains(cfg.lsp_mirror_sources, group))
   end
   return require("slop.config").ai_enabled() and cfg.sources.ai[item.ai_kind]
 end

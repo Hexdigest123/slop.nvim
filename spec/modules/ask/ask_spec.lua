@@ -626,6 +626,26 @@ describe("Slop Ask", function()
     assert.matches("outside the file", notes[#notes])
   end)
 
+  it("distinguishes literal hashes in filenames from line markers when moving and jumping", function()
+    local names = { "issue#2.lua", "issue#L2 file.lua", "issue#L2", "lib/my clock.lua" }
+    local positions = { { 1, 0 }, { 2, 0 }, { 1, 0 }, { 2, 9 } }
+    for _, name in ipairs({ "issue", names[1], names[2], names[3], "-3" }) do
+      h.write(root .. "/" .. name, "one\ntwo\n")
+    end
+    answers = { "See `issue#2.lua#L1`, `issue#L2 file.lua`:2, `issue#L2`:1 and `lib/my clock.lua:2:10-3:4`." }
+    vim.cmd("SlopAsk Why?")
+    wait_for("issue#2.lua")
+    local win = api.nvim_get_current_win()
+    for i, name in ipairs(names) do
+      h.feed("]r<CR>")
+      assert.equal(root .. "/" .. name, api.nvim_buf_get_name(0))
+      assert.same(positions[i], api.nvim_win_get_cursor(0))
+      api.nvim_set_current_win(win)
+    end
+    h.feed("gq")
+    assert.equal(#names, #vim.fn.getqflist())
+  end)
+
   it("keeps pending inline proposals out of the editor and search context", function()
     local diff = require("slop.core.ui.diff")
     local review = diff.show(src, { 1, 2 }, { "  return clock_tentative()" }, {})

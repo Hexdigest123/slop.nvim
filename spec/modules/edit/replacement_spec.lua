@@ -48,6 +48,7 @@ describe("edit replacement protocol", function()
 
     it("unwraps a fence that wraps the whole block, keeps empty blocks", function()
       assert.equal("x = 1", R.from_tag("<slop:replacement>\n```lua\nx = 1\n```\n</slop:replacement>"))
+      assert.equal("x = 1", R.from_tag("<slop:replacement>\r\n```lua\r\nx = 1```\r\n</slop:replacement>"))
       assert.equal("", R.from_tag("<slop:replacement>\n</slop:replacement>"))
       assert.equal("inline", R.from_tag("<slop:replacement>inline</slop:replacement>"))
     end)

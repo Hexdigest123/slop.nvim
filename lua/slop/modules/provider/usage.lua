@@ -27,16 +27,35 @@ M.FLUSH_MS = 5 * 60 * 1000
 local COUNTS = { "requests", "input", "output", "cached", "unpriced", "cancelled", "failed", "silent" }
 
 local session = {} ---@type table<string, slop.provider.Row>
-local pending = {} ---@type table<string, slop.provider.Row>  not written yet
-local since ---@type integer?  time of the oldest pending request
+-- A failed append can leave a previous day to retry alongside today's counts.
+local pending = {} ---@type table<string, {time: integer, rows: table<string, slop.provider.Row>}>
+local current ---@type string?  day of the current batch
 local timer ---@type uv.uv_timer_t?
 local complained = false
+
+local function label(s)
+  return type(s) == "string" and s or nil
+end
+
+local function amount(n)
+  return type(n) == "number" and n >= 0 and n < math.huge and n or nil
+end
+
+local function count(n)
+  return amount(n) and n % 1 == 0 and n or nil
+end
+
+local function increment(t, key, n)
+  if n then
+    t[key] = amount((t[key] or 0) + n) or t[key]
+  end
+end
 
 --- Add `row` (any counts may be missing) to the row of its module and model in `rows`.
 ---@param rows table<string, slop.provider.Row>
 ---@param row table
 local function add(rows, row)
-  local key = table.concat({ row.module, row.provider, row.model }, "\0")
+  local key = vim.json.encode({ row.module, row.provider, row.model })
   local sum = rows[key]
   if not sum then
     sum = { module = row.module, provider = row.provider, model = row.model, cost = {} }
@@ -46,11 +65,11 @@ local function add(rows, row)
     rows[key] = sum
   end
   for _, name in ipairs(COUNTS) do
-    sum[name] = sum[name] + (type(row[name]) == "number" and row[name] or 0)
+    increment(sum, name, count(row[name]))
   end
-  for currency, amount in pairs(type(row.cost) == "table" and row.cost or {}) do
-    if type(amount) == "number" then
-      sum.cost[currency] = (sum.cost[currency] or 0) + amount
+  for currency, cost in pairs(type(row.cost) == "table" and row.cost or {}) do
+    if label(currency) then
+      increment(sum.cost, currency, amount(cost))
     end
   end
 end
@@ -61,65 +80,103 @@ local function file(time)
   return vim.fs.joinpath(vim.fn.stdpath("state"), "slop", "usage", os.date("%Y-%m", time) .. ".jsonl")
 end
 
---- Write what is pending (one append: lines of several instances do not mix).
+--- One append so lines of several instances do not mix. Return an error on failure.
+local function append(time, rows)
+  local path = file(time)
+  local ok, why = pcall(vim.fn.mkdir, vim.fs.dirname(path), "p", 448) -- 0700
+  if not ok then
+    return why
+  end
+  local keys, lines = vim.tbl_keys(rows), {}
+  for i, key in ipairs(keys) do
+    lines[i] = vim.json.encode(vim.tbl_extend("force", rows[key], { time = time })) .. "\n"
+  end
+  local fd, err = uv.fs_open(path, "a+", 384) -- 0600
+  if not fd then
+    return err
+  end
+  -- A previous write may have stopped in the middle of a line.
+  local stat = uv.fs_fstat(fd)
+  local prefix = stat and stat.size > 0 and uv.fs_read(fd, 1, stat.size - 1) ~= "\n" and "\n" or ""
+  local text = prefix .. table.concat(lines)
+  local n, werr = uv.fs_write(fd, text)
+  uv.fs_close(fd)
+  if n ~= #text then
+    -- Retry only the missing rows. A complete JSON object counts even without its newline.
+    local left = (n or 0) - #prefix
+    for i, line in ipairs(lines) do
+      if left < #line - 1 then
+        break
+      end
+      rows[keys[i]], left = nil, left - #line
+    end
+    return werr or ("short write: " .. path)
+  end
+end
+
+local function schedule_flush()
+  timer = timer or assert(uv.new_timer())
+  timer:start(M.FLUSH_MS, 0, vim.schedule_wrap(M.flush))
+end
+
 function M.flush()
   if timer then
     timer:stop()
   end
-  if not since then
-    return
+  current = nil
+  for day, batch in pairs(pending) do
+    local err = append(batch.time, batch.rows)
+    if not err or not next(batch.rows) then
+      pending[day] = nil
+    end
+    if err and not complained then
+      complained = true
+      require("slop.core.log").scope("provider").warn("cannot save the token counts: %s", err)
+    end
   end
-  local lines = {}
-  for _, row in pairs(pending) do
-    lines[#lines + 1] = vim.json.encode(vim.tbl_extend("force", row, { time = since })) .. "\n"
-  end
-  local path = file(since)
-  pending, since = {}, nil
-  vim.fn.mkdir(vim.fs.dirname(path), "p", 448) -- 0700
-  local fd, err = uv.fs_open(path, "a", 384) -- 0600
-  if fd then
-    _, err = uv.fs_write(fd, table.concat(lines))
-    uv.fs_close(fd)
-  end
-  if err and not complained then
-    complained = true
-    require("slop.core.log").scope("provider").warn("cannot save the token counts: %s", err)
+  if next(pending) then
+    schedule_flush()
   end
 end
 
 --- Record a finished request.
 ---@param data table  of User SlopAiRequestFinished
 function M.record(data)
+  if type(data) ~= "table" then
+    return
+  end
   local now = os.time()
-  if since and os.date("%Y-%m-%d", since) ~= os.date("%Y-%m-%d", now) then
+  local day = os.date("%Y-%m-%d", now) --[[@as string]]
+  if current and current ~= day then
     M.flush() -- a line belongs to one day
   end
   local usage = type(data.usage) == "table" and data.usage or {}
-  local counted = usage.input ~= nil or usage.output ~= nil or usage.cost ~= nil
-  local model = data.model or data.provider or "?"
+  local counted = count(usage.input) or count(usage.output) -- agents can report a price alone
+  local cost = amount(usage.cost)
+  local model = label(data.model) or label(data.provider) or "?"
   -- a provider without a name of its own goes by its model: its service says more
-  local provider = data.provider ~= model and data.provider or data.service or ""
+  local provider = data.provider ~= model and label(data.provider) or label(data.service) or ""
   local row = {
-    module = data.source or "other",
+    module = label(data.source) or "other",
     provider = provider,
     model = model,
     requests = 1,
     input = usage.input,
     output = usage.output,
     cached = usage.cached,
-    cost = usage.cost and { [usage.currency or "USD"] = usage.cost } or nil,
-    unpriced = counted and not usage.cost and 1 or 0,
+    cost = cost and { [label(usage.currency) or "USD"] = cost } or nil,
+    unpriced = counted and not cost and 1 or 0,
     cancelled = not counted and data.error == "cancelled" and 1 or 0,
     failed = not counted and data.error and data.error ~= "cancelled" and 1 or 0,
     silent = not counted and not data.error and 1 or 0,
   }
   add(session, row)
-  add(pending, row)
-  if not since then
-    since = now
-    timer = timer or assert(uv.new_timer())
-    timer:start(M.FLUSH_MS, 0, vim.schedule_wrap(M.flush))
+  if not current then
+    current = day
+    pending[day] = pending[day] or { time = now, rows = {} }
+    schedule_flush()
   end
+  add(pending[day].rows, row)
 end
 
 --- Forget the timer and the counts of this session (the files stay).
@@ -129,18 +186,27 @@ function M.close()
     timer:close()
     timer = nil
   end
-  session = {}
+  session, pending = {}, {}
 end
 
 M.periods = { "session", "today", "week", "month" }
 
 --- First second of a period: today, the last seven days, or this month.
 ---@param period "today"|"week"|"month"
+---@param now? integer
 ---@return integer
-function M.start(period)
-  local d = os.date("*t") --[[@as osdate]]
+function M.start(period, now)
+  local d = os.date("*t", now or os.time()) --[[@as osdate]]
   local day = period == "month" and 1 or period == "week" and d.day - 6 or d.day
-  return os.time({ year = d.year, month = d.month, day = day, hour = 0 }) -- (day <= 0: the month before)
+  local first = { year = d.year, month = d.month, day = day, hour = 0 } -- day <= 0: the month before
+  local start = os.time(first)
+  local before = os.date("*t", start - 1) --[[@as osdate]]
+  if before.day == os.date("*t", start).day then
+    -- When midnight occurs twice, os.time may have picked the second one.
+    first.isdst = before.isdst
+    start = os.time(first)
+  end
+  return start
 end
 
 --- Sums per module and model, the largest first.
@@ -152,16 +218,27 @@ function M.rows(period)
     rows = vim.deepcopy(session)
   else
     M.flush()
-    local from = M.start(period)
-    local paths = { [file(from)] = true, [file(os.time())] = true }
+    local now = os.time()
+    local from = M.start(period, now)
+    local paths = { [file(from)] = true, [file(now)] = true }
+    for _, batch in pairs(pending) do
+      if batch.time >= from and batch.time <= now then
+        for _, row in pairs(batch.rows) do
+          add(rows, row)
+        end
+      end
+    end
     for path in pairs(paths) do
       local f = io.open(path, "r")
-      for line in f and f:lines() or function() end do
+      while f do
+        local line = f:read()
+        if not line then
+          break
+        end
         -- (a line cut off by a full disk is no reason to lose the others)
         local ok, row = pcall(vim.json.decode, line)
-        if ok and type(row) == "table" and type(row.time) == "number" and row.time >= from then
-          local named = type(row.module) == "string" and type(row.provider) == "string"
-          if named and type(row.model) == "string" then
+        if ok and type(row) == "table" and type(row.time) == "number" and row.time >= from and row.time <= now then
+          if label(row.module) and label(row.provider) and label(row.model) then
             add(rows, row)
           end
         end
@@ -178,8 +255,10 @@ function M.rows(period)
       return x > y
     elseif a.module ~= b.module then
       return a.module < b.module
+    elseif a.provider ~= b.provider then
+      return a.provider < b.provider
     end
-    return a.provider .. a.model < b.provider .. b.model
+    return a.model < b.model
   end)
   return out
 end

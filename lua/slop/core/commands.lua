@@ -44,8 +44,8 @@ M.core = {
         log.open()
       end
     end,
-    complete = function(lead)
-      return util.complete_prefix({ "clear" }, lead)
+    complete = function(lead, args)
+      return #args <= 1 and util.complete_prefix({ "clear" }, lead) or {}
     end,
   },
   modules = {
@@ -72,6 +72,9 @@ M.core = {
     complete = function(lead, args)
       if #args <= 1 then
         return util.complete_prefix({ "enable", "disable" }, lead)
+      end
+      if #args > 2 or (args[1] ~= "enable" and args[1] ~= "disable") then
+        return {}
       end
       local reg = registry()
       local want = args[1] == "enable"
