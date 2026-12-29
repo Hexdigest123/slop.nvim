@@ -15,6 +15,7 @@ slop.nvim besteht aus kleinen Modulen. Du kannst sie einzeln nutzen oder deaktiv
 - **Todo** zeigt und durchsucht TODO-Kommentare im Projekt.
 - **Marks** speichert Dateien und Positionen, zu denen du später springen kannst.
 - **Color** zeigt Farben direkt im Editor an.
+- **Learn** zeigt dir Slop mit kurzen Übungen in einem eigenen Tab.
 - **Ask, Edit, Review, Commit und Doc** helfen optional bei KI-gestützten Aufgaben.
 
 Die Module werden bei Bedarf geladen. Du musst nicht alle Funktionen aktivieren.
@@ -54,6 +55,17 @@ Füge diese Zeilen in deine Neovim-Konfiguration ein:
 vim.pack.add({ "https://github.com/hexdigest123/slop.nvim" })
 require("slop").setup({})
 ```
+
+## Interaktive Übungen
+
+Starte `:Slop learn`. Drücke `x` für die erste Aufgabe. Ein ✓ zeigt dir, dass sie gelöst ist.
+Mit `Enter` geht es weiter. Mit `?` bekommst du einen Tipp.
+
+Mit `:Slop learn list` wählst du eine Lektion aus. `:Slop learn marks` führt direkt zu den Markierungen.
+Mit `q` beendest du die Übung. Slop merkt sich deinen Fortschritt.
+
+Die Übungen sind auf Englisch und funktionieren offline. Die Tastenübungen zeigen Beispielergebnisse.
+Unter `:help slop-learn` siehst du, wie du eigene Lektionen hinzufügst.
 
 ## Anwendungsbeispiele
 

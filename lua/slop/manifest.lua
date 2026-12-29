@@ -23,6 +23,8 @@
 
 ---@type table<string, slop.ManifestEntry>
 return {
+  learn = { cmd = true },
+
   hello = {
     cmd = true,
     default_enabled = false,

@@ -1,0 +1,96 @@
+*slop-learn.txt*  Learn Slop by doing                             *slop-learn*
+
+Type `:Slop learn` and press Enter. Press `x` to fix the first word.
+You get a ✓ when you finish a task. Press Enter to go on.
+For the basics of Neovim, try |:Tutor|.
+
+COMMANDS                                                         *:Slop-learn*
+
+:Slop learn
+        Open a practice tab. Return to it if it is already open.
+        After you quit, start again at the last lesson you visited.
+
+:Slop learn [open] {topic}
+        Start a lesson. Try `:Slop learn marks` or `:Slop learn ask`.
+        Use Tab to complete a topic.
+
+:Slop learn list                                            *:Slop-learn-list*
+        Pick a lesson. Use `j` and `k` to move. Press Enter to open it.
+        Use `/` to search. Press `m` to return to the last lesson.
+
+:Slop learn reset                                          *:Slop-learn-reset*
+        Clear all ticks and return to the first lesson.
+
+PRACTICE                                                     *slop-learn-keys*
+
+  Key       Action ~
+  <Enter>   Check your answer. After a ✓, go to the next lesson.
+  ?         Show a hint.
+  R         Start this lesson again. Keep your ticks.
+  m         Open the lesson list.
+  <Left>    Go back one lesson.
+  <Right>   Skip a lesson.
+  q         Close the tab.
+
+Use these keys in Normal mode. In a text task, edit the sample below the
+instructions. Press Esc to leave Insert mode. A line task asks you to move
+to the right answer. Press Enter to check it.
+
+In a key drill, stay in Normal mode. Type the keys shown. For `Space h`,
+press Space, then h. For `Ctrl-e`, hold Ctrl and press e. For a command,
+type the colon too. Use Backspace to fix a typo or Esc to cancel the line.
+If a drill asks for `q` as an answer, use `:q` to leave.
+
+Drills show sample results. They do not run the commands, send requests
+or change files. They work with AI off. If a Slop key is off, the lesson
+shows the default key. Text tasks use real editing keys and registers.
+Leaving a lesson drops its sample text.
+
+SETTINGS                                                   *slop-learn-config*
+
+Defaults: >lua
+    require("slop").setup({
+      learn = { enabled = true, save = true, course = "" },
+    })
+<
+Slop saves the last topic and the ticks in `stdpath("state")/slop/learn.json`.
+Set `save = false` to skip reading and writing this file.
+
+YOUR OWN LESSONS                                           *slop-learn-course*
+
+Add a Lua module to your config. For example, use `lua/my_lessons.lua`: >lua
+    return function(t)
+      t.section("My setup")
+      t.edit("fix-tea", "Fix a word", "Use x to delete one letter.",
+        "Remove the extra a.", "tea|a", "tea", "Press x.")
+      t.find("find-tea", "Pick a drink", "Use j to move down.",
+        "Move to tea.", "milk\ntea", 2, "Press j, then Enter.")
+      t.keys("my-files", "Find a file", "Use the file picker.", {
+        { "<leader>ff", "Open the picker.", "Files   > _" },
+        { "tea<CR>", "Open tea.lua.", "tea.lua" },
+        { "<leader>ff", "Open the picker again.", "Files   > _", true },
+      })
+    end
+<
+Set `learn = { course = "my_lessons" }` in your Slop options. Restart
+Neovim. Try `:Slop learn fix-tea`. Only use a module you trust.
+
+Start each section with `t.section(name)`. Each lesson starts with a
+unique topic, a title and a short note. Use lowercase letters, digits
+and hyphens for topics. Start with a letter. Keep `open`, `list` and
+`reset` free for commands.
+
+  t.edit   Add a task, sample text, the correct text and a hint.
+           A `|` in the sample sets the cursor. Use `\n` for a new line.
+  t.find   Use the same fields. Give a line number in place of the
+           correct text. The first line is 1.
+  t.keys   Add a list of steps. Give the keys, task and sample result.
+           Add `true` to hide the keys until the learner asks for a hint.
+           Use `@marks.add` to follow a Slop key. A step that starts
+           with `:` waits for Enter. Leave `<CR>` off that step.
+
+Lua: `require("slop").learn.open(topic)` opens a lesson and returns its
+buffer number. Omit the topic to resume. Use `require("slop").learn.close()`
+to close it.
+
+ vim:tw=78:ts=8:noet:ft=help:norl:

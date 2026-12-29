@@ -15,6 +15,7 @@ slop.nvim consists of small modules. You can use them individually or disable th
 - **Todo** finds and searches TODO comments in your project.
 - **Marks** saves files and positions you can return to later.
 - **Color** previews colors directly in the editor.
+- **Learn** teaches Slop with short tasks in a practice tab.
 - **Ask, Edit, Review, Commit, and Doc** optionally help with AI-powered tasks.
 
 Modules load when you need them. You do not have to enable every feature.
@@ -54,6 +55,17 @@ Add these lines to your Neovim configuration:
 vim.pack.add({ "https://github.com/hexdigest123/slop.nvim" })
 require("slop").setup({})
 ```
+
+## Learn by doing
+
+Run `:Slop learn`. Press `x` to fix the first word. A ✓ means you got it.
+Press `Enter` to continue or `?` for a hint.
+
+Use `:Slop learn list` to pick a lesson. Try `:Slop learn marks` to jump straight to marks.
+Press `q` to leave. Slop remembers your place.
+
+You edit sample text. Key drills show sample results. They work offline.
+See `:help slop-learn` to add lessons for your own Neovim setup.
 
 ## Usage examples
 

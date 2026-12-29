@@ -16,6 +16,7 @@ CONTENTS                                                       *slop-contents*
  10. Health .................................................. |slop-health|
  11. Writing a module ........................................ |slop-module|
  12. Modules
+      learn .................................................. |slop-learn|
       term ................................................... |slop-term|
       command ............................................... |slop-command|
       cloak .................................................. |slop-cloak|
@@ -153,6 +154,7 @@ file is always read). See |slop-health|.
 :[range]Slop {module} [subcommand] [args]
         Run a module subcommand (the module loads on first use).
 :[range]SlopAsk [question]                Ask about the project (|slop-ask|).
+:Slop learn [topic]                       Start or resume (|slop-learn|).
 :Slop health                                         Run `:checkhealth slop`.
 :Slop log [clear]                        Open the log (`q` closes) or clear it.
 :Slop modules [enable|disable {name}]     List modules or toggle one.
@@ -432,6 +434,12 @@ starts at case 1 because some tests model a sequence of editor actions.
 
 ==============================================================================
 12. MODULES
+
+------------------------------------------------------------------------------
+LEARN                                                             |slop-learn|
+
+Run `:Slop learn` for a short task. Press `m` for the lesson list.
+See |slop-learn.txt| to add lessons for your own setup.
 
 ------------------------------------------------------------------------------
 TERM                                                               *slop-term*
